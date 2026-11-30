@@ -7,9 +7,10 @@ surrounding flow).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
-import mureo.cli.native_skills as native_skills
+from mureo.cli import setup_cmd, upgrade_cmd
 from mureo.cli.setup_cmd import _deploy_plugin_native_skills
 from mureo.cli.upgrade_cmd import _refresh_native_skills
 
@@ -20,7 +21,7 @@ def test_deploy_helper_is_best_effort(tmp_path: Path, monkeypatch) -> None:
     def _boom(dest: Path, **_kw: object) -> tuple[int, Path]:
         raise RuntimeError("plugin exploded")
 
-    monkeypatch.setattr(native_skills, "install_native_skills", _boom)
+    monkeypatch.setattr(setup_cmd, "install_native_skills", _boom)
     # Must not raise.
     _deploy_plugin_native_skills(tmp_path / "skills")
 
@@ -38,7 +39,7 @@ def test_refresh_only_targets_existing_dirs(tmp_path: Path, monkeypatch) -> None
         called_with.append(dest)
         return 0, dest
 
-    monkeypatch.setattr(native_skills, "install_native_skills", _record)
+    monkeypatch.setattr(upgrade_cmd, "install_native_skills", _record)
     _refresh_native_skills()
 
     assert called_with == [home / ".claude" / "skills"]
@@ -52,13 +53,13 @@ def test_refresh_is_best_effort(tmp_path: Path, monkeypatch) -> None:
     def _boom(dest: Path, **_kw: object) -> tuple[int, Path]:
         raise RuntimeError("plugin exploded")
 
-    monkeypatch.setattr(native_skills, "install_native_skills", _boom)
+    monkeypatch.setattr(upgrade_cmd, "install_native_skills", _boom)
     # Must not raise even though the only existing target blows up.
     _refresh_native_skills()
 
 
 def test_web_remove_workflow_skills_also_removes_native(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, caplog
 ) -> None:
     """clear-setup path must remove plugin native skills, not just the bundle."""
     from mureo.web import setup_actions
@@ -76,10 +77,13 @@ def test_web_remove_workflow_skills_also_removes_native(
         return 2, dest_dir
 
     monkeypatch.setattr(setup_actions, "remove_skills", _fake_remove_skills)
-    monkeypatch.setattr(native_skills, "remove_native_skills", _fake_remove_native)
+    monkeypatch.setattr(setup_actions, "remove_native_skills", _fake_remove_native)
 
-    result = setup_actions.remove_workflow_skills()
+    with caplog.at_level(logging.INFO, logger="mureo.web.setup_actions"):
+        result = setup_actions.remove_workflow_skills()
 
     assert called_with == [dest]
     assert result.status == "ok"
-    assert "plugin native skills" in result.detail
+    # #864: the count is logged, not sent as a sentence in ``detail``.
+    assert result.detail is None
+    assert "+2 plugin native" in caplog.text

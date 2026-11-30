@@ -2,7 +2,7 @@
 name: learn
 description: "Save a marketing diagnosis insight to the pro-diagnosis knowledge base so it is applied in future operations across all platforms. Use when the user runs /learn, explicitly teaches the agent a marketing insight, corrects the agent's analysis, or asks to remember/record an operational learning for next time. Also use when the user asks in Japanese (この学びを記録して / 次回から反映して / 運用の気づきを覚えておいて)."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
 ---
 
 # Learn
@@ -10,9 +10,10 @@ metadata:
 > PREREQUISITE: Read `../_mureo-shared/SKILL.md` for auth, security rules, output format, and **Tool Selection** (Read/Write on Code, `mureo_strategy_*` / `mureo_state_*` MCP on Desktop / Cowork).
 
 Save a marketing diagnosis insight to the pro-diagnosis knowledge base.
-Saved insights are loaded at the start of future sessions and applied
-across `/daily-check`, `/rescue`, `/budget-rebalance`, and the other
-diagnostic workflows.
+In every future session the MCP server tells the agent to load saved
+insights before it diagnoses or changes an ad account, and
+`/daily-check`, `/rescue`, `/budget-rebalance` and the other diagnostic
+workflows load them before drawing conclusions.
 
 The skill persists insights by shelling out to `mureo learn add`,
 which routes the write through the KnowledgeStore Protocol. The
@@ -30,9 +31,9 @@ before deciding where an insight belongs (step 4).
 ## When to use
 
 - The user runs `/learn` followed by an insight, e.g.:
-  - `/learn CV少ないサイトではマイクロCVを活用すべき`
-  - `/learn 予算5000円/日で広告グループ8個は多すぎる`
-  - `/learn Target CPA を下げすぎると逆に CV が減る`
+  - `/learn CV少ないサイトではマイクロCVを活用すべき` (sites with few conversions should use micro-conversions) <!-- ja-literal -->
+  - `/learn 予算5000円/日で広告グループ8個は多すぎる` (eight ad groups is too many on a ¥5,000/day budget) <!-- ja-literal -->
+  - `/learn Target CPA を下げすぎると逆に CV が減る` (lowering Target CPA too far reduces conversions) <!-- ja-literal -->
 - The user runs `/learn` with no argument — review the current
   conversation for corrections or marketing expertise the user shared
   and propose those as insights.

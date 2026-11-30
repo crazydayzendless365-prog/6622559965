@@ -2,12 +2,14 @@
 name: rescue
 description: "Emergency performance fix when an ad account is in trouble. Use when the user reports a sudden CPA spike, conversion drop, runaway spend, or asks for an urgent performance rescue. Sets Operation Mode to TURNAROUND_RESCUE and applies stabilization actions. Also use when the user asks in Japanese (CPAが急に悪化した / CVが激減した / 広告費が暴走している / 緊急で立て直して)."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
 ---
 
 # Rescue
 
 > PREREQUISITE: Read `../_mureo-shared/SKILL.md` for auth, security rules, output format, and **Tool Selection** (Read/Write on Code, `mureo_strategy_*` / `mureo_state_*` MCP on Desktop / Cowork).
+
+> Tool names below refer to the built-in platforms; a namespaced variant (see `_mureo-shared` → Namespaced built-in variants) is used with its prefix substituted.
 
 Run an emergency performance rescue workflow for underperforming campaigns.
 
@@ -61,7 +63,7 @@ Run an emergency performance rescue workflow for underperforming campaigns.
 
 9. **Execute approved actions**: Only after I approve each recommendation, execute the changes using each platform's update tools.
 
-10. **Record outcome context**: For each campaign modified, log to `action_log` with `metrics_at_action` (current CPA, conversions, clicks, cost, impressions) and `observation_due` (from `server_now`'s date: 7 days for budget changes, 14 days for keyword/creative changes).
+10. **Record outcome context**: For each campaign modified, log to `action_log` with `observation_due` (from `server_now`'s date: 7 days for budget changes, 14 days for keyword/creative changes); omit `metrics_at_action` and mureo fills it from the campaign's snapshot.
 
 11. **Update STATE.json**: Record all changes made in campaign notes with timestamps. Log all rescue actions to the `action_log` with platform, action type, and expected impact.
 

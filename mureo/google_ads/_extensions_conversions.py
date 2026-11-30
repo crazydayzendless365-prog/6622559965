@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.protobuf.field_mask_pb2 import FieldMask as PbFieldMask
 
-from mureo.google_ads.client import _wrap_mutate_error
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
 from mureo.google_ads.mappers import map_conversion_action, map_tag_snippet
 
 logger = logging.getLogger(__name__)
@@ -194,12 +194,33 @@ class _ConversionsMixin:
                     action["cost_per_conversion"] = round(total_cost / total_cv, 0)
                 else:
                     action["cost_per_conversion"] = 0
-        except Exception:
-            logger.warning("Failed to retrieve cost per campaign; CPA returned as 0")
+        except Exception as exc:  # noqa: BLE001 — partial read; failures warned
+            logger.warning(
+                "Failed to retrieve cost per campaign (%s)", type(exc).__name__
+            )
             for action in actions:
-                action["cost_per_conversion"] = 0
+                action["cost_per_conversion"] = None
 
         # Retrieve CV performance by landing page
+        landing_pages = await self._landing_page_breakdown(date_clause, campaign_id)
+
+        # Sort by CV count descending
+        actions.sort(key=lambda x: x["conversions"], reverse=True)
+
+        total_conversions = sum(a["conversions"] for a in actions)
+        return {
+            "period": period,
+            "campaign_id": campaign_id,
+            "total_conversions": total_conversions,
+            "actions": actions,
+            "daily_details": daily_details,
+            "landing_pages": landing_pages,
+        }
+
+    async def _landing_page_breakdown(
+        self, date_clause: str, campaign_id: str | None
+    ) -> list[dict[str, Any]] | None:
+        """CV performance by landing page; ``None`` (unknown) when the read fails."""
         lp_campaign_filter = ""
         if campaign_id:
             lp_campaign_filter = f"AND campaign.id = {campaign_id}"
@@ -218,40 +239,28 @@ class _ConversionsMixin:
                 {lp_campaign_filter}
             ORDER BY metrics.conversions DESC
         """
-        landing_pages: list[dict[str, Any]] = []
         try:
             lp_response = await self._search(lp_query)  # type: ignore[attr-defined]
-            for row in lp_response:
-                landing_pages.append(
-                    {
-                        "date": str(getattr(row.segments, "date", "")),
-                        "landing_page_url": str(
-                            row.landing_page_view.unexpanded_final_url
-                        ),
-                        "campaign_id": str(row.campaign.id),
-                        "campaign_name": str(row.campaign.name),
-                        "conversions": float(row.metrics.conversions),
-                        "conversions_value": float(
-                            getattr(row.metrics, "conversions_value", 0)
-                        ),
-                        "clicks": int(row.metrics.clicks),
-                    }
-                )
-        except Exception:
-            logger.warning("Failed to retrieve CV by landing page")
-
-        # Sort by CV count descending
-        actions.sort(key=lambda x: x["conversions"], reverse=True)
-
-        total_conversions = sum(a["conversions"] for a in actions)
-        return {
-            "period": period,
-            "campaign_id": campaign_id,
-            "total_conversions": total_conversions,
-            "actions": actions,
-            "daily_details": daily_details,
-            "landing_pages": landing_pages,
-        }
+            return [
+                {
+                    "date": str(getattr(row.segments, "date", "")),
+                    "landing_page_url": str(row.landing_page_view.unexpanded_final_url),
+                    "campaign_id": str(row.campaign.id),
+                    "campaign_name": str(row.campaign.name),
+                    "conversions": float(row.metrics.conversions),
+                    "conversions_value": float(
+                        getattr(row.metrics, "conversions_value", 0)
+                    ),
+                    "clicks": int(row.metrics.clicks),
+                }
+                for row in lp_response
+            ]
+        except Exception as exc:  # noqa: BLE001 — partial read; failures warned
+            # Class name only (#603).
+            logger.warning(
+                "Failed to retrieve CV by landing page (%s)", type(exc).__name__
+            )
+            return None
 
     async def get_conversion_action(
         self, conversion_action_id: str

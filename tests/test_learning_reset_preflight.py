@@ -102,6 +102,7 @@ def _write_strategy(path: Path, guardrails: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("builtin_platform_tool_names")
 class TestChangeClassification:
     def test_google_budget_update_is_reset_triggering(self) -> None:
         a = classify_change("google_ads_budget_update", {"budget_id": "B", "amount": 1})
@@ -143,8 +144,8 @@ class TestChangeClassification:
         assert pause.risk is ResetRisk.NO_RESET
 
     def test_conversion_rename_is_not_a_reset(self) -> None:
-        """Review finding: a cosmetic rename of a conversion action classified
-        the same as changing its value, so an operator who declared
+        """A cosmetic rename of a conversion action once classified the
+        same as changing its value, so an operator who declared
         block_learning_resets_during_incident could never rename one."""
         a = classify_change(
             "google_ads_conversions_update",
@@ -297,6 +298,7 @@ class TestGuardrailParsing:
         assert g.block_learning_resets is False
 
 
+@pytest.mark.usefixtures("builtin_platform_tool_names")
 class TestGateEnforcement:
     def _pre(self, tool: str, args: dict[str, Any], status: str | None):
         return build_preflight(tool, args, _state_with(status))

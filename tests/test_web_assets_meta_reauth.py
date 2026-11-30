@@ -52,19 +52,19 @@ _NEW_KEYS = (
 @pytest.mark.unit
 class TestMetaRowCarriesTheControl:
     def test_dashboard_builds_the_meta_reauth_section(self) -> None:
-        js = _read("dashboard.js")
+        js = _read("dashboard_workspace.js")
         assert "MUREO_AUTH_META.buildMetaReauthSection" in js
         # Keyed off the Meta row so no other credential row grows one.
         assert 'row.key === "meta_ads"' in js
 
     def test_dashboard_renders_the_expiry_hint(self) -> None:
-        js = _read("dashboard.js")
+        js = _read("dashboard_workspace.js")
         assert "MUREO_AUTH_META.buildMetaExpiringHint" in js
 
     def test_saving_a_new_token_refreshes_the_dashboard(self) -> None:
         """The row must re-render after a save, or the operator is left
         looking at the warning that sent them there."""
-        js = _read("dashboard.js")
+        js = _read("dashboard_workspace.js")
         start = js.index("buildMetaReauthSection")
         block = js[start : start + 400]
         assert "MUREO.loadStatus()" in block
@@ -99,9 +99,12 @@ class TestReauthSectionOpensTheCardDirectly:
         assert "open = true" in js[start:end]
 
     def test_hint_is_driven_by_the_meta_token_status_row(self) -> None:
+        # The window is the whole function rather than a byte count: #726
+        # added the expiry countdown ahead of this branch, and a fixed slice
+        # would keep truncating as the hint grows.
         js = _read("auth_wizards_meta.js")
         start = js.index("function buildMetaExpiringHint(")
-        block = js[start : start + 700]
+        block = js[start : js.index("window.MUREO_AUTH_META", start)]
         assert "status.meta_token" in block
         assert "access_token_expiring !== true" in block
         assert "access_token_age_days" in block
@@ -123,11 +126,14 @@ class TestFailuresAreReportedInMureosWords:
         js = _read("auth_wizards_meta.js")
         assert "const msg = (res.body && res.body.detail) ||" not in js
 
-    def test_graph_detail_is_still_available_as_secondary_text(self) -> None:
+    def test_graph_detail_is_not_shown_at_all(self) -> None:
+        """#864: the response carries no Graph text (it is in the server
+        log); the card shows the localized message only."""
         js = _read("auth_wizards_meta.js")
         start = js.index("function reportError(")
         block = js[start : start + 500]
-        assert "res.body.detail" in block
+        assert "res.body.detail" not in block
+        assert "detail.hidden = true;" in block
         assert "MUREO.toast(msg" in block
 
 

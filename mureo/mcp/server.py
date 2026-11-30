@@ -26,6 +26,10 @@ once per process and the gate is a startup decision. Search Console is
 *always* registered regardless of env-var combinations — mureo is
 canonical for SC because no official MCP exists.
 
+A gated-off family still **owns its tool names**: they stay reserved
+against third-party plugins so a name cannot change owner between two
+runs of the same install (see ``_RESERVED_BUILTIN_NAMES``).
+
 The comparison is exact-string ``== "1"`` — any other value (``"0"``,
 ``""``, ``"true"``, ``"  1  "``) leaves tools enabled. Do not loosen this
 comparison; multiple tests pin the contract.
@@ -33,28 +37,73 @@ comparison; multiple tests pin the contract.
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
-from pathlib import Path
+from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
-import jsonschema
-from jsonschema import Draft202012Validator
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.types import TextContent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from mcp.types import Tool
 
-    from mureo.core.policy import PolicyDecision, PolicyGate
-    from mureo.mcp.tool_provider import MCPToolProvider
+    from mureo.core.policy import PolicyGate
+    from mureo.mcp._journal_hook import JournalledCall
 
-from mureo.core.control_flow import STOP_EXCEPTIONS
+from mureo.bundled_providers import discover_with_bundled
+
+# Read through the module (not bound to a name here) so a monkeypatched
+# ``get_runtime_context`` is honoured at call time.
+from mureo.core import runtime_context
+from mureo.core.actor import bind_call_reason
+from mureo.core.policy import POLICY_GATES_ENTRY_POINT_GROUP, PolicyDecision
+
+# Read through the module (not bound to a name here) so a monkeypatched
+# registry is honoured at call time.
+from mureo.core.providers import registry as _registry
 from mureo.core.strategy_reminder import is_mutating_builtin_tool
-from mureo.mcp._helpers import is_error_result
+from mureo.core.throttle_store import ProcessLocalThrottleStore
+from mureo.mcp import _server_slots
+from mureo.mcp._helpers import exception_text, failure_of, is_error_result
+from mureo.mcp._journal_hook import (
+    capture_client_info,
+    journal_call,
+    take_rationale,
+    tool_family,
+)
+from mureo.mcp._ops_history_param import (
+    enforce_ops_call,
+    inject_ops_params,
+    ops_call_scope,
+    ops_scope,
+    take_ops_params,
+)
+from mureo.mcp._plugin_declarations import (
+    _register_bridged_money_declarations,
+    _register_plugin_bid_declarations,
+    _register_plugin_budget_declarations,
+    _register_plugin_pattern_fallbacks,
+    _register_plugin_read_only_hints,
+)
+from mureo.mcp._plugin_tables import (
+    _PLUGIN_DISPATCH,
+    _PLUGIN_SEMANTICS,
+    _SERVING_PROVIDERS,
+)
+from mureo.mcp._reason_param import inject_reason_params, mutating_predicate
+from mureo.mcp._result_decorations import (
+    _capture_plugin_reversal,
+    _maybe_append_batch_reminder,
+    _maybe_append_learning_reset_notice,
+    _maybe_append_plugin_strategy_reminder,
+    _maybe_append_strategy_reminder,
+    _refuse_text_content,
+)
+from mureo.mcp._tool_validation import LazyToolValidators
 from mureo.mcp.exclusion_preflight import (
     append_notice as append_exclusion_impact_notice,
 )
@@ -67,15 +116,16 @@ from mureo.mcp.exclusion_preflight import (
 from mureo.mcp.native_reversal import capture_before_state, record_native_mutation
 from mureo.mcp.plugin_audit import record_plugin_call
 from mureo.mcp.plugin_semantics import (
-    ToolSemantics,
     derive_semantics,
     record_mutation_action_log,
 )
+from mureo.mcp.server_instructions import server_instructions
+from mureo.mcp.serving_providers import builtin_refusal, serving_providers
 from mureo.mcp.tool_provider import (
-    MCPReversibleToolProvider,
     collect_plugin_tools,
     plugin_provider_name,
     plugin_source,
+    served_tool_owners,
 )
 from mureo.mcp.tools_analysis import TOOLS as ANALYSIS_TOOLS
 from mureo.mcp.tools_analysis import handle_tool as handle_analysis_tool
@@ -109,7 +159,10 @@ from mureo.mcp.tools_rollback import TOOLS as ROLLBACK_TOOLS
 from mureo.mcp.tools_rollback import handle_tool as handle_rollback_tool
 from mureo.mcp.tools_search_console import TOOLS as SEARCH_CONSOLE_TOOLS
 from mureo.mcp.tools_search_console import handle_tool as handle_search_console_tool
+from mureo.policy.learning_reset import set_builtin_platform_tool_names
+from mureo.policy.strategy_gate import StrategyPolicyGate
 from mureo.rollback.executor import is_rollback_dispatch_active
+from mureo.rollback.planner import set_plugin_reversal_keys
 from mureo.throttle import PLUGIN_THROTTLE, Throttler
 
 logger = logging.getLogger(__name__)
@@ -146,20 +199,41 @@ _CREATIVE_STUDIO_ENABLED = not _is_disabled("MUREO_DISABLE_CREATIVE_STUDIO")
 # canonical for Search Console (no official MCP equivalent exists).
 # ---------------------------------------------------------------------------
 
+#: Every built-in tool family, paired with the gate that decides whether this
+#: run serves it. One table read two ways (#682): ``_ALL_TOOLS`` below takes
+#: only the enabled families, ``_RESERVED_BUILTIN_NAMES`` takes all of them.
+#: Keeping both answers on one line per family is what stops "what mureo
+#: serves" and "what names belong to mureo" from drifting apart.
+_BUILTIN_FAMILIES: tuple[tuple[Sequence[Tool], bool], ...] = (
+    (GOOGLE_ADS_TOOLS, _GOOGLE_ADS_ENABLED),
+    (META_ADS_TOOLS, _META_ADS_ENABLED),
+    (SEARCH_CONSOLE_TOOLS, True),
+    (ROLLBACK_TOOLS, True),
+    (BATCH_TOOLS, True),
+    (CHANGE_IMPORT_TOOLS, True),
+    (ANALYSIS_TOOLS, True),
+    (MUREO_CONTEXT_TOOLS, True),
+    (ANALYTICS_REGISTRY_TOOLS, True),
+    (LEARNING_TOOLS, True),
+    (LEARNING_PREFLIGHT_TOOLS, True),
+    (CREATIVE_STUDIO_TOOLS, _CREATIVE_STUDIO_ENABLED),
+)
+
 _ALL_TOOLS: list[Tool] = [
-    *(GOOGLE_ADS_TOOLS if _GOOGLE_ADS_ENABLED else []),
-    *(META_ADS_TOOLS if _META_ADS_ENABLED else []),
-    *SEARCH_CONSOLE_TOOLS,
-    *ROLLBACK_TOOLS,
-    *BATCH_TOOLS,
-    *CHANGE_IMPORT_TOOLS,
-    *ANALYSIS_TOOLS,
-    *MUREO_CONTEXT_TOOLS,
-    *ANALYTICS_REGISTRY_TOOLS,
-    *LEARNING_TOOLS,
-    *LEARNING_PREFLIGHT_TOOLS,
-    *(CREATIVE_STUDIO_TOOLS if _CREATIVE_STUDIO_ENABLED else []),
+    tool for family, enabled in _BUILTIN_FAMILIES if enabled for tool in family
 ]
+
+# The learning-reset pre-flight maps a namespaced built-in variant to the
+# built-in it mirrors by these names (#837). Published here, at load and before
+# anything can dispatch, because ``mureo.policy`` never imports ``mureo.mcp``
+# (#863). The three family lists themselves, gates ignored: a variant mirrors a
+# built-in whether or not this run serves it.
+set_builtin_platform_tool_names(
+    tool.name
+    for family in (GOOGLE_ADS_TOOLS, META_ADS_TOOLS, SEARCH_CONSOLE_TOOLS)
+    for tool in family
+)
+
 _GOOGLE_ADS_NAMES: frozenset[str] = (
     frozenset(t.name for t in GOOGLE_ADS_TOOLS) if _GOOGLE_ADS_ENABLED else frozenset()
 )
@@ -185,6 +259,33 @@ _CREATIVE_STUDIO_NAMES: frozenset[str] = (
     else frozenset()
 )
 
+#: Every tool name mureo itself serves **this run**, derived from
+#: ``_ALL_TOOLS`` while it still holds only built-ins — plugin tools are
+#: appended further down. Gate-dependent by definition: a family switched off
+#: by its ``MUREO_DISABLE_*`` var is not served and is not in here.
+#:
+#: Derived, not hand-written (#680): the previous hand-maintained union of the
+#: per-family name sets was a second answer to "which names are built-in" and
+#: had silently fallen one family behind ``_ALL_TOOLS``, leaving
+#: ``mureo_learning_reset_preflight`` claimable by a plugin. Anything added to
+#: ``_ALL_TOOLS`` above is now covered the moment it is served.
+_BUILTIN_NAMES: frozenset[str] = frozenset(t.name for t in _ALL_TOOLS)
+
+#: Every tool name that *belongs to* mureo — what a plugin may not claim
+#: (``reserved_names`` below). Derived from the family table above with the
+#: gates ignored.
+#:
+#: Deliberately not ``_BUILTIN_NAMES`` (#682): a name is reserved because it
+#: belongs to mureo, not because it happens to be served this run. Reserving
+#: only the served names let a plugin publish e.g. ``google_ads_get_campaigns``
+#: for as long as the operator kept ``MUREO_DISABLE_GOOGLE_ADS=1`` — the
+#: built-in reclaimed the name on the next start without the flag, so the same
+#: tool name silently changed owner, schema and behaviour between two runs of
+#: the same install.
+_RESERVED_BUILTIN_NAMES: frozenset[str] = frozenset(
+    tool.name for family, _ in _BUILTIN_FAMILIES for tool in family
+)
+
 
 # ---------------------------------------------------------------------------
 # Third-party plugin tools (entry-point–discovered providers implementing
@@ -194,137 +295,28 @@ _CREATIVE_STUDIO_NAMES: frozenset[str] = (
 # before. Built-in tool names are reserved so a plugin can never shadow a
 # core tool. Discovery faults are contained (PluginToolWarning), never fatal.
 # ---------------------------------------------------------------------------
-def _discover_with_amazon() -> tuple[Any, ...]:
-    """Registry-discovered entry-point providers PLUS the internal
-    Amazon Ads bridge (#113).
+def _discover_with_bundled() -> tuple[Any, ...]:
+    """Entry-point providers plus the bundled ones (:mod:`mureo.bundled_providers`).
 
-    The Amazon bridge is in-tree (not an entry point), but it satisfies
-    the same ``MCPToolProvider`` shape, so feeding it through the
-    SAME collection makes it inherit the #114 safety layer (audit /
-    throttle / Phase 2/4 strategy promotion) with zero dispatch
-    changes. ``registry.discover_providers`` is resolved live here so a
-    monkeypatched registry / module reload is still honoured. When the
-    Amazon manifest is absent, ``AmazonAdsBridge.mcp_tools()`` returns
-    ``()`` → no tools added → behaviour is byte-identical to before.
-
-    #121: the entry is now built AND registered by
-    ``mureo.amazon_ads.provider`` — one definition shared with the
-    ``mureo configure`` UI, which needs it in ``default_registry`` to
-    render the Amazon credentials card. ``discover_providers`` returns
-    only what the entry-point pass registered, so the registration does
-    not by itself put Amazon in ``entries``; the explicit append below
-    is still what exposes the tools, guarded so an ``amazon_ads`` entry
-    point (were one ever installed) cannot double-expose them.
-
-    ORDER MATTERS: the built-in is registered BEFORE entry-point
-    discovery, matching ``ConfigureWizard._discover_providers_safely``.
-    The registry is first-wins, so registering first is what makes the
-    in-tree bridge deterministically beat a third-party plugin that
-    claims the ``amazon_ads`` name — in both processes, not just
-    whichever happened to run its registration earlier. A genuinely
-    pre-registered foreign ``amazon_ads`` (registered before this
-    function runs at all) still wins, which is the documented
-    first-wins contract.
+    ``discover_providers`` is resolved at call time so a monkeypatched
+    registry / module reload is still honoured.
     """
-    from mureo.amazon_ads.provider import amazon_ads_disabled, register_amazon_provider
-    from mureo.core.providers import registry as _registry
-
-    if amazon_ads_disabled():
-        # ``MUREO_DISABLE_AMAZON_ADS=1`` — the bridge is neither registered nor
-        # appended, so no Amazon tools are exposed AND the configure UI does
-        # not render a card for a bridge this server will not serve. A
-        # third-party ``amazon_ads`` entry point (were one installed) is left
-        # to discovery, exactly as the other MUREO_DISABLE_* gates leave the
-        # official MCP they step aside for.
-        return tuple(_registry.discover_providers())
-
-    amazon = register_amazon_provider()
-    entries = list(_registry.discover_providers())
-    if not any(entry.name == amazon.name for entry in entries):
-        entries.append(amazon)
-    return tuple(entries)
+    return discover_with_bundled(lambda: _registry.discover_providers())
 
 
 _PLUGIN_TOOLS: list[Tool]
-_PLUGIN_DISPATCH: dict[str, MCPToolProvider]
-_PLUGIN_TOOLS, _PLUGIN_DISPATCH = collect_plugin_tools(
-    reserved_names=(
-        _GOOGLE_ADS_NAMES
-        | _META_ADS_NAMES
-        | _SEARCH_CONSOLE_NAMES
-        | _ROLLBACK_NAMES
-        | _BATCH_NAMES
-        | _CHANGE_IMPORT_NAMES
-        | _ANALYSIS_NAMES
-        | _MUREO_CONTEXT_NAMES
-        | _ANALYTICS_REGISTRY_NAMES
-        | _LEARNING_NAMES
-        | _CREATIVE_STUDIO_NAMES
-    ),
-    discover=_discover_with_amazon,
+_PLUGIN_TOOLS, _collected_dispatch = collect_plugin_tools(
+    reserved_names=_RESERVED_BUILTIN_NAMES,
+    discover=_discover_with_bundled,
 )
+# ``_PLUGIN_DISPATCH`` is the dict object :mod:`mureo.mcp._plugin_tables`
+# holds (#879); refilled in place so a reload of this module refreshes every
+# holder of it.
+_PLUGIN_DISPATCH.clear()
+_PLUGIN_DISPATCH.update(_collected_dispatch)
+del _collected_dispatch
 _ALL_TOOLS.extend(_PLUGIN_TOOLS)
 _PLUGIN_NAMES: frozenset[str] = frozenset(_PLUGIN_DISPATCH)
-
-
-# Pre-compiled JSON Schema validators for every tool, keyed by tool name.
-# The MCP framework does not enforce ``inputSchema``, so declared bounds
-# (``minimum``, ``required``, ``type``, ``enum``) are advisory until checked
-# server-side. Validating here is the single guard that makes them real for
-# every mutation — most importantly the real-spend boundary values
-# (budget / bid ``minimum: 1``) flagged in issue #277.
-#
-# Plugin tools are validated here too (guardrail parity, #114 follow-up): a
-# plugin that declares ``minimum``/``required``/``enum`` on a real-spend
-# parameter now has those bounds enforced server-side, exactly like a
-# built-in, instead of relying on the (unverifiable) assumption that every
-# provider validates its own inputs. A plugin whose schema is permissive
-# (no constraints, ``additionalProperties`` open) is unaffected — the
-# validator simply finds nothing to reject. A malformed plugin schema is
-# skipped per-tool below, same as a malformed built-in schema.
-def _build_tool_validators() -> dict[str, Draft202012Validator]:
-    validators: dict[str, Draft202012Validator] = {}
-    for tool in _ALL_TOOLS:
-        schema = getattr(tool, "inputSchema", None)
-        if not isinstance(schema, dict):
-            continue
-        try:
-            Draft202012Validator.check_schema(schema)
-        except jsonschema.exceptions.SchemaError as exc:
-            # A malformed built-in schema must not take the whole server
-            # offline — skip validation for that one tool and log it.
-            logger.warning(
-                "tool %s: inputSchema is not a valid JSON Schema (%s); "
-                "input validation skipped for it",
-                tool.name,
-                exc,
-            )
-            continue
-        validators[tool.name] = Draft202012Validator(schema)
-    return validators
-
-
-_TOOL_VALIDATORS: dict[str, Draft202012Validator] = _build_tool_validators()
-
-
-def _validate_tool_input(name: str, arguments: dict[str, Any]) -> None:
-    """Validate ``arguments`` against the tool's declared ``inputSchema``.
-
-    Raises ``ValueError`` (the dispatcher's standard caller-error channel)
-    on the first violation, before the tool handler runs — so an invalid
-    budget/bid never reaches a real-spend API call. Applies to both built-in
-    and plugin tools. No-op for a tool without a registered validator (no
-    schema, or a schema that failed ``check_schema`` at build time).
-    """
-    validator = _TOOL_VALIDATORS.get(name)
-    if validator is None:
-        return
-    errors = sorted(validator.iter_errors(arguments), key=lambda e: list(e.path))
-    if not errors:
-        return
-    first = errors[0]
-    location = "/".join(str(p) for p in first.path) or "(root)"
-    raise ValueError(f"Invalid arguments for {name}: at '{location}': {first.message}")
 
 
 # One conservative shared bucket for all plugin tool calls. Built-in
@@ -352,9 +344,15 @@ _PLUGIN_THROTTLER = Throttler(PLUGIN_THROTTLE)
 # can never be paired with a first distribution's tool, which is what re-keying
 # by ``(distribution, name)`` would have bought; what identity is needed for is
 # the *message*, and that is emitted where identity lives, at collection.
-_PLUGIN_SEMANTICS: dict[str, ToolSemantics] = {
-    t.name: derive_semantics(t) for t in _PLUGIN_TOOLS
-}
+#
+# The dict object is the one :mod:`mureo.mcp._plugin_tables` holds (#879),
+# refilled in place like ``_PLUGIN_DISPATCH`` above.
+# Derived into a local first, so a failing ``derive_semantics`` on reload
+# leaves the previous table intact rather than empty.
+_derived_semantics = {t.name: derive_semantics(t) for t in _PLUGIN_TOOLS}
+_PLUGIN_SEMANTICS.clear()
+_PLUGIN_SEMANTICS.update(_derived_semantics)
+del _derived_semantics
 _PLUGIN_TOOL_THROTTLERS: dict[str, Throttler] = {
     name: Throttler(sem.throttle)
     for name, sem in _PLUGIN_SEMANTICS.items()
@@ -362,259 +360,46 @@ _PLUGIN_TOOL_THROTTLERS: dict[str, Throttler] = {
 }
 
 
-def _register_plugin_budget_declarations(
-    semantics: dict[str, ToolSemantics],
-) -> None:
-    """Publish plugin budget declarations to the StrategyPolicyGate (#414).
-
-    The gate's built-in key scan only knows the Google/Meta argument
-    spellings, so a plugin tool's budget was invisible to it — every
-    ``## Guardrails`` cap was silently unenforced on that platform. A
-    plugin now declares its keys in standard MCP metadata and this wires
-    them into the gate's registry, so the ONE built-in gate enforces them
-    (no per-plugin hand-rolled gate). Best-effort: a registry failure must
-    not take the server down.
-    """
-    from mureo.policy.declarations import register_budget_declaration
-
-    for name, sem in semantics.items():
-        if sem.budget is None:
-            continue
-        try:
-            register_budget_declaration(name, sem.budget)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register budget declaration for plugin tool '%s'",
-                name,
-                exc_info=True,
-            )
-
-
-def _register_plugin_bid_declarations(
-    semantics: dict[str, ToolSemantics],
-) -> None:
-    """Publish plugin bid declarations to the StrategyPolicyGate.
-
-    The bid twin of :func:`_register_plugin_budget_declarations`: the gate's
-    built-in bid scan only knows the Meta/Google spellings, so a plugin bid
-    tool's ``bid_amount`` / ``cpc_bid`` cap was silently unenforced. A plugin
-    declares its keys in standard MCP metadata and this wires them into the
-    gate's registry, so the ONE built-in gate enforces them. Best-effort: a
-    registry failure must not take the server down.
-    """
-    from mureo.policy.declarations import register_bid_declaration
-
-    for name, sem in semantics.items():
-        if sem.bid is None:
-            continue
-        try:
-            register_bid_declaration(name, sem.bid)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register bid declaration for plugin tool '%s'",
-                name,
-                exc_info=True,
-            )
-
-
-def _register_plugin_read_only_hints(
-    semantics: dict[str, ToolSemantics],
-) -> None:
-    """Publish plugin ``readOnlyHint`` declarations to the pure policy layer.
-
-    The learning-period pre-flight (:mod:`mureo.policy.learning_reset`) has to
-    answer "is this call a mutation?" for a plugin/bridged tool too — a plugin
-    or bridge can register its own learning rules under a ``tool_prefix``, so
-    those names really do reach it. Without the declaration it had only the
-    NAME to go on and was wrong in both directions: a read-shaped name that
-    declares ``readOnlyHint=False`` got no learning-period notice and no
-    ``block_learning_resets`` refusal, and a mutation-shaped name that
-    declares ``readOnlyHint=True`` risked a spurious one. Only tools that
-    actually declared a hint are registered — absence must stay "undeclared",
-    never "read". Best-effort: a registry failure must not take the server
-    down.
-    """
-    from mureo.policy.declarations import register_read_only_hint
-
-    for name, sem in semantics.items():
-        if sem.read_only_hint is None:
-            continue
-        try:
-            register_read_only_hint(name, sem.read_only_hint)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register the readOnlyHint for plugin tool '%s'",
-                name,
-                exc_info=True,
-            )
-
-
-def _register_plugin_pattern_fallbacks(
-    semantics: dict[str, ToolSemantics],
-) -> None:
-    """Mark MUTATING plugin tools for the gate's pattern fallback.
-
-    The two registrations above only help a plugin that CAN declare. A bridged
-    tool surface — someone else's tool definitions forwarded verbatim, e.g. from
-    a manifest snapshot — carries no mureo ``_meta`` at all, so it declares
-    nothing and every ``## Guardrails`` budget/bid cap was silently unenforced
-    for its mutations. Registering the mutating tools here lets the gate fall
-    back to the best-effort key-shape scan
-    (:mod:`mureo.policy.pattern_scan`) for the channels no declaration covers.
-
-    Reads are deliberately excluded — they move no money, so scanning their
-    arguments could only produce false denials — and "read" is decided by
-    DECLARATION first, NAME second: the same precedence
-    :func:`~mureo.mcp.plugin_semantics.derive_semantics` itself uses, so the
-    two surfaces cannot answer "is this a read?" differently.
-
-    - ``annotations.readOnlyHint``, when the tool declares it. An explicit
-      ``False`` is a plugin author saying "this moves money"; overturning it
-      with a name guess silently dropped that tool's budget/bid cap, which is
-      the one failure this ordering exists to prevent. A declaration is
-      evidence, a name shape is a guess.
-    - the tool NAME, via the shared read vocabulary in
-      :mod:`mureo.core.tool_names`, single-sourced so the surfaces that use it
-      cannot drift — consulted ONLY for a tool that declared nothing, which is
-      the case the fallback was introduced for: a manifest snapshot carries no
-      annotations at all, so a bridged read whose arguments carry a numeric
-      budget-shaped FILTER would otherwise be refused outright. The error
-      costs are asymmetric there: platform mutations are consistently
-      verb-named (``create_`` / ``update_`` / ``delete_`` / ``set_``), so a
-      read-shaped name is almost never a mutation, whereas a mutation-shaped
-      name that is really a read costs only a wasted scan of arguments that
-      carry no budget.
-
-    The matcher here is the STRICT one, :func:`~mureo.core.tool_names.
-    is_read_only_tool_name`, and that is deliberate. The rollback planner uses
-    a looser sibling that also reads a verb at the END of a name, because
-    mureo's own tools are named that way; this gate does not, because it
-    decides about PLUGIN tools whose names mureo does not choose, and a
-    mutation admitted here silently loses its ``## Guardrails`` cap. Do not
-    "unify" the two — see that sibling's docstring for the argument.
-
-    For semantics produced by ``derive_semantics`` the undeclared read-shaped
-    case already arrives as ``mutating=False``, so the name check below is a
-    belt-and-braces guard for any semantics map NOT built by that function
-    rather than a load-bearing step on the normal path.
-
-    Annotation coverage on a real bridged surface is known rather than assumed
-    (#517): of 85 tools on one Amazon manifest, 83 declare ``readOnlyHint``
-    and 2 omit it — good enough to lead with the declaration, not good enough
-    to drop the name fallback.
-
-    Best-effort: a registry failure must not take the server down.
-    """
-    from mureo.core.tool_names import is_read_only_tool_name
-    from mureo.policy.pattern_scan import register_pattern_fallback_tool
-
-    for name, sem in semantics.items():
-        if not sem.mutating:
-            continue
-        # The name is a fallback, not an override: it decides only for a tool
-        # that declared no readOnlyHint at all.
-        if sem.read_only_hint is None and is_read_only_tool_name(name):
-            continue
-        try:
-            register_pattern_fallback_tool(name)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register the guardrail pattern fallback for "
-                "plugin tool '%s'",
-                name,
-                exc_info=True,
-            )
-
-
-def _declares_from_bridged_table(
-    name: str,
-    semantics: dict[str, ToolSemantics],
-    dispatch: dict[str, MCPToolProvider],
-) -> ToolSemantics | None:
-    """``name``'s semantics when mureo's bridged table may declare it, else None.
-
-    Three conditions, and the third is the one that matters. Tool names are
-    keyed WITHOUT plugin identity everywhere in this module, and the Amazon
-    manifest's names (``campaign_management-update_campaign``, …) are generic
-    enough that another provider could plausibly ship the same string. Hanging
-    exact money paths off a bare name would then point Amazon's schema at a
-    different platform's arguments, so the owning distribution is checked
-    against the tool's actual provider instance — the same breadcrumb the
-    audit trail attributes calls with.
-    """
-    from mureo.amazon_ads.provider import AMAZON_SOURCE_DISTRIBUTION
-
-    sem = semantics.get(name)
-    if sem is None or not sem.mutating:
-        return None
-    if plugin_source(dispatch.get(name)) != AMAZON_SOURCE_DISTRIBUTION:
-        return None
-    return sem
-
-
-def _register_bridged_money_declarations(
-    semantics: dict[str, ToolSemantics],
-    dispatch: dict[str, MCPToolProvider],
-) -> None:
-    """Publish mureo's OWN money declarations for a bridged surface (#527).
-
-    The two registrations above only reach a plugin that CAN declare, and the
-    pattern fallback below is best-effort by construction. A bridged surface
-    is neither: its tools are someone else's, so it declares nothing, yet its
-    money paths are *known* — enumerated from a real manifest and held in
-    :mod:`mureo.amazon_ads.money_paths`. Registering them here makes the known
-    part of that surface enforced EXACTLY, through the very registry a
-    declaring plugin uses, while the best-effort scan keeps running underneath
-    as a floor (see ``mureo.policy.declarations.raise_to_scan_floor``).
-
-    Only for a tool that is present, MUTATING and supplied by the Amazon
-    bridge (:func:`_declares_from_bridged_table`), and only when it declared
-    nothing itself: a plugin's own ``_meta`` always wins over mureo's table —
-    the tool author knows their vocabulary better than a snapshot does.
-    Best-effort: a registry failure must not take the server down, and neither
-    must a table that fails to import.
-    """
-    try:
-        from mureo.amazon_ads.money_paths import BID_DECLARATIONS, BUDGET_DECLARATIONS
-    except Exception:  # noqa: BLE001 — never break startup on a table
-        logger.warning("could not load the bridged money declarations", exc_info=True)
-        return
-    from mureo.policy.declarations import (
-        register_bid_declaration,
-        register_budget_declaration,
-    )
-
-    for name, budget in BUDGET_DECLARATIONS.items():
-        sem = _declares_from_bridged_table(name, semantics, dispatch)
-        if sem is None or sem.budget is not None:
-            continue
-        try:
-            register_budget_declaration(name, budget)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register the bridged budget declaration for '%s'",
-                name,
-                exc_info=True,
-            )
-    for name, bid in BID_DECLARATIONS.items():
-        sem = _declares_from_bridged_table(name, semantics, dispatch)
-        if sem is None or sem.bid is not None:
-            continue
-        try:
-            register_bid_declaration(name, bid)
-        except Exception:  # noqa: BLE001 — never break startup on a hint
-            logger.warning(
-                "could not register the bridged bid declaration for '%s'",
-                name,
-                exc_info=True,
-            )
-
-
 _register_plugin_budget_declarations(_PLUGIN_SEMANTICS)
 _register_plugin_bid_declarations(_PLUGIN_SEMANTICS)
 _register_bridged_money_declarations(_PLUGIN_SEMANTICS, _PLUGIN_DISPATCH)
 _register_plugin_read_only_hints(_PLUGIN_SEMANTICS)
 _register_plugin_pattern_fallbacks(_PLUGIN_SEMANTICS)
+
+
+# ``reason`` on every mutating tool (#758 phase 2) — see _reason_param. Here,
+# because the validators below must see the injected schema. ``_ALL_TOOLS`` is
+# REBOUND, never mutated: the registry modules' own Tools stay untouched.
+_ALL_TOOLS, _REASON_TOOLS = inject_reason_params(
+    _ALL_TOOLS, mutating_predicate(_PLUGIN_NAMES, _PLUGIN_SEMANTICS)
+)
+# ``expected`` / ``decision_id`` on every change-making tool (#848) — see
+# _ops_history_param. Same rebinding rule as ``reason`` above.
+_ALL_TOOLS, _OPS_TOOLS = inject_ops_params(_ALL_TOOLS, ops_scope(_REASON_TOOLS))
+
+
+# Server-side ``inputSchema`` enforcement lives in
+# :mod:`mureo.mcp._tool_validation`; see that module for why a tool's
+# validator is compiled on that tool's first call rather than for the whole
+# catalog at import (#807), and for what a malformed schema does.
+#
+# Plugin-owned schemas are compiled HERE, at server start, on purpose. They are
+# a handful, so the cost is noise against the connect budget, and a plugin
+# author has no CI run of ours in which to discover a bad schema — mureo's own
+# are covered by tests/test_mcp_strict_input_schemas.py instead.
+_TOOL_VALIDATORS = LazyToolValidators(_ALL_TOOLS, plugin_names=_PLUGIN_NAMES)
+_TOOL_VALIDATORS.compile_eagerly(_PLUGIN_NAMES)
+
+
+def _validate_tool_input(name: str, arguments: dict[str, Any]) -> None:
+    """Validate ``arguments`` against the tool's declared ``inputSchema``.
+
+    Thin module-level binding over
+    :meth:`mureo.mcp._tool_validation.LazyToolValidators.validate_tool_input`,
+    kept so the dispatcher and the tests that exercise the real-spend boundary
+    keep reading the validators this module instance built.
+    """
+    _TOOL_VALIDATORS.validate_tool_input(name, arguments)
 
 
 # Guardrail parity (#114 follow-up): top-level ``inputSchema`` property names
@@ -639,34 +424,14 @@ _PLUGIN_REVERSAL_KEYS: dict[str, frozenset[str] | None] = {
     t.name: _plugin_schema_property_keys(t) for t in _PLUGIN_TOOLS
 }
 
-
-def plugin_reversal_param_keys(operation: str) -> tuple[bool, frozenset[str] | None]:
-    """Resolve a plugin reversal operation for the rollback planner (GAP C).
-
-    The planner calls this (lazily, to avoid an import cycle) when a reversal
-    ``operation`` is not in its static built-in allow-list, to decide whether
-    a plugin-declared reversal is executable.
-
-    Returns:
-        ``(False, None)`` when ``operation`` is not a registered plugin tool
-        — the planner then refuses it exactly as before (an arbitrary,
-        unregistered operation is never auto-reversible).
-
-        ``(True, frozenset(keys))`` when ``operation`` is a registered plugin
-        tool that declares an object ``inputSchema`` — the planner bounds the
-        reversal params to ``keys`` (defense-in-depth against an injected
-        agent smuggling extra params), mirroring the built-in key-set check.
-
-        ``(True, None)`` when ``operation`` is a registered plugin tool with
-        no usable schema — the planner applies no plan-time key restriction.
-        The reversal is still gated by the planner's destructive-verb refusal,
-        and at execution the dispatcher re-runs policy gates + ``inputSchema``
-        validation against the live tool, so an unbounded plan cannot bypass
-        the forward-action guardrails.
-    """
-    if operation not in _PLUGIN_NAMES:
-        return (False, None)
-    return (True, _PLUGIN_REVERSAL_KEYS.get(operation))
+# Published to the planner's registry (#863): membership is "a plugin tool this
+# server dispatches" (``_PLUGIN_NAMES``), the bound is the schema keys above.
+# The whole map is replaced on every load, so a reload that drops a plugin
+# drops its reversal with it. An operation outside it answers ``(False, None)``
+# and the planner refuses it exactly as an unregistered operation.
+set_plugin_reversal_keys(
+    {name: _PLUGIN_REVERSAL_KEYS.get(name) for name in _PLUGIN_NAMES}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -718,13 +483,7 @@ async def _acquire_plugin_throttle(name: str) -> None:
     ``acquire``, so a backend that wants the "unknown name → shared
     default bucket" behaviour must implement it internally.
     """
-    # Lazy import to avoid an import cycle: ``mureo.core.runtime_context``
-    # is free to reference MCP types in future without circling back to
-    # this module via the top-level import graph.
-    from mureo.core.runtime_context import get_runtime_context
-    from mureo.core.throttle_store import ProcessLocalThrottleStore
-
-    store = get_runtime_context().throttle_store
+    store = runtime_context.get_runtime_context().throttle_store
     if isinstance(store, ProcessLocalThrottleStore):
         ident = id(store)
         if ident not in _throttle_store_seeded:
@@ -773,13 +532,9 @@ def _policy_gate_entry_points() -> tuple[Any, ...] | None:
     monkeypatching ``importlib.metadata`` — and, since the memo is keyed by
     this function object, so that patching it is what misses the memo.
     """
-    from importlib.metadata import entry_points
-
-    from mureo.core.policy import POLICY_GATES_ENTRY_POINT_GROUP
-
     try:
         eps = entry_points(group=POLICY_GATES_ENTRY_POINT_GROUP)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — unreadable metadata means zero gates
         # importlib.metadata blowing up is rare but possible on weird
         # environments (unusual install layout, corrupted metadata).
         # Log so operators have a signal rather than silently treating
@@ -871,7 +626,7 @@ def _load_policy_gates() -> tuple[PolicyGate, ...]:
                 cls = ep.load()
                 classes[index] = cls
             instance = cls()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 — one bad gate is skipped
             logger.warning(
                 "policy gate '%s' failed to load (%s); skipping",
                 getattr(ep, "name", "?"),
@@ -892,8 +647,6 @@ def _builtin_policy_gates() -> tuple[PolicyGate, ...]:
     gates only" contract (and its tests) stay unchanged. Each built-in gate
     is fail-open: it abstains (allows) whenever no rule applies.
     """
-    from mureo.policy.strategy_gate import StrategyPolicyGate
-
     return (StrategyPolicyGate(),)
 
 
@@ -928,7 +681,7 @@ def _evaluate_policy_gates(
     the scenario — the scenario is a bridge whose gate goes live while its
     tools and its analytics module stay unregistered, so its own budget gate
     guards tool names that cannot be dispatched. A distribution shipping a
-    *global* gate is worse rather than better: mureo-agency's read-only gate
+    *global* gate is worse rather than better: a third-party read-only gate
     would start refusing mutations while the runtime-context factory deciding
     *whose* account is being refused — which it registers in the same
     ``pyproject.toml`` — is still the OSS default, because that one is
@@ -942,15 +695,10 @@ def _evaluate_policy_gates(
     rest of the process. What is **not** cached is any failure; see
     :data:`_POLICY_GATE_CLASS_CACHE`.
     """
-    # Lazy-imported so the type is available for the isinstance guard
-    # without re-introducing the runtime import at module top (it lives
-    # under TYPE_CHECKING for the rest of this module).
-    from mureo.core.policy import PolicyDecision as _PolicyDecision
-
     for gate in (*_builtin_policy_gates(), *_load_policy_gates()):
         try:
             decision = gate.evaluate(name, arguments)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 — a raising gate abstains
             logger.warning(
                 "policy gate %r raised on '%s' (%s); abstain",
                 type(gate).__name__,
@@ -964,7 +712,7 @@ def _evaluate_policy_gates(
         # Treat any non-PolicyDecision return as a buggy abstain so
         # one broken gate cannot take mureo offline — the exact same
         # discipline as the per-call exception isolation above.
-        if not isinstance(decision, _PolicyDecision):
+        if not isinstance(decision, PolicyDecision):
             logger.warning(
                 "policy gate %r returned %r (not PolicyDecision) on '%s'; " "abstain",
                 type(gate).__name__,
@@ -975,193 +723,6 @@ def _evaluate_policy_gates(
         if not decision.allowed:
             return decision
     return None
-
-
-def _refuse_text_content(name: str, decision: PolicyDecision) -> list[Any]:
-    """Build the TextContent payload returned to the agent when a
-    policy gate refuses a tool call. Kept here so the message format
-    has one source of truth.
-    """
-    from mcp.types import TextContent
-
-    reason = decision.reason.strip() or "(no reason provided by the policy gate)"
-    body = (
-        f"Tool call refused by policy gate.\n"
-        f"  Tool: {name}\n"
-        f"  Reason: {reason}\n"
-    )
-    return [TextContent(type="text", text=body)]
-
-
-def _maybe_append_batch_reminder(result: list[Any], *, is_mutation: bool) -> list[Any]:
-    """Warn, on a mutation, that a batch has been open too long (#549).
-
-    Push, not pull. ``mureo_batch_status`` reports the same staleness, but a
-    caller who FORGOT the batch is open is by definition not asking — and every
-    mutation dispatched meanwhile is another entry silently joining a change
-    set it does not belong to. So the warning rides out on the mutation itself,
-    the same soft-enforcement shape as the STRATEGY.md reminder.
-
-    Re-emitted per mutation rather than latched once per process: each one adds
-    a member, so each one is a new instance of the problem, not a repeat of the
-    old one. Never refuses, never replaces the tool's content, never raises;
-    suppress with ``MUREO_DISABLE_BATCH_REMINDER=1``.
-    """
-    if not is_mutation:
-        # Reads add no members, so a read is not another instance of the
-        # problem — warning on one would only cost context.
-        return result
-
-    from mcp.types import TextContent
-
-    from mureo.mcp._handlers_batch import maybe_build_batch_reminder
-
-    warning = maybe_build_batch_reminder()
-    if warning is None:
-        return result
-    return [*result, TextContent(type="text", text=warning)]
-
-
-def _maybe_append_strategy_reminder(name: str, result: list[Any]) -> list[Any]:
-    """Best-effort soft-enforcement of the "strategy-driven" claim.
-
-    For built-in mutating tools, append a short TextContent reminder
-    listing STRATEGY.md section titles so the agent re-surfaces the
-    operator's declared strategy after every mutation. Never refuses,
-    never replaces the tool's content. Skipped when:
-
-    - ``MUREO_DISABLE_STRATEGY_REMINDER=1`` env var is set
-    - the tool is not a built-in mutating tool (read-only, discover,
-      plugin tools all skip)
-    - STRATEGY.md is empty / missing / unreadable
-
-    See :mod:`mureo.core.strategy_reminder` for the classification and
-    builder logic.
-    """
-    # Imported at the dispatcher's hot-path top rather than lazily on
-    # every call — review round 2 perf nit. TextContent is already in
-    # the module via TYPE_CHECKING; maybe_build_reminder is cheap.
-    from mcp.types import TextContent
-
-    from mureo.core.strategy_reminder import maybe_build_reminder
-
-    reminder = maybe_build_reminder(name)
-    if reminder is None:
-        return result
-    return [*result, TextContent(type="text", text=reminder)]
-
-
-def _maybe_append_plugin_strategy_reminder(name: str, result: list[Any]) -> list[Any]:
-    """Plugin counterpart of :func:`_maybe_append_strategy_reminder`.
-
-    Called only for a successful *mutating* plugin tool (the dispatch branch
-    has already consulted ``derive_semantics``), so the reminder fires for a
-    plugin mutation exactly as it does for a built-in one — closing the
-    strategy-reminder guardrail gap. Same soft-enforcement contract: never
-    refuses, never replaces the tool's content, best-effort.
-    """
-    from mcp.types import TextContent
-
-    from mureo.core.strategy_reminder import maybe_build_reminder_for_plugin
-
-    reminder = maybe_build_reminder_for_plugin(name)
-    if reminder is None:
-        return result
-    return [*result, TextContent(type="text", text=reminder)]
-
-
-async def _capture_plugin_reversal(
-    provider: MCPToolProvider, name: str, arguments: dict[str, Any]
-) -> dict[str, Any] | None:
-    """Best-effort runtime-correct reversal capture for a plugin mutation (#327).
-
-    Mirrors :func:`mureo.mcp.native_reversal.capture_before_state`: when the
-    provider opts into :class:`MCPReversibleToolProvider`, call its
-    ``capture_reversal`` **before** the mutation so it can read prior state and
-    return a reversal carrying the actual entity id + prior value — something a
-    static tool-definition ``meta`` reversal can never express.
-
-    Returns ``None`` (and the caller falls back to the static ``meta``
-    reversal) when the provider does not opt in, when there is no STATE.json in
-    cwd to record into (so we skip the read entirely), when the call fails, or
-    when the returned value is not a well-formed ``{operation: str, params:
-    dict}``. A capture *failure* must not block the mutation, so it never
-    raises one.
-
-    A **stop is not a failure** — :data:`mureo.core.control_flow
-    .STOP_EXCEPTIONS` (cancellation, KeyboardInterrupt, SystemExit) is
-    re-raised. mureo's MCP server
-    runs each tool call in a task and cancels it when the client goes away, so
-    degrading that to "no reversal" would swallow the caller's own cancellation
-    and let the dispatch carry straight on into the mutation, for a caller that
-    is no longer waiting for the result — and would do so while the provider's
-    capture was still unwinding (:mod:`mureo.amazon_ads.batch` gives a capture
-    a session of its own). Same rule as
-    :func:`mureo.mcp.tools_analytics_registry._handle_analytics_run` and
-    :meth:`mureo.amazon_ads.bridge.AmazonAdsBridge.capture_reversal`.
-    """
-    if not isinstance(provider, MCPReversibleToolProvider):
-        return None
-    capture = getattr(provider, "capture_reversal", None)
-    if not inspect.iscoroutinefunction(capture):
-        return None
-    # No STATE.json ⇒ nothing will be recorded; skip the (network) read.
-    if not (Path.cwd() / "STATE.json").is_file():
-        return None
-    try:
-        reversal = await capture(name, dict(arguments))
-    except STOP_EXCEPTIONS:
-        raise
-    except BaseException:  # noqa: BLE001 — capture must never block the mutation
-        logger.warning(
-            "plugin capture_reversal failed for %r; falling back to static "
-            "meta reversal",
-            name,
-            exc_info=True,
-        )
-        return None
-    if (
-        isinstance(reversal, dict)
-        and isinstance(reversal.get("operation"), str)
-        and isinstance(reversal.get("params"), dict)
-    ):
-        return reversal
-    return None
-
-
-def _maybe_append_learning_reset_notice(
-    name: str, arguments: dict[str, Any], result: list[Any]
-) -> list[Any]:
-    """Append the #548 learning-period notice to a reset-triggering call.
-
-    Fires ONLY when :func:`mureo.policy.learning_reset.classify_change` says
-    the call restarts an automated bid strategy's learning period — a small,
-    evidence-backed set — so an ordinary read or a rename appends nothing. An
-    UNKNOWN verdict appends nothing either: it would fire on every mutation of
-    every platform mureo has no trigger list for, and a notice that always
-    fires is a notice nobody reads (the pre-flight tool still reports UNKNOWN
-    honestly when asked).
-
-    This runs AFTER the call, so for the call it rides on it is a record, not
-    a veto — MCP gives mureo no interposed confirmation step. What it buys is
-    the NEXT change in a troubleshooting sequence: the agent now knows the
-    campaign has just re-entered learning. The before-the-change surfaces are
-    ``mureo_learning_reset_preflight`` and the ``## Guardrails`` refusal.
-
-    Best-effort and never raises: a notice must not break a tool call.
-    """
-    try:
-        from mcp.types import TextContent
-
-        from mureo.policy.learning_reset import load_preflight, preflight_notice
-
-        notice = preflight_notice(load_preflight(name, arguments))
-        if notice is None:
-            return result
-        return [*result, TextContent(type="text", text=notice)]
-    except Exception:  # noqa: BLE001 — never let a notice break a tool call
-        logger.debug("learning-reset notice failed for %r", name, exc_info=True)
-        return result
 
 
 # Once-per-process latch: the stale-version banner is appended to the first
@@ -1183,17 +744,20 @@ def _maybe_append_staleness_warning(result: list[Any]) -> list[Any]:
     if _staleness_warned:
         return result
     try:
-        from mureo.core.version_staleness import staleness_warning
+        # Startup cost (~5 ms CPU): the version check and ``packaging`` behind
+        # it are deferred to the first tool call (#863). Read through the
+        # module so a monkeypatched ``staleness_warning`` is honoured.
+        from mureo.core import (  # noqa: PLC0415 — startup cost (#863)
+            version_staleness,
+        )
 
-        warning = staleness_warning()
+        warning = version_staleness.staleness_warning()
         if warning is None:
             return result
         _staleness_warned = True
         logger.warning("%s", warning)
-        from mcp.types import TextContent
-
         return [*result, TextContent(type="text", text=warning)]
-    except Exception:  # noqa: BLE001 - a version check must never break a tool call
+    except Exception:  # noqa: BLE001 — a version check must never break a tool call
         logger.debug("staleness warning check failed", exc_info=True)
         return result
 
@@ -1214,18 +778,51 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
     every mutation. Soft enforcement only — never refuses. See
     :mod:`mureo.core.strategy_reminder`.
 
+    Whatever the family and whatever the exit — result, refusal, denial
+    or exception — the call leaves exactly one journal record (#758). See
+    :mod:`mureo.mcp.journal` and :mod:`mureo.mcp._journal_hook`.
+
     Raises:
         ValueError: Unknown tool name, schema-invalid arguments, or a
             missing required parameter.
+        ToolSchemaUnusableError: The tool's ``inputSchema`` cannot check this
+            call (see :mod:`mureo.mcp._tool_validation`); no handler runs.
     """
-    decision = _evaluate_policy_gates(name, arguments)
+    with journal_call(name, arguments) as call:
+        return await _gated_dispatch(name, arguments, call)
+
+
+async def _gated_dispatch(
+    name: str, arguments: dict[str, Any], call: JournalledCall
+) -> list[Any]:
+    """Gate, validate, preflight and dispatch one call, telling ``call``
+    which exit was taken so the journal records this call exactly once."""
+    # #758 phase 2: ``reason`` is mureo's parameter, not the handler's, and it
+    # comes off first so that every exit below records it and none of them
+    # passes it on. Bound to the task further down, where append_action_log
+    # reads it without any of the five recorders having to forward it.
+    reason, handler_args = take_rationale(call, name, arguments, _REASON_TOOLS)
+    # #848: ``expected`` / ``decision_id`` come off the same way, for the
+    # same reason; bound to the task below next to the rationale.
+    ops, handler_args = take_ops_params(call, name, handler_args, _OPS_TOOLS)
+    decision = _evaluate_policy_gates(name, handler_args)
     if decision is not None:
+        call.denied(decision.reason)
         return _refuse_text_content(name, decision)
     # Schema-validate AFTER the gate decision (a policy denial is absolute and
     # need not depend on arg validity) but BEFORE any handler, before-state
     # capture, or real-spend API call — so an out-of-bounds budget/bid is
-    # rejected before it can reach a live campaign.
-    _validate_tool_input(name, arguments)
+    # rejected before it can reach a live campaign. On the FULL arguments:
+    # the served schema is the one ``reason`` was injected into.
+    try:
+        _validate_tool_input(name, arguments)
+    except ValueError as exc:
+        call.invalid_args(exc)
+        raise
+    enforce_ops_call(call, name, reason, ops, handler_args, _OPS_TOOLS)
+    refusal = _builtin_refusal(name, call)
+    if refusal is not None:
+        return refusal
     # #547: size a bulk exclusion / block / negative-keyword batch against the
     # account's own recent delivery before it is applied. Runs here rather than
     # in a PolicyGate because it needs one AWAITED platform read and the gate
@@ -1233,16 +830,41 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
     # lands before any mutation. No-ops (and issues no read) for every tool
     # that is not a registered exclusion surface, and for an operator who wrote
     # no exclusion rule in STRATEGY.md ## Guardrails.
-    preflight = await exclusion_impact_preflight(name, arguments)
-    if preflight.refusal_reason is not None:
-        return exclusion_refusal_content(preflight)
-    result = append_exclusion_impact_notice(
-        await _dispatch_tool(name, arguments), preflight
-    )
+    with (
+        bind_call_reason(reason),
+        ops_call_scope(call, name, ops, handler_args, _OPS_TOOLS, reason),
+    ):
+        preflight = await exclusion_impact_preflight(name, handler_args)
+        if preflight.refusal_reason is not None:
+            call.refused(preflight.refusal_reason)
+            return exclusion_refusal_content(preflight)
+        result = append_exclusion_impact_notice(
+            call.completed(await _dispatch_tool(name, handler_args)), preflight
+        )
+    return _append_result_notices(name, handler_args, result)
+
+
+def _builtin_refusal(name: str, call: JournalledCall) -> list[Any] | None:
+    """A built-in tool's refusal when a serving plugin holds the account.
+
+    Journaled as ``refused``, like the exclusion preflight's refusal: the
+    call was stopped before any handler, not answered by the platform.
+    """
+    refusal = builtin_refusal(name, tool_family(name))
+    if refusal is not None:
+        failure = failure_of(refusal)
+        call.refused(failure.detail if failure is not None else "")
+    return refusal
+
+
+def _append_result_notices(
+    name: str, handler_args: dict[str, Any], result: list[Any]
+) -> list[Any]:
+    """The notices a dispatched call's result carries on its way out."""
     # #548: a change that restarts an automated bid strategy's learning period
     # says so in its own result, so the next change in a troubleshooting
     # sequence is not made blind. No-op for everything else.
-    result = _maybe_append_learning_reset_notice(name, arguments, result)
+    result = _maybe_append_learning_reset_notice(name, handler_args, result)
     # Push, not pull: if this MCP process is older than the mureo installed on
     # disk (operator upgraded but did not fully restart Claude), append a
     # one-time restart warning so the agent surfaces it WITHOUT having to ask
@@ -1338,7 +960,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
             result = await provider.handle_mcp_tool(name, arguments)
         except KeyboardInterrupt:
             raise
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001 — recorded, then re-raised
             # Record the failed call, then re-raise unchanged so the MCP
             # framework surfaces a clean tool error exactly as before
             # (no server crash, no silently-swallowed error).
@@ -1347,7 +969,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
                 arguments=arguments,
                 source=source,
                 ok=False,
-                error=repr(exc),
+                # Curated, never ``repr``: see ``_journal_hook.failed`` (#603).
+                error=exception_text(exc),
             )
             raise
         # The call returned, so ``ok`` (= "did not raise") stays True. But a
@@ -1374,7 +997,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
             # mutation did not change platform state, so promoting it would
             # log a phantom action (and, via a declared reversal, leave a
             # phantom executable rollback). Mirrors native_reversal's
-            # _is_error_result skip for built-in mutations. The jsonl audit
+            # is_error_result skip for built-in mutations. The jsonl audit
             # (above) still captures the attempt regardless.
             if record_mutations and not is_error_result(result):
                 # Prefer the runtime-correct reversal captured before the
@@ -1407,130 +1030,46 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
     raise ValueError(f"Unknown tool: {name}")
 
 
+def _tool_families_view() -> tuple[tuple[frozenset[str], str], ...]:
+    """``(tool names, journal family label)`` pairs, in :func:`_dispatch_tool`
+    order, so the journal can never name a different branch than the one
+    that ran (#758).
+
+    Published to :mod:`mureo.mcp._server_slots` for the journal hook (#879).
+    The name sets are read from this module's globals at CALL time, not
+    captured here, so a test that rebinds one (``monkeypatch.setattr``) or
+    reloads the module is answered from the current binding.
+    """
+    return (
+        (_GOOGLE_ADS_NAMES, "google_ads"),
+        (_META_ADS_NAMES, "meta_ads"),
+        (_SEARCH_CONSOLE_NAMES, "search_console"),
+        (_ROLLBACK_NAMES, "rollback"),
+        (_BATCH_NAMES, "batch"),
+        (_CHANGE_IMPORT_NAMES, "change_import"),
+        (_ANALYSIS_NAMES, "analysis"),
+        (_MUREO_CONTEXT_NAMES, "mureo_context"),
+        (_ANALYTICS_REGISTRY_NAMES, "analytics"),
+        (_LEARNING_NAMES, "learning"),
+        (_LEARNING_PREFLIGHT_NAMES, "learning_preflight"),
+        (_CREATIVE_STUDIO_NAMES, "creative_studio"),
+        (_PLUGIN_NAMES, "plugin"),
+    )
+
+
 # ---------------------------------------------------------------------------
 # MCP server setup & entry point
 # ---------------------------------------------------------------------------
 
 
-def _workspace_instruction() -> str:
-    """Server-level instructions that name the workspace this server is bound to.
-
-    Some hosts expose *every* configured MCP server to *every* conversation at
-    once, with no way to scope a conversation to one of them. When more than one
-    mureo server is configured (one per workspace), the model has no signal about
-    which workspace a given server is bound to and can route a tool call to the
-    wrong one. Single-process, cwd-scoped hosts (e.g. Claude Code) are unaffected.
-
-    Naming the bound workspace in the server's ``instructions`` (part of the MCP
-    ``InitializeResult`` the client shows the model) gives the model the signal it
-    needs to pick the right server and to notice a mismatch instead of proceeding.
-
-    Returns ``""`` for the default single-workspace install — see
-    :func:`_server_instructions` for why that matters.
-    """
-    # Lazy import mirrors the throttle path above (``_acquire_plugin_throttle``):
-    # keeping it inside the function pre-empts a cycle should
-    # ``mureo.core.runtime_context`` ever reference MCP types.
-    from mureo.core.runtime_context import (
-        DEFAULT_WORKSPACE_ID,
-        RuntimeContextFactoryError,
-        get_runtime_context,
-    )
-
-    try:
-        workspace_id = get_runtime_context().workspace_id
-    except RuntimeContextFactoryError:
-        # A misconfigured factory is a real error, but it must surface where it
-        # already does (first tool call), not by refusing to start the server.
-        # Omit instructions and let startup proceed unchanged.
-        return ""
-    if workspace_id == DEFAULT_WORKSPACE_ID:
-        return ""
-    return (
-        f"This mureo server is bound to workspace {workspace_id!r}. Every tool "
-        f"here reads and writes ONLY that workspace's data. If the user is "
-        f"working on a different client/workspace, do NOT use this server — use "
-        f"the mureo server bound to that workspace instead. Never assume a tool "
-        f"call here acts on any workspace other than {workspace_id!r}."
-    )
-
-
-def _platform_model_instruction() -> str:
-    """The registered platform delivery models this server actually serves (#648).
-
-    ``instructions`` is the only always-on prose slot an MCP server has: the
-    client receives it inside the ``initialize`` response, before any tool
-    call, and it does not depend on a description matching. That is precisely
-    what a contributed ``SKILL.md`` cannot offer — it is description-matched
-    and read on demand, so a plugin's account of how its platform really works
-    was never read on the routine reporting paths where a borrowed mental
-    model does its damage.
-
-    Scoped to what this server serves and to who contributed it, so a platform
-    this server does not serve (uninstalled, or switched off by
-    ``MUREO_DISABLE_*``) contributes nothing, and no plugin can publish text
-    under another platform's name. Returns ``""`` when no in-scope platform has
-    registered a model — which is every install with no such plugin, mureo core
-    shipping none of its own.
-    """
-    # Lazy import for the same reason as the runtime-context import above:
-    # nothing in the policy package is needed to define the tool list, and
-    # keeping it out of module import order pre-empts a cycle.
-    from mureo.policy.platform_model import platform_model_instructions
-
-    return platform_model_instructions(_plugin_tool_owners())
-
-
 def _plugin_tool_owners() -> dict[str, str]:
-    """Which provider contributed each plugin tool this server exposes (#648).
-
-    The ownership map ``platform_model_instructions`` decides scope from. Only
-    plugin tools appear: mureo's own built-in tools are deliberately absent, so
-    a third-party model claiming ``google_ads_`` or ``meta_ads_`` matches
-    nothing and renders nothing. Core registers no models, so leaving its tools
-    unowned costs nothing and removes a whole class of impersonation.
-
-    The owner is the breadcrumb ``collect_plugin_tools`` stamps from
-    ``ProviderEntry.name`` — the registry key, which is itself first-wins
-    protected — rather than an attribute the instance could restyle later. The
-    fallback to ``name`` covers the ``__slots__`` provider whose stamp the
-    collector had to skip.
-
-    Intersected with ``_ALL_TOOLS``: a dispatch entry with no exposed tool is
-    not a served tool, and only a served tool puts a platform in scope.
-    """
-    exposed = frozenset(tool.name for tool in _ALL_TOOLS)
-    owners: dict[str, str] = {}
-    for name, provider in _PLUGIN_DISPATCH.items():
-        if name not in exposed:
-            continue
-        owner = getattr(provider, "_mureo_provider_name", None) or getattr(
-            provider, "name", None
-        )
-        if isinstance(owner, str) and owner:
-            owners[name] = owner
-    return owners
+    """:func:`~mureo.mcp.tool_provider.served_tool_owners` for this server."""
+    return served_tool_owners(_ALL_TOOLS, _PLUGIN_DISPATCH)
 
 
 def _server_instructions() -> str | None:
-    """Compose the server's MCP ``instructions``, or ``None`` if there is none.
-
-    Two contributions today — the bound-workspace notice and the per-platform
-    delivery models (#648) — joined only when non-empty.
-
-    Returns ``None`` when both are empty, which is the default single-workspace
-    install with no platform model registered: its ``InitializeResult`` stays
-    byte-identical, so standalone OSS users see no change. A multi-workspace
-    install with no models gets exactly the workspace string it got before.
-    """
-    sections = [
-        section
-        for section in (_workspace_instruction(), _platform_model_instruction())
-        if section
-    ]
-    if not sections:
-        return None
-    return "\n\n".join(sections)
+    """:func:`~mureo.mcp.server_instructions.server_instructions` for this server."""
+    return server_instructions(_ALL_TOOLS, _plugin_tool_owners())
 
 
 def _create_server() -> Server:
@@ -1543,6 +1082,9 @@ def _create_server() -> Server:
 
     @server.call_tool()  # type: ignore[untyped-decorator]
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
+        # Which client is on the other end, for the journal (#758). Once per
+        # process, best-effort — never fails a call. See the hook module.
+        capture_client_info(server)
         return await handle_call_tool(name, arguments)
 
     return server
@@ -1557,3 +1099,27 @@ async def main() -> None:
             write_stream,
             server.create_initialization_options(),
         )
+
+
+# Which plugins serve a built-in platform this run serves, under which prefix
+# (mureo.mcp.serving_providers). Refilled in place like ``_PLUGIN_DISPATCH``.
+_serving = serving_providers(
+    _plugin_tool_owners(),
+    _PLUGIN_DISPATCH,
+    {family: names for names, family in _tool_families_view() if names},
+)
+_SERVING_PROVIDERS.clear()
+_SERVING_PROVIDERS.update(_serving)
+del _serving
+
+# Published for the hook modules below this one (#879): they import
+# :mod:`mureo.mcp._server_slots` at top level instead of this module. Last, so
+# every name assigned here exists; a reload re-publishes the fresh objects.
+_server_slots.tool_families = _tool_families_view
+# Bound at publish time on purpose: no test monkeypatches ``handle_call_tool``.
+_server_slots.dispatcher = handle_call_tool
+# A lambda, not the function: resolved from this module's globals per call, so
+# a monkeypatched ``_evaluate_policy_gates`` steers the hooks too.
+_server_slots.policy_evaluator = lambda name, arguments: _evaluate_policy_gates(
+    name, arguments
+)

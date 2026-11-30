@@ -28,13 +28,11 @@ Meta modules import it from.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from mureo.context.platform_accounts import account_ids_match
 from mureo.context.state_codec import parse_state
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from mureo.core import runtime_context
 
 
 def _workspace_state_path() -> Path:
@@ -46,25 +44,20 @@ def _workspace_state_path() -> Path:
     (``store.state_path`` → ``store.workspace / STATE.json``) via the runtime
     context, so the conversion override is read from the same file it is
     written to — even under an agency / alternate ``StateStore`` where the
-    workspace diverges from the process cwd. ``get_runtime_context`` is
-    imported lazily to avoid an import cycle (``runtime_context`` builds on
-    ``context``). Any failure falls back to the cwd convention.
+    workspace diverges from the process cwd. Any failure falls back to the
+    cwd convention.
     """
-    from pathlib import Path as _Path
-
     try:
-        from mureo.core.runtime_context import get_runtime_context
-
-        store = get_runtime_context().state_store
+        store = runtime_context.get_runtime_context().state_store
         attr = getattr(store, "state_path", None)
         if attr is not None:
-            return _Path(attr)
+            return Path(attr)
         workspace = getattr(store, "workspace", None)
         if workspace is not None:
-            return _Path(workspace) / "STATE.json"
+            return Path(workspace) / "STATE.json"
     except Exception:  # noqa: BLE001 — best-effort; never break a live read.
         pass
-    return _Path("STATE.json")
+    return Path("STATE.json")
 
 
 def load_conversion_action_types(
@@ -98,8 +91,9 @@ def load_conversion_action_types(
         doc = parse_state(state_path.read_text(encoding="utf-8"), strict=False)
     except Exception:  # noqa: BLE001 — never break a live analysis on a bad file.
         # parse_state can raise OSError / ContextFileError / ValueError
-        # (JSONDecodeError) AND AttributeError/TypeError on non-object JSON;
-        # a best-effort override read must swallow all of them.
+        # (JSONDecodeError, or a section that is not an object) AND TypeError
+        # on a malformed action_log; a best-effort override read must swallow
+        # all of them.
         return None
     if doc.platforms is None:
         return None

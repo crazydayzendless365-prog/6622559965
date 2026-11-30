@@ -16,6 +16,7 @@ _run_report / _search and friends are mocked.
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from types import SimpleNamespace
 from typing import Any
@@ -172,9 +173,14 @@ class TestAnalysisConstants:
 
     @pytest.mark.unit
     def test_get_comparison_date_ranges_unknown_period(self) -> None:
-        """Unknown periods default to 7 days."""
-        current, previous = _get_comparison_date_ranges("UNKNOWN_PERIOD")
-        assert "BETWEEN" in current
+        """Unknown periods are refused, not quietly reported as 7 days (#718).
+
+        The old behaviour returned a 7-day window for any unrecognised
+        period, so a caller asking for one window got numbers for another
+        with no error — the #134 failure mode.
+        """
+        with pytest.raises(ValueError, match="cannot be compared"):
+            _get_comparison_date_ranges("UNKNOWN_PERIOD")
 
     @pytest.mark.unit
     def test_get_comparison_date_ranges_no_overlap(self) -> None:
@@ -697,9 +703,7 @@ class TestSearchTermsAnalysisMixin:
         client.get_search_terms_report.side_effect = [terms_current, terms_prev]
         client.list_negative_keywords.return_value = []
 
-        result = await client.suggest_negative_keywords(
-            "123", use_intent_analysis=False
-        )
+        result = await client.suggest_negative_keywords("123")
         assert result["target_cpa"] == 3000.0
         assert result["target_cpa_source"] == "bidding_strategy"
         # expensive term: cost 5000 > 3000*1.5=4500 → exclusion candidate
@@ -728,9 +732,7 @@ class TestSearchTermsAnalysisMixin:
             terms,  # previous period (identical → treated as existing terms)
         ]
         client.list_negative_keywords.return_value = []
-        result = await client.suggest_negative_keywords(
-            "123", use_intent_analysis=False
-        )
+        result = await client.suggest_negative_keywords("123")
         assert len(result["suggestions"]) >= 1
         assert result["suggestions"][0]["recommended_match_type"] == "PHRASE"
 
@@ -778,9 +780,10 @@ class TestSearchTermsAnalysisMixin:
         client.list_keywords.return_value = []
         client.list_negative_keywords.return_value = []
 
-        result = await client.review_search_terms("123", use_intent_analysis=False)
+        result = await client.review_search_terms("123")
         assert result["summary"]["add_count"] >= 1
         assert result["summary"]["exclude_count"] >= 1
+        assert "intent_analysis" not in result
 
     @pytest.mark.unit
     def test_classify_search_term_rule1_add(self) -> None:
@@ -839,7 +842,7 @@ class TestSearchTermsAnalysisMixin:
 
     @pytest.mark.unit
     def test_classify_search_term_rule3_add_high_ctr(self) -> None:
-        """Rule 3: CV=0 & Click>=20 & CTR>=3% → add PHRASE (score=50)。"""
+        """Rule 3: CV=0 & Click>=20 & CTR>=3% → add PHRASE (score=50)."""
         client = self._make_client()
         add: list[dict[str, Any]] = []
         client._classify_search_term(
@@ -866,7 +869,7 @@ class TestSearchTermsAnalysisMixin:
 
     @pytest.mark.unit
     def test_classify_search_term_rule4_exclude(self) -> None:
-        """Rule 4: CV=0 & cost>=CPA*2 → exclude EXACT (score=80)。"""
+        """Rule 4: CV=0 & cost>=CPA*2 → exclude EXACT (score=80)."""
         client = self._make_client()
         exclude: list[dict[str, Any]] = []
         # clicks=10, impressions=1000 → CTR=1%, so Rule 3 does not match.
@@ -893,7 +896,7 @@ class TestSearchTermsAnalysisMixin:
 
     @pytest.mark.unit
     def test_classify_search_term_rule5_low_ctr(self) -> None:
-        """Rule 5: CV=0 & Click>=30 & CTR<1% → exclude EXACT (score=60)。"""
+        """Rule 5: CV=0 & Click>=30 & CTR<1% → exclude EXACT (score=60)."""
         client = self._make_client()
         exclude: list[dict[str, Any]] = []
         client._classify_search_term(
@@ -977,6 +980,9 @@ class TestSearchTermsAnalysisMixin:
 # =====================================================================
 
 
+_KEYWORDS_LOGGER = "mureo.google_ads._analysis_keywords"
+
+
 class TestKeywordsAnalysisMixin:
     """Tests for _KeywordsAnalysisMixin."""
 
@@ -1032,10 +1038,33 @@ class TestKeywordsAnalysisMixin:
 
     @pytest.mark.unit
     async def test_get_keyword_performance_exception(self) -> None:
+        """The read itself raises; the composite caller decides (#900)."""
         client = self._make_client()
-        client._search.side_effect = Exception("API error")
-        results = await client._get_keyword_performance("123")
-        assert results == []
+        client._search.side_effect = RuntimeError("API error")
+        with pytest.raises(RuntimeError):
+            await client._get_keyword_performance("123")
+
+    @pytest.mark.unit
+    async def test_audit_keywords_read_failure_is_null(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failed keyword read is unknown (None), not "no keywords" (#900)."""
+        client = self._make_client()
+        client._search.side_effect = RuntimeError("secret-bearing API error")
+        with caplog.at_level(logging.WARNING, logger=_KEYWORDS_LOGGER):
+            result = await client.audit_keywords("123", target_cpa=3000.0)
+
+        for key in ("total_keywords", "avg_cvr", "recommendations", "summary"):
+            assert key in result
+            assert result[key] is None
+        assert result["target_cpa"] == 3000.0
+        messages = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == _KEYWORDS_LOGGER and r.levelno >= logging.WARNING
+        ]
+        assert messages == ["Failed to retrieve keyword performance (RuntimeError)"]
+        assert not any("secret-bearing" in m for m in messages)
 
     @pytest.mark.unit
     def test_evaluate_keyword_rule1_broad_no_cv(self) -> None:
@@ -1059,7 +1088,7 @@ class TestKeywordsAnalysisMixin:
 
     @pytest.mark.unit
     def test_evaluate_keyword_rule2_no_cv_many_clicks(self) -> None:
-        """Rule 2: CV=0 & Click>50 → pause。"""
+        """Rule 2: CV=0 & Click>50 → pause."""
         kw = {
             "text": "kw",
             "criterion_id": "1",
@@ -1079,7 +1108,7 @@ class TestKeywordsAnalysisMixin:
 
     @pytest.mark.unit
     def test_evaluate_keyword_rule3_phrase_high_cvr(self) -> None:
-        """Rule 3: PHRASE & CVR>avg*1.5 → add_exact。"""
+        """Rule 3: PHRASE & CVR>avg*1.5 → add_exact."""
         kw = {
             "text": "kw",
             "criterion_id": "1",
@@ -1100,7 +1129,7 @@ class TestKeywordsAnalysisMixin:
 
     @pytest.mark.unit
     def test_evaluate_keyword_rule4_exact_low_imp(self) -> None:
-        """Rule 4: EXACT & Imp<50 → expand_to_phrase。"""
+        """Rule 4: EXACT & Imp<50 → expand_to_phrase."""
         kw = {
             "text": "kw",
             "criterion_id": "1",
@@ -1415,7 +1444,7 @@ class TestRsaAnalysisMixin:
         ``descriptions`` came back empty on every live account (#588).
         """
         from google.ads.googleads import util
-        from google.ads.googleads.v23.services.types.google_ads_service import (
+        from google.ads.googleads.v25.services.types.google_ads_service import (
             GoogleAdsRow,
         )
 
@@ -1620,7 +1649,7 @@ class TestAuctionAnalysisMixin:
         "1", while DESKTOP is 4 — matched nothing (#588).
         """
         from google.ads.googleads import util
-        from google.ads.googleads.v23.services.types.google_ads_service import (
+        from google.ads.googleads.v25.services.types.google_ads_service import (
             GoogleAdsRow,
         )
 

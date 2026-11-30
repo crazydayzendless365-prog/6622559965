@@ -54,11 +54,36 @@ import pytest
 _WEB = Path(__file__).resolve().parent.parent / "mureo" / "_data" / "web"
 
 # The pure logic module and the renderer that consumes it (#540).
-_REPORTS_ASSETS = ("reports_logic.js", "dashboard.js")
+_REPORTS_ASSETS = (
+    "reports_logic.js",
+    "dashboard_reports.js",
+    "dashboard_reports_report.js",
+    "dashboard_reports_overview.js",
+    "dashboard_reports_cards.js",
+    "dashboard_reports_triage.js",
+    "dashboard_reports_state.js",
+)
 
 
 def _read(name: str) -> str:
     return (_WEB / name).read_text(encoding="utf-8")
+
+
+#: The Reports rendering layer, split three ways by #687. A test that asserts
+#: about symbols on both sides of that split reads the whole layer rather than
+#: guessing which file a given renderer ended up in.
+_REPORTS_LAYER = (
+    "dashboard_reports.js",
+    "dashboard_reports_report.js",
+    "dashboard_reports_overview.js",
+    "dashboard_reports_cards.js",
+    "dashboard_reports_triage.js",
+    "dashboard_reports_state.js",
+)
+
+
+def _read_layer() -> str:
+    return "\n".join(_read(name) for name in _REPORTS_LAYER)
 
 
 def _read_reports() -> str:
@@ -103,18 +128,28 @@ def test_client_card_withholds_kpis_when_an_account_is_double_counted() -> None:
     # That the nulling CONDITION is the right way round is proved by
     # tests/js/reports_logic.test.js, which executes it; this pin only says
     # the helper still exists and is still where the card gets its figures.
-    assert "aggregateClientKpis(summary)" in _read("dashboard.js")
+    assert "aggregateClientKpis(summary)" in _read("dashboard_reports_cards.js")
 
 
 @pytest.mark.unit
 def test_a_flagged_card_cannot_read_as_a_healthy_one() -> None:
-    """A conflicted card carries a visible modifier class AND a note, so the
-    at-a-glance grid never shows a flagged client as ordinary."""
-    js = _read_reports()
+    """A conflicted card carries a visible modifier class AND a mark that is
+    not colour, so the at-a-glance grid never shows a flagged client as
+    ordinary.
+
+    The mark used to be the conflict SENTENCE, rendered inside the card. It
+    is now a short badge: on a 27-client grid the sentences were three red
+    paragraphs inside a 230px card, and every one of them was already on
+    screen in the alert list directly above. The explanation moved there and
+    to the client's own detail view; what stayed is the state.
+    """
+    js = _read("dashboard_reports_cards.js")
     css = _read("app.css")
-    assert "reports-client-card-conflict" in js
+    card = _function_body(js, "function buildClientCard(")
+    assert 'card.classList.add("is-conflicted")' in card
+    assert "reports-client-card-badge" in card
     assert ".reports-client-card.is-conflicted" in css
-    assert ".reports-client-card-conflict" in css
+    assert ".reports-client-card-badge {" in css
 
 
 @pytest.mark.unit
@@ -178,7 +213,6 @@ def test_freshness_and_conflict_strings_are_localized_in_both_locales() -> None:
     data = json.loads(_read("i18n.json"))
     for key in (
         "dashboard.reports_conflict_double_counted",
-        "dashboard.reports_conflict_kpis_withheld",
         "dashboard.reports_conflict_unknown_key",
         "dashboard.reports_conflict_unknown_key_no_account",
         "dashboard.reports_platform_updated",
@@ -204,7 +238,9 @@ def test_untrusted_keys_and_names_can_wrap() -> None:
         ".report-card-name",
         ".report-card-conflict",
         ".reports-client-card-name",
-        ".reports-client-card-conflict",
+        # Where the index states a conflict now: one grouped alert row above
+        # the grid, whose per-client lines interpolate the keys.
+        ".reports-triage-detail-row",
     ):
         body = css.split(rule + " {", 1)
         assert len(body) == 2, f"{rule} rule missing"
@@ -255,7 +291,7 @@ def test_the_extracted_logic_is_not_re_implemented_in_the_renderer() -> None:
     """One definition, executed by ``node --test tests/js/``. A copy left
     behind in dashboard.js would shadow the tested one and drift from it
     silently — which is the exact failure #540 exists to end."""
-    dashboard = _read("dashboard.js")
+    dashboard = _read("dashboard_reports_state.js")
     logic = _read("reports_logic.js")
     for fn in (
         "aggregateClientKpis",
@@ -302,7 +338,7 @@ def test_the_card_renders_a_spend_only_when_one_was_not_withheld() -> None:
     the worst outcome in the feature: a healthy client reads "—" while the
     double-counted one — whose figures were withheld precisely so nobody
     triages by them — is the only card showing a number."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_cards.js")
     card = _function_body(js, "function buildClientCard(")
     assert "kpis.spend != null ? formatNumber(kpis.spend) : " in card, (
         "the spend cell no longer tests `kpis.spend != null` first — a "
@@ -322,22 +358,29 @@ def test_the_card_renders_a_spend_only_when_one_was_not_withheld() -> None:
 
 
 @pytest.mark.unit
-def test_the_withheld_warning_fires_on_the_conflicted_card() -> None:
-    """The other flip: `if (!kpis.doubleCounted)` would put "these figures
-    are withheld" on every healthy card and remove it from the one card it
-    describes — leaving the conflicted client silently short of KPIs with no
-    stated reason. Pinned as: the branch tests the TRUTHY case, and the
-    withheld string is reachable only from inside it."""
-    js = _read("dashboard.js")
+def test_the_withheld_card_still_says_why_before_its_cells() -> None:
+    """A card that withholds a client's totals prints "—" where the figure
+    belongs, and a dash on its own reads as zero — which is #638, on this
+    exact grid. So the card must state the reason, and state it ABOVE the
+    cells.
+
+    The reason used to be a sentence the card composed from
+    ``kpis.doubleCounted``. It is now a badge out of the triage layer, which
+    raises its two withholding kinds from the SAME two conditions that null
+    the figures — ``tests/js/reports_triage.test.js`` asserts that link
+    directly ("a withheld card always says why"), which a substring pin
+    could never do. What is pinned here is that the card renders those
+    badges, and renders them first."""
+    js = _read_layer()
     card = _function_body(js, "function buildClientCard(")
-    assert "if (kpis.doubleCounted) {" in card, (
-        "the withheld-KPIs warning no longer branches on the truthy "
-        "doubleCounted case"
-    )
-    branch = card.split("if (kpis.doubleCounted) {", 1)[1].split("\n    }", 1)[0]
-    assert "dashboard.reports_conflict_kpis_withheld" in branch
-    # …and nowhere else, so it cannot also be emitted on a healthy card.
-    assert js.count("dashboard.reports_conflict_kpis_withheld") == 1
+    assert "reports-client-card-badge" in card
+    assert card.index("reports-client-card-badges") < card.index(
+        'krow.className = "reports-client-card-kpis"'
+    ), "the state is stated after the cells it explains"
+    # The badges are the layer's own verdict, not a second opinion the card
+    # forms about the same payload.
+    grid = _function_body(js, "function renderReportsIndexGrid(")
+    assert "triageClientBadges(model.triage, i)" in grid
 
 
 @pytest.mark.unit
@@ -347,7 +390,7 @@ def test_a_stale_freshness_marks_the_card_stale() -> None:
     every up-to-date card renders in stale-red and the stale one renders
     clean — the failure mode the freshness work exists to prevent. Both the
     client card and the per-platform card carry it."""
-    js = _read("dashboard.js")
+    js = _read_layer()
     client_card = _function_body(js, "function buildClientCard(")
     assert (
         '(cardFresh.stale ? " is-stale" : "")' in client_card
@@ -370,7 +413,7 @@ def test_the_renderer_asks_the_logic_module_rather_than_re_deciding() -> None:
     card. A renderer that re-derived "is this double-counted?" from
     ``platform_conflicts`` itself would drift from the tested condition the
     first time the wire grows a third kind."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_cards.js")
     card = _function_body(js, "function buildClientCard(")
     assert "aggregateClientKpis(summary)" in card
     assert "reportsCardFreshness(summary)" in card
@@ -391,7 +434,7 @@ def test_the_period_fallback_asks_hasfigures_not_the_rendered_values() -> None:
     Pinned separately from the card because ``aggregateClientKpis`` has two
     call sites, and a structure pin on one of them says nothing about the
     other."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_cards.js")
     fetch = _function_body(js, "async function fetchClientCardSummary(")
     assert (
         "aggregateClientKpis(summary)" in fetch
@@ -414,14 +457,14 @@ def test_a_conflicted_platform_card_points_at_the_repair_command() -> None:
     STATE.json by hand.
 
     A pointer, not a button. Since #631 the signal agrees with mureo's
-    write-time answer (the correct key in the reported incident,
-    ``logly_ads_context``, no longer fires it), but agreeing about the key is
+    write-time answer (a bridge's real provider name, such as
+    ``acme_ads_context``, no longer fires it), but agreeing about the key is
     not deciding the repair: removal needs the DOCUMENT to show the entry
     wrong and is refused for one carrying ``conversion_action_types``
     (#616/#617), and none of that evidence crosses the wire. The card
     therefore names the command and nothing more.
     """
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_report.js")
     css = _read("app.css")
     catalog = json.loads(_read("i18n.json"))
     assert "reportsRepairHint(conflicts)" in js
@@ -447,15 +490,25 @@ def test_a_double_counted_client_card_names_the_command_that_clears_it() -> None
     good. The hint under a duplicate therefore names the flag that records the
     operator's decision — the same one the CLI accepts.
     """
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_report.js")
     catalog = json.loads(_read("i18n.json"))
-    card = _function_body(js, "function buildClientCard(")
-    assert "reportsRepairHint(conflicts)" in card, (
-        "the client index card no longer offers a way out — this is the "
+    # The way out is no longer inside the 230px card — it is one click away
+    # in the alert row above the grid (grouped by kind, every row carrying
+    # its next step) and on the client's own detail view, where the
+    # per-platform conflict note has always named it. What may never happen
+    # is a withheld total with nothing anywhere that clears it.
+    platform_card = _function_body(js, "function buildReportCard(")
+    assert "reportsRepairHint(conflicts)" in platform_card, (
+        "the client's detail view no longer offers a way out — this is the "
         "surface that withholds the client's totals"
     )
-    assert "reports-client-card-conflict-hint" in card
-    assert ".reports-client-card-conflict-hint" in _read("app.css")
+    assert "report-card-conflict-hint" in platform_card
+    assert ".report-card-conflict-hint" in _read("app.css")
+    # …and the alert row above the grid names it too, through the same
+    # string, chosen by kind in reports_triage.js.
+    assert "dashboard.reports_conflict_duplicate_repair_hint" in _read(
+        "reports_triage.js"
+    )
     for locale in ("en", "ja"):
         text = catalog[locale]["dashboard.reports_conflict_duplicate_repair_hint"]
         assert "mureo repair platform-key" in text

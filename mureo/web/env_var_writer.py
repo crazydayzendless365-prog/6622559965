@@ -13,66 +13,39 @@ the value never appears in a log line or a response body.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mureo.core.atomic_json import atomic_write_json, load_existing_json
+from mureo.core.ga4_adc import (
+    GA4_ADC_GOOGLE_FIELDS,
+    GA4_PATH_FIELD,
+    GA4_PROJECT_FIELD,
+    GA4_SECTION,
+    drop_managed_ga4_section,
+    is_managed_ga4_section,
+    refresh_managed_ga4_adc,
+    unlink_managed_ga4_adc,
+)
 from mureo.fsutil import backup_file
+
+# The allow-list table and the provider-env resolver live with the
+# provider install code (``mureo.providers`` sits below ``mureo.web``);
+# the names this module has always exported are re-exported from here.
+from mureo.providers.credential_env import (
+    _ENV_VAR_TO_FIELD,
+    _resolve_credentials_path,
+    _resolve_field,
+)
+from mureo.providers.credential_env import EnvVarTarget as EnvVarTarget
+from mureo.providers.credential_env import (
+    build_provider_env as build_provider_env,
+)
 from mureo.web._helpers import read_json_safe
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from pathlib import Path
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class EnvVarTarget:
-    """Where to write the env var inside ``credentials.json``."""
-
-    section: str
-    field: str
-
-
-# Closed allow-list: env var name → (section, field) in credentials.json.
-_ENV_VAR_TO_FIELD: dict[str, EnvVarTarget] = {
-    # Google Ads
-    "GOOGLE_ADS_DEVELOPER_TOKEN": EnvVarTarget("google_ads", "developer_token"),
-    "GOOGLE_ADS_CLIENT_ID": EnvVarTarget("google_ads", "client_id"),
-    "GOOGLE_ADS_CLIENT_SECRET": EnvVarTarget("google_ads", "client_secret"),
-    "GOOGLE_ADS_REFRESH_TOKEN": EnvVarTarget("google_ads", "refresh_token"),
-    "GOOGLE_ADS_LOGIN_CUSTOMER_ID": EnvVarTarget("google_ads", "login_customer_id"),
-    "GOOGLE_ADS_CUSTOMER_ID": EnvVarTarget("google_ads", "customer_id"),
-    # Meta Ads
-    "META_ADS_ACCESS_TOKEN": EnvVarTarget("meta_ads", "access_token"),
-    "META_ADS_APP_ID": EnvVarTarget("meta_ads", "app_id"),
-    "META_ADS_APP_SECRET": EnvVarTarget("meta_ads", "app_secret"),
-    "META_ADS_ACCOUNT_ID": EnvVarTarget("meta_ads", "account_id"),
-    # GA4
-    "GOOGLE_APPLICATION_CREDENTIALS": EnvVarTarget("ga4", "service_account_path"),
-    "GOOGLE_PROJECT_ID": EnvVarTarget("ga4", "project_id"),
-    # Amazon Ads (official-MCP bridge). One name per field the bridge
-    # declares in ``account_credential_fields`` / the loader reads in
-    # ``mureo.auth._load_amazon_ads_from_env`` — the two must not drift.
-    # Amazon renders a first-class credential card, so these names are
-    # filtered out of the dashboard's generic env list (same treatment as
-    # Creative Studio); they are listed here for the WRITE path and for the
-    # status snapshot's ``env_vars`` row.
-    "AMAZON_ADS_CLIENT_ID": EnvVarTarget("amazon_ads", "client_id"),
-    "AMAZON_ADS_ACCESS_TOKEN": EnvVarTarget("amazon_ads", "access_token"),
-    "AMAZON_ADS_REFRESH_TOKEN": EnvVarTarget("amazon_ads", "refresh_token"),
-    "AMAZON_ADS_CLIENT_SECRET": EnvVarTarget("amazon_ads", "client_secret"),
-    "AMAZON_ADS_REGION": EnvVarTarget("amazon_ads", "region"),
-    "AMAZON_ADS_ACCOUNT_MODE": EnvVarTarget("amazon_ads", "account_mode"),
-    "AMAZON_ADS_PROFILE_ID": EnvVarTarget("amazon_ads", "profile_id"),
-    "AMAZON_ADS_ACCOUNT_ID": EnvVarTarget("amazon_ads", "account_id"),
-    "AMAZON_ADS_MANAGER_ACCOUNT_ID": EnvVarTarget("amazon_ads", "manager_account_id"),
-    # Creative Studio (image-generation providers)
-    "OPENAI_API_KEY": EnvVarTarget("creative_studio", "openai_api_key"),
-    "GEMINI_API_KEY": EnvVarTarget("creative_studio", "gemini_api_key"),
-    "FAL_KEY": EnvVarTarget("creative_studio", "fal_key"),
-}
 
 
 def allowed_env_var_names() -> tuple[str, ...]:
@@ -96,90 +69,8 @@ def get_env_var_target(name: str) -> EnvVarTarget | None:
     return _ENV_VAR_TO_FIELD.get(name)
 
 
-# Section-aware field overrides for env var names SHARED across more than
-# one credentials.json section. The base ``_ENV_VAR_TO_FIELD`` table is 1:1
-# (one canonical target per name — the source of truth for the single-write
-# and status surfaces), but ADC's ``GOOGLE_APPLICATION_CREDENTIALS`` is read
-# by BOTH the ga4 and google_ads official MCPs, which each store a
-# service-account path under their own section. This overlay lets the
-# provider-env build path resolve the shared name against the SPECIFIC
-# provider's section instead of always GA4 (the canonical binding).
-_SECTION_FIELD_OVERRIDES: dict[tuple[str, str], str] = {
-    ("GOOGLE_APPLICATION_CREDENTIALS", "google_ads"): "service_account_path",
-}
-
-
-def _resolve_field(env_name: str, section: str) -> str | None:
-    """Resolve the credentials.json field for ``env_name`` within ``section``.
-
-    Section-aware: a shared env name (see ``_SECTION_FIELD_OVERRIDES``) maps
-    to the requested section's field; otherwise the canonical 1:1 binding is
-    used, but only when its section matches. Returns ``None`` when
-    ``env_name`` does not bind to ``section`` — defensive, so a name is never
-    resolved against the wrong platform's section.
-    """
-    override = _SECTION_FIELD_OVERRIDES.get((env_name, section))
-    if override is not None:
-        return override
-    target = _ENV_VAR_TO_FIELD.get(env_name)
-    if target is not None and target.section == section:
-        return target.field
-    return None
-
-
-def build_provider_env(
-    env_names: Iterable[str],
-    section: str,
-    *,
-    credentials_path: Path | None = None,
-) -> dict[str, str]:
-    """Build the ``env`` block an official MCP needs from credentials.json.
-
-    Driven by the EXACT env var names a provider declares (its catalog
-    ``required_env`` + ``optional_env``) rather than a blanket section dump,
-    so it emits ONLY what the upstream reads — e.g. ``google-ads-mcp``
-    authenticates via ADC and reads ``GOOGLE_ADS_DEVELOPER_TOKEN`` +
-    ``GOOGLE_APPLICATION_CREDENTIALS`` (+ optional
-    ``GOOGLE_ADS_LOGIN_CUSTOMER_ID``), never the Client-Library trio.
-
-    For each name in ``env_names`` that binds to ``section`` (section-aware
-    resolution — see :func:`_resolve_field`), read the field from
-    ``credentials.json`` and emit ``{ENV_NAME: str(value)}`` for every
-    PRESENT, NON-EMPTY value (ints coerced to ``str``). Names that do not
-    bind to the section, empty/missing values, a missing section and a
-    missing file all yield nothing.
-
-    The official upstream MCPs read their config ONLY from environment
-    variables — they cannot see mureo's ``credentials.json`` — so injecting
-    this into the registered ``mcpServers[<id>].env`` block is what makes a
-    freshly added official provider actually usable.
-    """
-    path = _resolve_credentials_path(credentials_path)
-    existing = read_json_safe(path)
-    section_data = existing.get(section)
-    if not isinstance(section_data, dict):
-        return {}
-
-    env: dict[str, str] = {}
-    for env_name in env_names:
-        field = _resolve_field(env_name, section)
-        if field is None:
-            continue
-        value = section_data.get(field)
-        if value is None or value == "":
-            continue
-        env[env_name] = str(value)
-    return env
-
-
-def _resolve_credentials_path(credentials_path: Path | None) -> Path:
-    if credentials_path is not None:
-        return credentials_path
-    return Path.home() / ".mureo" / "credentials.json"
-
-
 def _clear_stale_refresh_clock(name: str, section_payload: dict[str, Any]) -> None:
-    """Drop ``token_obtained_at`` when a Meta token is written by hand (#578).
+    """Drop the Meta token's clock fields when it is written by hand (#578).
 
     This writer merges field-wise, which is right for most fields and wrong
     for a credential that another field describes. ``meta_ads`` keeps
@@ -202,11 +93,37 @@ def _clear_stale_refresh_clock(name: str, section_payload: dict[str, Any]) -> No
     stamp alone is enough to stay off the clock. Any path that legitimately
     mints or refreshes a token re-stamps it.
 
-    Only the token write clears the stamp — writing ``META_ADS_ACCOUNT_ID``,
-    say, leaves the token untouched, so its stamp still describes it.
+    ``token_expires_at`` (#726) goes with it, for the same reason and one
+    more. It describes the token being replaced, so leaving it would show a
+    countdown — or an "expired" badge — for a credential that is gone. And
+    since #726 the expiry is the FIRST clock ``_should_refresh`` consults,
+    a stale one would re-arm on the expiry branch exactly the exchange this
+    function exists to disarm. mureo cannot learn the new expiry here: this
+    writer is a pure filesystem merge with no Graph call, which is the same
+    reason the obtained-at stamp is cleared rather than set to now.
+
+    ``token_type`` (#726) goes for the third time for the same reason: it is
+    Graph's verdict on the token being replaced, and it decides which
+    exchange the refresh path uses. Inherited by a hand-pasted token of a
+    different kind, it would send a system-user-only parameter on a user
+    token exchange — the very confusion the field was added to end.
+
+    ``token_never_expires`` (#740) goes for the fourth time, and it is the
+    one whose inheritance is silent rather than noisy: it is Graph's verdict
+    that the token being replaced was permanent, and
+    :func:`mureo.auth._should_refresh` returns ``False`` on it before every
+    other clock. Left behind, a hand-entered 60-day token would be treated
+    as permanent for its whole life and expire without a single warning.
+
+    Only the token write clears the clock — writing ``META_ADS_ACCOUNT_ID``,
+    say, leaves the token untouched, so its stamp, expiry and type still
+    describe it.
     """
     if name == "META_ADS_ACCESS_TOKEN":
         section_payload.pop("token_obtained_at", None)
+        section_payload.pop("token_expires_at", None)
+        section_payload.pop("token_type", None)
+        section_payload.pop("token_never_expires", None)
 
 
 def write_credential_env_var(
@@ -218,23 +135,17 @@ def write_credential_env_var(
 ) -> None:
     """Persist one env var to ``credentials.json``.
 
-    ``section`` disambiguates env names SHARED across more than one section
-    (today only ADC's ``GOOGLE_APPLICATION_CREDENTIALS``): when given, the
-    value is written to that section's field via the section-aware resolver
-    (:func:`_resolve_field`), so the Google Ads wizard can persist a
-    service-account path into ``google_ads.service_account_path`` rather than
-    the canonical GA4 binding. When ``section`` is omitted the canonical 1:1
-    target is used (unchanged behaviour).
+    ``section`` disambiguates env names SHARED across sections (ADC's
+    ``GOOGLE_APPLICATION_CREDENTIALS``): the value goes to that section's
+    field via :func:`_resolve_field`, so the Google Ads wizard can write
+    ``google_ads.service_account_path`` rather than the canonical GA4
+    binding. Omitted, the canonical 1:1 target is used.
 
     Raises ``ValueError`` if ``name`` is not on the allow-list, ``value`` is
-    empty, or ``name`` does not bind to ``section``. The value is never
-    logged.
-
-    Raises ``ConfigWriteError`` if ``credentials.json`` already exists but is
-    malformed JSON: this is a read-modify-write, and silently treating a
-    corrupt file as ``{}`` (the old ``read_json_safe`` behaviour) would drop
-    every other provider's saved credentials on the next single-field write.
-    We fail closed and keep a ``.bak`` of the prior file before overwriting.
+    empty, or ``name`` does not bind to ``section``; the value is never
+    logged. Raises ``ConfigWriteError`` on a malformed existing file: treated
+    as ``{}``, this read-modify-write would drop every other provider's
+    credentials, so it fails closed (and keeps a ``.bak`` before writing).
     """
     if not is_allowed_env_var(name):
         raise ValueError(f"env var not allowed: {name!r}")
@@ -249,9 +160,7 @@ def write_credential_env_var(
             raise ValueError(f"env var {name!r} not valid for section {section!r}")
         target = EnvVarTarget(section, field)
     path = _resolve_credentials_path(credentials_path)
-    # Strict read: {} only when the file is absent; raises ConfigWriteError on
-    # malformed JSON so a corrupt file is never clobbered into a one-section
-    # dict that erases other providers.
+    # Strict read: {} only when absent, raises on malformed JSON (see above).
     existing = load_existing_json(path)
 
     section_payload_raw = existing.get(target.section)
@@ -265,8 +174,33 @@ def write_credential_env_var(
 
     backup_file(path)  # keep the prior good file before the overwrite
     atomic_write_json(merged, path)
-    # Log the field, not the value.
     logger.info("Wrote credential env var %s into %s", name, target.section)
+    _reconcile_ga4_adc(target, merged, path)
+
+
+def _reconcile_ga4_adc(
+    target: EnvVarTarget, merged: dict[str, Any], path: Path
+) -> None:
+    """Keep the GA4 file derived from the Google authorization in step with
+    a single-field edit that already reached the store.
+
+    A Google value edit re-writes the copy the official MCP reads, and so
+    does a project id edit of a managed ``ga4`` section, whose value the
+    file carries as ``quota_project_id``. Pointing GA4 at a file of the
+    operator's own deletes the managed file, so no copy of the Google token
+    lingers once nothing refers to it.
+    """
+    copied_value = (
+        target.section == "google_ads" and target.field in GA4_ADC_GOOGLE_FIELDS
+    ) or (target.section == GA4_SECTION and target.field == GA4_PROJECT_FIELD)
+    if copied_value:
+        refresh_managed_ga4_adc(merged, path)
+    elif (
+        target.section == GA4_SECTION
+        and target.field == GA4_PATH_FIELD
+        and not is_managed_ga4_section(merged[GA4_SECTION], path)
+    ):
+        unlink_managed_ga4_adc(path)
 
 
 # Closed allow-list of removable mureo-native credential sections. Keyed
@@ -278,11 +212,6 @@ def write_credential_env_var(
 _REMOVABLE_SECTIONS: frozenset[str] = frozenset(
     {"google_ads", "meta_ads", "ga4", "creative_studio", "amazon_ads"}
 )
-
-
-def removable_credential_sections() -> tuple[str, ...]:
-    """Allow-listed mureo-native credential sections (UI/validation)."""
-    return tuple(sorted(_REMOVABLE_SECTIONS))
 
 
 def remove_credential_section(
@@ -297,6 +226,13 @@ def remove_credential_section(
     Idempotent: returns ``False`` (no rewrite) when the section is
     absent or the file does not exist; ``True`` when it was removed.
     Raises ``ValueError`` for a section outside the closed allow-list.
+
+    The GA4 credential file mureo derives from the Google authorization
+    (:mod:`mureo.core.ga4_adc`) goes with either section. It is a copy of
+    the ``google_ads`` refresh token, so removing ``google_ads`` also drops
+    it and a ``ga4`` section pointing at it; an operator's own ``ga4`` file
+    is left alone. The store is written first and the file deleted after,
+    so a failed write never leaves the store pointing at a missing file.
     """
     if section not in _REMOVABLE_SECTIONS:
         raise ValueError(f"credential section not allowed: {section!r}")
@@ -314,7 +250,12 @@ def remove_credential_section(
 
     merged: dict[str, Any] = dict(existing)
     merged.pop(section, None)
+    derived_ga4 = section in (GA4_SECTION, "google_ads")
+    if derived_ga4:
+        drop_managed_ga4_section(merged, path)
     backup_file(path)  # keep the prior good file before the overwrite
     atomic_write_json(merged, path)
+    if derived_ga4:
+        unlink_managed_ga4_adc(path)
     logger.info("Removed mureo credential section %s", section)
     return True

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -456,8 +457,8 @@ class TestSurfaceRegistry:
         try:
             register_exclusion_surface(
                 ExclusionSurface(
-                    tool="logly_ads_block_adspots",
-                    platform="logly",
+                    tool="acme_ads_block_adspots",
+                    platform="acme",
                     targets=lambda args: (
                         ExclusionTarget(str(a), "adspot")
                         for a in args.get("adspots", [])
@@ -465,7 +466,7 @@ class TestSurfaceRegistry:
                     delivery=_delivery,
                 )
             )
-            assert exclusion_surface_for("logly_ads_block_adspots") is not None
+            assert exclusion_surface_for("acme_ads_block_adspots") is not None
         finally:
             reset_exclusion_surfaces()
             register_builtin = __import__(
@@ -553,7 +554,8 @@ class TestDispatcherEnforcement:
 
         monkeypatch.setattr(sources, "google_ads_client", _fake_client)
         monkeypatch.setattr(
-            "mureo.mcp._handlers_google_ads._get_client", lambda args: client
+            "mureo.mcp._handlers_google_ads._get_client",
+            AsyncMock(return_value=client),
         )
         result = await handle_call_tool(
             GOOGLE_ADD,
@@ -635,7 +637,8 @@ class TestDispatcherEnforcement:
         client = _FakeGoogleClient([])
         monkeypatch.setattr(sources, "google_ads_client", _boom)
         monkeypatch.setattr(
-            "mureo.mcp._handlers_google_ads._get_client", lambda args: client
+            "mureo.mcp._handlers_google_ads._get_client",
+            AsyncMock(return_value=client),
         )
         await handle_call_tool(
             GOOGLE_ADD,
@@ -671,7 +674,8 @@ class TestDispatcherEnforcement:
 
         monkeypatch.setattr(sources, "google_ads_client", _fake_client)
         monkeypatch.setattr(
-            "mureo.mcp._handlers_google_ads._get_client", lambda args: client
+            "mureo.mcp._handlers_google_ads._get_client",
+            AsyncMock(return_value=client),
         )
         result = await handle_call_tool(
             GOOGLE_ADD,
@@ -887,7 +891,8 @@ class TestInertRuleSurfacing:
 
         monkeypatch.setattr(sources, "google_ads_client", _fake_client)
         monkeypatch.setattr(
-            "mureo.mcp._handlers_google_ads._get_client", lambda args: client
+            "mureo.mcp._handlers_google_ads._get_client",
+            AsyncMock(return_value=client),
         )
         result = await handle_call_tool(
             GOOGLE_ADD,

@@ -2,7 +2,7 @@
 name: _mureo-strategy
 description: "Strategy Context: Manage business strategy files (STRATEGY.md, STATE.json) for strategy-driven ad operations."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
   openclaw:
     category: "advertising"
     requires:
@@ -12,6 +12,8 @@ metadata:
 
 # Strategy Context
 > PREREQUISITE: Read `../_mureo-shared/SKILL.md` for auth, global flags, and security rules.
+
+> Tool names below refer to the built-in platforms; a namespaced variant (see `_mureo-shared` → Namespaced built-in variants) is used with its prefix substituted.
 
 ## Overview
 
@@ -38,6 +40,7 @@ These files live in the project working directory and are read by AI agents to m
 | `## Brand Voice` | `brand_voice` | Tone, style, and language guidelines |
 | `## Market Context` | `market_context` | Competitive landscape and market trends |
 | `## Operation Mode` | `operation_mode` | Current operation mode (see below) |
+| `## Business Category` | `business_category` | The advertiser's business model as one token (see below) |
 | `## Custom: <title>` | `custom` | Freeform custom strategy entry |
 | `## Deep Research: <title>` | `deep_research` | Results from website/competitor research |
 | `## Sales Material: <title>` | `sales_material` | Extracted info from sales documents |
@@ -88,6 +91,10 @@ These files live in the project working directory and are read by AI agents to m
 
 EFFICIENCY_STABILIZE
 
+## Business Category
+
+ec
+
 ## Custom: Seasonal Strategy
 
 - Q1 (Jan-Mar): Budget conservative, focus on efficiency
@@ -125,6 +132,7 @@ EFFICIENCY_STABILIZE
 - Standard sections use exact heading names (`Persona`, `USP`, etc.)
 - Custom/research sections use the `Prefix: Title` format
 - Unknown section headings are logged as warnings and skipped during parsing
+- `## Business Category` holds one token for the advertiser's business model: `ec` (online sales), `lead_gen` (lead / form conversions), `app` (app installs), `store` (store visits), `recruit` (recruiting), `brand` (awareness) or `other`. The list guides what to write; a different value is kept as written, never rejected
 - The file always starts with `# Strategy` (h1 level)
 
 ### Goal Format
@@ -136,7 +144,7 @@ Goal sections define quantitative marketing objectives. Each goal uses the `## G
 | `Target` | Yes | Measurable success criterion (e.g., `CPA < 5,000 JPY`) |
 | `Deadline` | Yes | Target date in `YYYY-MM-DD` format |
 | `Current` | No | Current baseline value for tracking progress |
-| `Platform` | No | Applicable ad platforms (e.g., `Google Ads, Meta Ads`, `Amazon Ads`, `TikTok Ads`, or a plugin platform) |
+| `Platform` | No | Applicable ad platforms (e.g., `Google Ads, Meta Ads`, `Amazon Ads`, `ChatGPT Ads`, `TikTok Ads`, or a plugin platform) |
 | `Priority` | No | `HIGH`, `MEDIUM`, or `LOW` |
 
 Multiple goals can coexist in a single STRATEGY.md. Agents should reference goals when making optimization decisions to ensure actions are aligned with measurable business objectives.
@@ -177,7 +185,7 @@ entirely (**no gate at all**). In detail:
   `cpc_bid_micros`, …). This is the hard, deterministic case.
 - **Plugin / bridged platforms** routed through mureo (including **Amazon
   Ads**, `plugin:mureo-amazon-ads-bridge:amazon_ads`) — **declaration first, pattern
-  second**. A tool that declares its budget / bid keys in its MCP metadata is
+  second**. A tool that declares its budget / bid keys or nested argument paths in its MCP metadata is
   matched **exactly** and that declaration takes precedence. So is the *known*
   bridged money surface, which mureo declares itself: the **13 money-carrying
   Amazon tools** (campaign / ad-group / portfolio budgets, per-country budget
@@ -206,11 +214,12 @@ keys (all optional):
 
 ```markdown
 ## Guardrails
+- currency: JPY                      # account currency; Meta amounts are minor units of it
 - max_daily_budget_per_campaign: 50000
 - max_daily_budget_increase_pct: 20
 - max_total_daily_budget: 300000
 - max_lifetime_budget_per_campaign: 900000
-- max_bid_amount_per_ad_set: 5000   # minor units: 5000 = $50.00 (USD) but ¥5,000 (JPY)
+- max_bid_amount_per_ad_set: 5000    # currency units, like every cap here, once currency is set
 - max_cpc_bid_per_ad_group: 100      # currency units: 100 = $100 (USD) or ¥100 (JPY)
 - blocked_operations: google_ads_keywords_remove, meta_ads_audiences_delete
 - block_learning_resets: false
@@ -222,31 +231,52 @@ keys (all optional):
 - block_exclusions_without_impact_data: false
 ```
 
+- `currency` — the ad account's ISO 4217 code (e.g. `JPY`, `USD`, `EUR`). It
+  **enforces nothing on its own**; it declares the unit the caps below are
+  written in. Meta's write tools carry `daily_budget`, `lifetime_budget` and
+  `bid_amount` in the currency's **minor units** (cents for USD/EUR, whole yen
+  for JPY), and the gate is pure and I/O-free — it cannot ask Meta what the
+  account currency is — so this bullet is the only way it can convert them
+  before a comparison. **Write it on any USD/EUR-like account.** Without it
+  Meta amounts are compared as minor units, which is correct only for
+  zero-decimal currencies such as JPY, and on a EUR account turns
+  `max_daily_budget_per_campaign: 250` into a €2.50 cap. An unrecognized code
+  is ignored with a warning (and the caps fall back to that minor-unit
+  behaviour); Google amounts are never affected by it. The code can also be
+  picked from a dropdown in the **Advanced** section of `mureo configure`
+  (the **Guardrails** card), which upserts this one bullet in the **active
+  workspace's** STRATEGY.md and leaves the rest of it untouched. A backend
+  that keeps a client roster is served no such card: the currency is a
+  per-client setting there, on the client's own edit form.
 - `max_daily_budget_per_campaign` — a budget mutation proposing more than this
-  (per campaign) is **refused**. Compared against the platform's native
-  budget value: Google Ads amounts in account-currency units (micros are
-  converted), Meta amounts in Meta's minor units — identical to currency
-  units for JPY and other zero-decimal currencies, but cents for USD-like
-  currencies.
+  (per campaign) is **refused**. Given in **account-currency units**: Google
+  Ads micros are converted (÷1e6), and Meta's minor units are converted
+  through `currency` (÷100 on an offset-100 currency, ÷1 on a zero-decimal
+  one). With no `currency` declared, a Meta amount is compared exactly as the
+  tool carries it — in minor units.
 - `max_daily_budget_increase_pct` — a budget raise larger than this percent is
   refused **when the current budget is supplied** (skills pass
-  `current_daily_budget`).
+  `current_daily_budget`, always in currency units). On Meta this percentage
+  is only meaningful once `currency` is declared — without it the proposal is
+  minor units and the baseline is currency units, so the two are not
+  comparable.
 - `max_total_daily_budget` — refused when a caller supplies
   `projected_total_daily_budget` above this.
 - `max_lifetime_budget_per_campaign` — a mutation proposing a lifetime /
-  period-total budget above this is refused. Compared against the
-  platform's native value: Meta `lifetime_budget` in Meta's minor units
-  (= currency units for JPY-like zero-decimal currencies, cents for
-  USD-like), Google Ads CUSTOM_PERIOD `total_amount` in currency units or
+  period-total budget above this is refused. Same unit rule as the daily cap:
+  **account-currency units**, with Meta `lifetime_budget` converted through
+  `currency` (and compared as minor units when none is declared), Google Ads
+  CUSTOM_PERIOD `total_amount` already in currency units and
   `total_amount_micros` converted from micros. Lifetime and daily budgets
   have distinct semantics, so declare this cap separately — a daily cap
   alone does not constrain lifetime-budget mutations.
 - `max_bid_amount_per_ad_set` — an ad-set mutation proposing a bid *cap* above
   this is **refused** (`meta_ads_ad_sets_create` / `meta_ads_ad_sets_update`
   `bid_amount`). A bid is a per-auction ceiling, not a spend budget, so it is
-  capped separately from the budget rules above. Compared against Meta's native
-  `bid_amount` in Meta's **minor units** (= currency units for JPY-like
-  zero-decimal currencies, cents for USD-like). The `bid_constraints`
+  capped separately from the budget rules above. With `currency` declared it
+  is in **account-currency units**, exactly like every other cap here, because
+  Meta's minor-unit `bid_amount` is converted first; **without** `currency` it
+  stays in Meta's minor units (unchanged behaviour). The `bid_constraints`
   `roas_average_floor` is a min-ROAS floor, not a spend amount, so it is **not**
   constrained by this cap.
 - `max_cpc_bid_per_ad_group` — an ad-group mutation proposing a CPC bid above
@@ -370,6 +400,28 @@ rule accepts `true` / `yes` / `on` / `1`; anything else (including a typo) reads
 as off. When a mutation is refused, the agent receives the guardrail's reason
 verbatim and should surface it to the operator rather than retrying.
 
+### Outcome verdict thresholds (#888)
+
+Four keys tune how `mureo_outcome_evaluate` and the automatic observation
+closure judge a change. They refuse nothing; they set when a verdict is
+trusted. All optional:
+
+```markdown
+- outcome_noise_pct: 10          # a primary metric moving less is "no_change"
+- outcome_min_conversions: 30    # per-side floor for cpa / cpl / roas / conversions
+- outcome_min_impressions: 1000  # per-side floor for ctr / cpm
+- outcome_min_clicks: 200        # per-side floor for cpc / cvr
+```
+
+The verdict is read off ONE primary metric, and only when both sides reach
+its floor; below it the result is `inconclusive` with
+`reason: insufficient_volume`. Raise the floors on a high-volume account to
+demand more evidence, lower them on a small one that would otherwise never
+be judged. A value that is not usable (not a number, `0`, a fractional
+count, a band above 100) keeps that one default and logs a warning. An
+explicit `noise_pct` passed to `mureo_outcome_evaluate` overrides
+`outcome_noise_pct` for that call.
+
 ## STATE.json
 
 ### File Structure
@@ -389,6 +441,7 @@ verbatim and should surface it to the operator rather than retrying.
           "bidding_strategy_type": "MAXIMIZE_CONVERSIONS",
           "bidding_details": {"target_cpa": 5000,
                               "bidding_strategy_system_status": "LEARNING_BUDGET_CHANGE"},
+          "campaign_type": "SEARCH",
           "daily_budget": 8000.0,
           "campaign_goal": "Lead generation for SaaS trial signups",
           "notes": "Learning period ends ~April 5. Do not change bids."
@@ -416,7 +469,7 @@ verbatim and should surface it to the operator rather than retrying.
       "campaign_id": "111222333",
       "command": "/search-term-cleanup",
       "summary": "Excluded informational queries misaligned with Persona",
-      "metrics_at_action": {"cpa": 5200, "conversions": 45, "clicks": 1200},
+      "metrics_at_action": {"cpa": 5200, "conversions": 45, "clicks": 1200, "period": "LAST_30_DAYS"},
       "observation_due": "2026-04-15"
     },
     {
@@ -447,8 +500,9 @@ verbatim and should surface it to the operator rather than retrying.
 | `campaign_id` | string | Yes | Campaign identifier |
 | `campaign_name` | string | Yes | Human-readable name |
 | `status` | string | Yes | `ENABLED`, `PAUSED`, or `REMOVED` |
-| `bidding_strategy_type` | string | No | The platform's OWN name for the strategy, verbatim (Google Ads e.g. `MAXIMIZE_CONVERSIONS`, `TARGET_CPA`). Omit for a platform that does not select delivery by a bid — see `../_mureo-shared/SKILL.md` → *Status vocabulary contract* |
+| `bidding_strategy_type` | string | No | The platform's OWN name for the strategy, verbatim (Google Ads e.g. `MAXIMIZE_CONVERSIONS`, `TARGET_CPA`). Omit for a platform that does not select delivery by a bid — see `../_mureo-state-schema/SKILL.md` → *Status vocabulary contract* |
 | `bidding_details` | object | No | Strategy-specific details (target_cpa, target_roas, etc.); omitted alongside `bidding_strategy_type` |
+| `campaign_type` | string | No | The platform's OWN name for the campaign type, verbatim (Google Ads `advertising_channel_type`, e.g. `SEARCH`, `PERFORMANCE_MAX`; Meta `objective`, e.g. `OUTCOME_LEADS`). Omit for a platform without the concept |
 | `daily_budget` | number | No | Daily budget in currency units |
 | `device_targeting` | array | No | Device bid modifiers |
 | `campaign_goal` | string | No | Business objective for this campaign |
@@ -472,7 +526,8 @@ these exact keys (lowercase); omit a key when the platform does not provide it.
 | `ctr` | number | Click-through rate as a ratio (e.g. `0.024`), not a percent string |
 | `result_indicator` | string | **Meta only** — what a "result/conversion" counts (e.g. `link_click` vs `offsite_conversion.fb_pixel_lead`) |
 | `period` | string | Window the numbers cover, e.g. `LAST_30_DAYS` |
-| `fetched_at` | string | ISO 8601 time the numbers were pulled (freshness) |
+| `fetched_at` | string | ISO 8601 time the numbers were **written** (freshness) |
+| `period_end` | string | `YYYY-MM-DD`, the last calendar date the numbers **cover**, in the ad account's own timezone |
 
 **CV-definition rule (Meta):** never aggregate conversions/CPA across campaigns
 with **different** `result_indicator` values — `link_click`-optimized totals and
@@ -483,11 +538,20 @@ Platform-level: `platforms[<p>].totals` holds the same keys summed for that
 platform (respecting the `result_indicator` grouping for Meta), and
 `platforms[<p>].metrics_period` records the window the totals cover.
 
-**`fetched_at` is what the dashboard's staleness marker reads — set it on
-every rollup you write**, including each `periods[<window>]` bucket. The
-reporting view judges a figure against the window it covers: stale once it is
-older than that window's own length plus one day of grace, i.e. the point at
-which the stored numbers no longer overlap the window their label claims
+**`period_end` and `fetched_at` are different facts — set both on every
+rollup you write**, including each `periods[<window>]` bucket. `period_end`
+says which day the figures run to; `fetched_at` says when they were written.
+The dashboard's staleness marker prefers the first and falls back to the
+second, and it states both on screen: a card judged on the write time alone
+reads *"Updated 14 hours ago"* over figures from two days earlier whenever a
+run persists its report without re-collecting a window, which is exactly how
+a stale card goes unnoticed. `fetched_at` the server can stamp for you;
+`period_end` it cannot — "yesterday" depends on the ad account's timezone,
+which the server does not reliably know, and a date off by one is worse than
+none. The reporting view judges a figure against the window it covers: stale
+once the day it runs to (or, failing that, the time it was written) is older
+than that window's own length plus one day of grace, i.e. the point at which
+the stored numbers no longer overlap the window their label claims
 (`YESTERDAY` after 2 days, `LAST_7_DAYS` after 8, `LAST_30_DAYS` after 31).
 A **stale** rollup is no longer rendered as the selected window's answer: the
 headline figures read `—` and the stored numbers are restated below with
@@ -519,7 +583,15 @@ refreshed:
 
 Write it with `mureo_state_platform_not_collected_set` (pass `platform`,
 `account_id`, `reason`; `attempted_at` is stamped by the server), or the same
-object on the Code `Write` path. Without it, "not collected" and "collected,
+object on the Code `Write` path. **When resolving the account is what
+failed** — the platform authenticated but exposed no ad account, or none is
+configured — pass `account_id` as `""`. This is the one write tool that
+accepts an unknown id, because it is the only one whose subject can be that
+the id is unknown; an unknown id is stored as `""` and never written over an
+id the entry already holds. **Never invent a placeholder** (`"unknown"`,
+`"none"`, `"n/a"`): two failed platforms carrying the same made-up id read
+as one ad account under two keys, and the reports view withholds the client
+total rather than showing the inflated one. Without it, "not collected" and "collected,
 and the answer was zero" are the same document, and the card cannot tell an ad
 account that stopped delivering from a collector that stopped running.
 
@@ -543,6 +615,51 @@ A `reason` with no text is dropped on read, and long text is truncated for
 display — write one sentence an operator can act on, not a stack trace.
 Recording a failure does not re-stamp `last_synced_at`: a collection that
 failed is not a sync.
+
+**When the WHOLE workspace could not be collected, say that instead.**
+`workspace_not_collected` — at the document ROOT, not inside `platforms` —
+records why a collection died *before any platform was reached*: no
+credentials to load, the workspace could not be opened, the run never
+started.
+
+```json
+"workspace_not_collected": {
+  "attempted_at": "2026-08-18T09:00:00+09:00",
+  "reason": "the workspace credentials file could not be read"
+}
+```
+
+Write it with `mureo_state_workspace_not_collected_set` — `reason` only,
+because there is no platform key and no `account_id` to give: those are
+exactly what the failed run could not resolve. On the Code `Write` path,
+write the same object at the top level of STATE.json.
+
+**Which of the two to use** turns on one question — did you get as far as a
+platform?
+
+| What happened | Write |
+|---------------|-------|
+| One platform failed; others were collected | `mureo_state_platform_not_collected_set`, once per failed platform |
+| Nothing was collected: the run died before any platform was reached | `mureo_state_workspace_not_collected_set` |
+
+They are different facts and they render as different sentences — "this
+workspace could not be collected" is not "this workspace's Meta failed".
+Never say the second when you mean the first, and in particular **never**
+invent a `platforms` entry to hold the note (an entry with a blank
+`account_id` joins with nothing) or park it in `reports` (that section is for
+analysis summaries).
+
+Recording it touches nothing else — every stored figure, and every
+per-platform note, is left exactly as it was — and it does not re-stamp
+`last_synced_at` either.
+
+**You do not have to track this one.** Unlike the per-platform note it
+retires on evidence: it stops being shown as soon as any rollup anywhere in
+the document carries a `fetched_at` later than its `attempted_at`, which is
+precisely what your next successful collection writes. Clear it anyway when
+you are there (call the tool with `reason` omitted) — a workspace whose
+platforms are advisory-only writes no rollup to prove anything, and the
+document should not go on saying something that stopped being true.
 
 **Per-period rollups:** `platforms[<p>].periods` is an optional map keyed by a
 canonical period token, each value a totals-shaped object using the SAME
@@ -583,7 +700,7 @@ Pass the key the account is already stored under; a write that would create a
 both keys. Existing entries are never merged or deleted (they usually hold
 different partial figures), so writes to a key that already exists always
 succeed and reconciling a duplicated document stays the operator's call. See
-`../_mureo-shared/SKILL.md` → *STATE.json Schema*.
+`../_mureo-state-schema/SKILL.md` → *STATE.json Schema*.
 
 On the read side the dashboard no longer adds such entries up silently: when
 it finds two keys resolving to one account it **withholds the client total**
@@ -596,11 +713,57 @@ per-platform figures still render untouched.
 
 `reports` (top-level, optional) holds the latest agent-written summary per
 report kind so the dashboard can show it without re-running the agent:
-`reports = {"daily": {...}, "weekly": {...}, "goal": {...}}`. Each value is
-`{generated_at (ISO 8601), period, kpis (headline numbers using the vocabulary
-above), flags (list of notable items), narrative (short text)}`. Written via
-the `mureo_state_report_set` tool by `daily-check` / `weekly-report` /
-`goal-review`.
+`reports = {"daily": {...}, "monthly": {...}, "pacing": {...}}`. Each value is
+`{generated_at (ISO 8601), period, totals (the headline figures, using the
+metric vocabulary above, as raw numbers), kpis (the optional per-platform
+split), flags (one entry per finding), narrative (the judgement and the
+proposal)}`. Written via the `mureo_state_report_set` tool.
+
+**The kind vocabulary is closed — one kind per skill that writes a report:**
+`daily` (daily-check), `weekly` (weekly-report), `monthly` (monthly-report),
+`goal` (goal-review), `audience` (audience-review), `experiment`, `fatigue`
+(ad-fatigue-check), `pacing` (budget-pacing), `tracking` (tracking-health).
+Use the kind your own skill names and no other: the tool **refuses** anything
+outside this list, and it refuses it before your call reaches mureo, so the
+error will not explain itself. A finding that does not fit your kind belongs
+in your report's `flags`, not in a new kind.
+
+`generated_at` is what decides which report the dashboard shows as the
+latest, so it is worth stamping correctly — an undated report ranks below
+every dated one.
+
+Each part is rendered as what it is — figures as figures, flags as chips,
+narrative as prose — so the split is what makes a report readable, not a
+convention. `narrative` is bounded at **at most 400 characters** and the tool
+**refuses a longer one rather than truncating it**: a sentence cut in half is
+worse than a long one. Reports already on disk are one paragraph and stay
+exactly as they are — the bound applies to new writes only.
+
+**Before** (what #662 reported — everything in `narrative`, ~700 characters in one paragraph, `totals` and `flags` unused):
+
+```
+日次チェック(EFFICIENCY_STABILIZE)。前回06-20から約20日ぶり。BizHint(PC)のみ稼働。直近30日(06-11〜07-10): 費用¥773,957/CV50/CPA¥15,479/CVR0.21%。前回比でCV 8→50(約6倍)、CPA ¥47,786→¥15,479(-68%)と大幅改善し、両Goal(CPA¥30k以下・月CV20以上)を現行トレンドで達成。CV計測は06-24頃から正常に登録開始。広告別: ad4623207が30CV/CPA¥12.4k主力…枠別: 4296399が費用68%集約、4311492は費用¥115,740で0CV・CTR4.66%と異常。判定=Healthy(目標達成)。CPA余裕大につきSCALE_EXPANSIONへの移行と停止中SP/PSW再開を提案(未実行)。
+```
+
+**After** — the same run and the same facts, in the fields that render:
+
+```json
+{
+  "generated_at": "2026-07-10T09:00:00+09:00",
+  "period": "2026-06-11..2026-07-10",
+  "totals": {"spend": 773957, "conversions": 50, "cpa": 15479, "ctr": 0.0466},
+  "kpis": {"google_ads": {"spend": 773957, "conversions": 50, "cpa": 15479}},
+  "flags": [
+    {"code": "goals_met", "params": {"cpa": 15479, "cpa_target": 30000, "cv": 50, "cv_target": 20}},
+    {"code": "invalid_traffic_suspected", "params": {"adspot": "4311492", "spend": 115740, "cv": 0, "ctr": 0.0466}},
+    {"code": "custom", "severity": "info", "label": "Adspot 4296399 carries 68% of spend"},
+    {"code": "custom", "severity": "info", "label": "Conversion tracking recording normally since 06-24"}
+  ],
+  "narrative": "Healthy: both goals are met on the current trend, and CPA has room (¥15,479 against a ¥30,000 target). Proposing a move to SCALE_EXPANSION and a restart of the paused SP/PSW adspots — neither applied yet."
+}
+```
+
+Nothing was dropped: every figure is a figure, every finding is its own flag with its numbers in `params`, and what is left in `narrative` is the verdict and the proposal — the two sentences an operator actually reads.
 
 **A report summary must reflect the FINAL state of the run that wrote it.**
 Persist it AFTER every STATE change and `action_log` entry the run made, and
@@ -609,6 +772,71 @@ pre-change snapshot (e.g. "switched to `EFFICIENCY_STABILIZE`", not "recommend
 switching", once you have switched it). Otherwise the dashboard's "Latest
 report" reads as older than, and contradicts, the very `action_log` entry the
 same run appended.
+
+### Display contract section
+
+`display` (top-level, optional) is what the **dashboard** shows for this
+client. It is a different audience from `reports` above, and the split is the
+point: STATE.json is your working memory, written for the next agent and
+prose-heavy by design, while this section is written for an operator's screen
+— short, structured, and the only thing the dashboard reads.
+
+`display = {nav_message, highlights, proposals, breakdown: {campaigns,
+adgroups}, stated_values}`. Written via the `mureo_state_display_set` tool,
+in the same pass as your report and from the same figures. **It renders
+verdicts you already reached; it never reaches a new one.**
+
+| Field | Shape | Bound |
+|-------|-------|-------|
+| `nav_message` | the one operator-facing line (the navigation line) | ≤80 characters |
+| `highlights` | `[{tone: good\|watch\|bad, text}]` | ≤3 items, text ≤60 |
+| `proposals` | `[{title, body, status: proposed\|done, date}]` | title ≤30, body ≤80, date ≤12 |
+| `breakdown.campaigns` / `.adgroups` | `[{name, spend, mcpa, target_cpa, state, note}]`, `state` one of `target_met` / `improving` / `watch` / `worsening` / `no_data` | note ≤40 |
+| `stated_values` | `[{label, value}]` | label ≤24, **value a raw number or a string ≤12** |
+
+Plus two attribution fields, and they are not decoration: the contract is
+replaced **whole** by whoever writes it last, so a reader cannot otherwise
+tell whose answer survived. `source` is your own skill name (≤24 chars) and
+is **required** alongside any section you state; `generated_at` is stamped by
+the server — do not compute it. A call that states no section clears the
+screen and needs neither.
+
+**Chip tone comes from the severity you already gave the finding**, so the
+same finding is never amber on one client's card and red on another's:
+`action → bad` / `watch → watch` / `positive → good`, and **`info` does not
+become a highlight** — there are at most 3 chips, a neutral note would spend
+one an action or a win needed, and the note is still in the report for
+whoever wants it.
+
+**Every bound refuses the write; nothing is truncated** — the same rule the
+`narrative` bound above follows, for the same reason. Over a bound,
+**shorten and rewrite**: lead with the point, drop the connectives, a noun
+phrase is fine. Re-sending the same sentence trimmed by a character spends
+your context on a bound one rewrite would have met. A value already on disk
+is read back exactly as written — the bounds are a write rule only.
+
+**Prose is refused in `stated_values`.** That row is a caption and a figure;
+a sentence there lands in a numeric column, which is the defect this section
+exists to remove. Anything needing a sentence stays in your report's
+`narrative`.
+
+**Do not write the KPI funnel or the daily chart.** Spend → impressions →
+clicks → conversions with CPM / CPC / CPA, and the day-over-day trend, are
+computed by mureo from the stored totals and `platforms[<p>].daily`. There is
+nothing there for you to state, and therefore nothing to get wrong.
+
+**One writer per run — and last writer wins across the day.**
+`mureo_state_display_set` REPLACES the whole section rather than merging into
+it, so within a run the skill that writes it states every section it wants on
+screen: compose before calling, never call twice. Across runs the same rule
+means the evening's daily-check overwrites the morning's weekly review. That
+is deliberate — a screen is one moment, and a merge shows a moment that never
+happened — but it is not free, which is why a second writer has one duty:
+**read the current `display` first (`mureo_state_get`), and carry over the
+other skill's `proposals` that are still live** (not yet done, not
+contradicted by what you just found). Carry over nothing else — another
+skill's `nav_message`, `highlights`, `breakdown` or `stated_values` would put
+its judgement on screen under your name, and you cannot vouch for it.
 
 ### Action Log Entry Fields
 
@@ -620,10 +848,14 @@ same run appended.
 | `campaign_id` | string | No | Campaign affected |
 | `command` | string | No | Slash command that initiated the action |
 | `summary` | string | No | Human-readable summary |
-| `metrics_at_action` | object | No | Key metrics at the time of action, for outcome evaluation — use the same canonical vocabulary as `metrics` above (e.g. `cpa`, `conversions`, `clicks`) |
+| `metrics_at_action` | object | No | The baseline for outcome evaluation. Omit it on a campaign-level change: mureo fills it from that campaign's STATE.json `metrics` (`period` and `fetched_at` included). Passed by hand, it is that `metrics` from `mureo_state_get` unchanged; figures the snapshot lacks (MTD spend, a segment) use the canonical names above (`spend`, `conversions`, `cpa`, ...) plus `period` |
 | `observation_due` | string | No | ISO 8601 date when the outcome should be evaluated |
+| `display_title` | string | No | What this action was, for the dashboard row — ≤40 characters, plain text. Over the bound the append is **refused**, never truncated |
+| `display_summary` | string | No | One sentence under the title, ≤120 characters, plain text (no markdown — `**bold**` reaches a person as asterisks). The row shows these two and stops there; the full `summary` is drill-down only, so keep writing it as fully as the next agent needs |
 
 The `metrics_at_action` and `observation_due` fields enable evidence-based outcome evaluation. See `skills/_mureo-learning/SKILL.md` for the decision framework.
+
+Record entries with `mureo_state_action_log_append`, which stamps `timestamp` and requires `platform`; do not write them into STATE.json by hand. An entry missing `timestamp`, `action` or `platform` is kept in place (its required and unknown keys written back as found), and one holding a value mureo refuses (a malformed `approval`, say) is kept as an opaque record written back verbatim; but either may show with an empty timestamp / platform, and automatic evaluation and rollback skip it when the platform or the metrics they need are missing or unread.
 
 ### State Lifecycle
 

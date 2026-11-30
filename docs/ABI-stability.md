@@ -39,7 +39,9 @@ The mureo plugin ABI consists of exactly the following:
 | `BaseProvider` Protocol shape (3 attributes) | `mureo.core.providers.base` | Stable |
 | Domain Protocol method signatures (`CampaignProvider`, `KeywordProvider`, `AudienceProvider`, `ExtensionProvider`) | `mureo.core.providers.{campaign,keyword,audience,extension}` | Stable (Phase 1) |
 | `MCPToolProvider` Protocol shape (`mcp_tools()` + `async handle_mcp_tool()`) — the opt-in MCP-exposure secondary Protocol | `mureo.mcp.tool_provider` | Stable (Phase 1; structural / `runtime_checkable`) |
-| Plugin tool-call safety semantics: mureo reads **standard MCP** `Tool.annotations.readOnlyHint` (believed verbatim either way; when the hint is ABSENT the tool NAME decides via mureo's shared read vocabulary, and a name that does not read as a read ⇒ *mutating*, conservative default) and the optional `Tool` `_meta["mureo"]` keys `reversal` / `throttle` / `observation_days` / `identity`. No new required Protocol surface — purely additive & opt-in; undeclared behaviour is unchanged from Phase 1 (audited + throttled). A mutating plugin call additionally receives *structural* strategy parity (confirm + STRATEGY-gate are skill-mediated; action_log promotion + observation window + target identity + rollback-intent are mechanical) — not mureo's platform-specific analytics. | `mureo.mcp.{server,plugin_semantics}` | Stable (Phase 2/4; additive — these meta key names are the only contract) |
+| Per-call credential source for the built-in Google Ads, Search Console and Meta Ads handlers: the `GoogleCredentialSource` / `MetaCredentialSource` Protocol shapes, the frozen `CredentialSource` dataclass (`google`, `meta_ads`, keyword-only `strict`, `merged_with`), `CredentialSourceError`, `current_credential_source`, `current_google_source`, `current_meta_source` (both raise `CredentialSourceError` for a platform a strict source leaves at `None`), `active_source_identity`, `call_source` and `use_credential_source` (including its `TypeError` on a malformed source). The `CredentialSourceError` message text is not part of the contract. Adding a method to either Protocol breaks every implementation and is done only in a major version; adding an optional keyword argument to the client factories that accept `oauth_credentials` (`create_google_ads_client`, `create_search_console_client`, `list_accessible_accounts`) is not a break. See "Reusing the built-in handlers with your own credentials" in `plugin-authoring.md`. | `mureo.core.credential_source` (`mureo.mcp.credential_source` re-exports the same objects; unlike the new path it imports the MCP server, #863) | Stable (new in #821; `strict`, `merged_with`, `CredentialSourceError`, `active_source_identity` and `call_source` new in #824) |
+| `PluginToolWarning` — the category every plugin-fault warning is emitted under (a provider that cannot be instantiated, whose `mcp_tools()` fails, whose tool name collides, or whose `inputSchema` cannot be compiled or — only on a path where mureo's own layer sees the call — applied, or whose `guidance` note cannot be rendered — that costs the tool its note only). Importable **without importing the MCP server**, which is what makes the documented strict mode (`warnings.filterwarnings("error", category=PluginToolWarning)` installed before `mureo.mcp.server` is imported) possible at all (#807); it is also re-exported from `mureo.mcp.tool_provider` for compatibility, but that spelling imports the server and so cannot be used for the filter. The warning text is not part of the contract; the class, its module, and its `UserWarning` base are. Each fault is also logged, so an operator reading logs over stdio sees it too. | `mureo.plugin_warnings` | Stable (new in #807) |
+| Plugin tool-call safety semantics: mureo reads **standard MCP** `Tool.annotations.readOnlyHint` (believed verbatim either way; when the hint is ABSENT the tool NAME decides via mureo's shared read vocabulary, and a name that does not read as a read ⇒ *mutating*, conservative default) and the optional `Tool` `_meta["mureo"]` keys `reversal` / `throttle` / `observation_days` / `identity` / `guidance`. No new required Protocol surface — purely additive & opt-in; undeclared behaviour is unchanged from Phase 1 (audited + throttled). A mutating plugin call additionally receives *structural* strategy parity (confirm + STRATEGY-gate are skill-mediated; action_log promotion + observation window + target identity + rollback-intent are mechanical) — not mureo's platform-specific analytics. `guidance` is prose, not call semantics: one paragraph rendered into the server's `instructions` under the tool's name, only for plugin tools this server serves and only under a tool name of 1–128 characters from `[A-Za-z0-9_.-]`; the block is fitted one note for each provider in turn, so one provider's notes cannot push out another provider's only note; `MAX_GUIDANCE_CHARS` / `MAX_TOTAL_CHARS` in `mureo.mcp.tool_guidance` are the documented caps and may only be **raised**, never lowered, within a major version. | `mureo.mcp.{server,plugin_semantics,tool_guidance}` | Stable (Phase 2/4; additive — these meta key names are the only contract) |
 | `PlatformModel` dataclass shape (`platform`, `tool_prefix`, `statement`, `evidence`), `register_platform_model` and `PlatformModelWarning` — the always-on per-platform delivery-model contribution point (#648). Rendered into the MCP server's `instructions`, scoped to platforms this server serves tools for **and which the registering provider contributed**. `Evidence` is required; registration is first-wins; `MAX_STATEMENT_CHARS` / `MAX_TOTAL_CHARS` are the documented caps and may only be **raised**, never lowered, within a major version. | `mureo.policy.platform_model` | Stable (additive) |
 | `MonthlyBudgetSupport` dataclass shape (`platform`, `evidence`), `register_monthly_budget_support` and `MonthlyBudgetSupportWarning` — how a provider declares that its campaigns carry a monthly budget (#656), read together with the optional `CampaignSnapshot.monthly_budget` field. `Evidence` is required; registration is first-wins; core declares no platform. mureo stores no total derived from it. `IncompletePlatform` (`platform`, `reason`, `detail`) and the `REASON_*` **values** are part of the same surface: they are how a declaring platform's unusable campaign set is reported back. | `mureo.context.platform_monthly_budget` | Stable (additive) |
 | `ChangeFeedProvider` Protocol shape (`platform` + `async fetch_change_events()`) — the opt-in change-import secondary Protocol (#545) | `mureo.change_import.protocol` | Stable (structural / `runtime_checkable`) |
@@ -53,6 +55,7 @@ The mureo plugin ABI consists of exactly the following:
 | Provider name regex (`^[a-z][a-z0-9_]*$`) | `mureo.core.providers.base` | Stable |
 | Skill name regex (`^_?[a-z][a-z0-9_-]*$`) | `mureo.core.skills.models` | Stable |
 | Module-level functions: `discover_providers`, `get_provider`, `list_providers_by_capability`, `register_provider_class`, `parse_capability`, `parse_capabilities`, `validate_provider`, `match_skills`, `providers_for_skill`, `parse_skill_md`, `discover_skills` | `mureo.core.providers`, `mureo.core.skills` | Stable signatures and semantics |
+| `mureo.core` re-exports (its `__all__`). `StateStore` is the Protocol in `mureo.core.state_store`; its default implementation `FilesystemStateStore` lives in `mureo.context.state_store` since #863. `mureo.core.FilesystemStateStore` and `mureo.core.state_store.FilesystemStateStore` still resolve to that same class (on access, so importing `mureo.core` does not import `mureo.context`) and are covered by the same commitment as the other `mureo.core` re-exports. | `mureo.core`, `mureo.core.state_store`, `mureo.context.state_store` | Stable (renames and removals need a deprecation cycle) |
 
 Anything not listed above is an implementation detail and may change
 without notice.
@@ -316,7 +319,7 @@ The contract:
 
 | Member | Stability |
 |---|---|
-| `platform: str` class attribute | Required; the module's registry name — the `<provider>` half of `plugin:<dist>:<provider>`. A `plugin:`-prefixed value is refused. |
+| `platform: str` class attribute | Required; the module's registry name — the `<provider>` half of `plugin:<dist>:<provider>`. A `plugin:`-prefixed value is refused. mureo matches the feed to the canonical key by the distribution that registered it (#998) and files imported entries under that key; see [change-import.md](./change-import.md#the-abi-hook--adding-a-change-feed). |
 | `async fetch_change_events(account_id, *, since, until) -> ChangeFeedResult` | Required signature. Raising is a valid "cannot fetch"; the importer reports `error` per platform. A feed that is registered but cannot answer for a given account/mode sets `ChangeFeedResult.unavailable_reason` instead, which the importer maps to `unavailable` — returning an empty result would be reported as a checked-and-quiet window. |
 
 ### Why a new Protocol AND a new group
@@ -441,7 +444,7 @@ boundary. This is permanent.
 
 ## 6. Entry-point group names
 
-Four group names are part of the ABI:
+Six group names are part of the ABI, each with an exported constant:
 
 | Constant | Value | Iterated by |
 |---|---|---|
@@ -450,14 +453,15 @@ Four group names are part of the ABI:
 | `NATIVE_SKILLS_ENTRY_POINT_GROUP` | `"mureo.native_skills"` | `mureo.cli.native_skills.install_native_skills` |
 | `ANALYTICS_ENTRY_POINT_GROUP` | `"mureo.analytics"` | `AnalyticsRegistry.discover` |
 | `CHANGE_FEED_ENTRY_POINT_GROUP` | `"mureo.change_feeds"` | `ChangeFeedRegistry.discover` |
-| (literal) | `"mureo.policy_gates"` | `mureo.mcp.server._load_policy_gates` |
+| `POLICY_GATES_ENTRY_POINT_GROUP` | `"mureo.policy_gates"` | `mureo.mcp.server._load_policy_gates` |
 
 `PROVIDERS_…` / `SKILLS_…` / `NATIVE_SKILLS_…` are exported from
-`mureo.core.providers.registry` (the first two re-exported from
+`mureo.core.providers.registry` (`SKILLS_…` re-exported from
 `mureo.core.skills`); `ANALYTICS_…` is exported from
-`mureo.analytics`; `CHANGE_FEED_…` from `mureo.change_import`. The `mureo.policy_gates` literal is documented
-here (no exported constant) because policy gates are loaded by the
-MCP server itself rather than by a third-party-facing registry.
+`mureo.analytics` (it is defined in `mureo.core.platform_keys` and re-exported by
+`mureo.analytics.registry` and `mureo.analytics`); `CHANGE_FEED_…` from `mureo.change_import`; `POLICY_GATES_…` from
+`mureo.core.policy`. Policy gates are loaded by the MCP server itself
+rather than by a third-party-facing registry.
 Renaming any of these groups is a breaking change — every plugin's
 `pyproject.toml` would have to change.
 
@@ -612,9 +616,10 @@ without a deprecation cycle:
   `default_registry`** singleton. The class `Registry` is exposed
   for tests / advanced use.
 
-- **Platform models default to silence**: mureo core registers no
-  `PlatformModel` of its own, and a platform with no registered model
-  contributes no text to `instructions`. mureo will not start
+- **Platform models default to silence**: the built-in tool families
+  register no `PlatformModel`, and a platform with no registered model
+  contributes no text to `instructions`. A bundled provider registers
+  its own under the same rules (the ChatGPT Ads provider does). mureo will not start
   generating a default statement for an unregistered platform — that
   would be the guess the mechanism exists to prevent.
 - **A refused `PlatformModel` raises, it is not truncated**: an
@@ -631,6 +636,13 @@ without a deprecation cycle:
   provider (or mureo core) exposes puts nothing in `instructions`.
   Registering under another platform's key does not help; that key is
   checked against tool ownership, not taken on trust.
+- **An unusable tool note is dropped with a warning, not truncated**:
+  a `_meta["mureo"]["guidance"]` that is not a string, is blank, is
+  over `MAX_GUIDANCE_CHARS`, contains any line boundary, or sits on a
+  tool whose name is not 1–128 characters of `[A-Za-z0-9_.-]` is
+  dropped whole, logged, and reported with a `PluginToolWarning`; the
+  tool itself is still served. A note is rendered only under its own
+  plugin tool's name, and tools of mureo's own catalog render none.
 
 The thread-safety **non-property** is also documented and stable:
 discovery and registration are not thread-safe. Plugin authors
@@ -744,7 +756,7 @@ between minor releases. Do not depend on them from plugin code:
   should not depend on that ordering. Use
   `list_providers_by_capability` (returns name-sorted) if you need
   determinism.
-- **The 16 in-tree built-in skills**: the set of bundled skills
+- **The in-tree built-in skills**: the set of bundled skills
   ships under `mureo/_data/skills/` and may grow / shrink / be
   renamed across releases. Plugins should not depend on a specific
   built-in skill being present.

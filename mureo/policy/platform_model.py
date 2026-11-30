@@ -31,7 +31,9 @@ refused at registration, because the failure mode this module exists to
 prevent is a *plausible* sentence, and a plausible sentence with no source is
 indistinguishable from a correct one until it costs money.
 
-mureo core ships **no** built-in models. That is the same honesty rule the
+The built-in tool families register **no** models; a provider registers its
+own, quoting its platform's documentation (the bundled ChatGPT Ads provider
+does, #993). That is the same honesty rule the
 learning rules apply to a platform with no first-party enumeration: where
 mureo cannot quote a source, it says nothing rather than guessing, and it does
 not pre-empt a platform's own account of itself. A platform with no registered
@@ -68,8 +70,9 @@ posture :mod:`mureo.core.providers.registry` already takes for provider names:
    *contributed by the platform the model names*, judged from the server's
    tool-ownership map — not from "some tool somewhere matches the prefix".
    A plugin claiming ``google_ads_`` therefore renders nothing: those tools
-   are mureo's own, and mureo registers no models. A plugin can state how its
-   own platform works; it cannot state how anyone else's does.
+   are mureo's own, and the built-in tool families register none. A plugin
+   can state how its own platform works; it cannot state how anyone else's
+   does.
 
 Neither control judges whether a statement is *true* — nothing can. What they
 bound is whose name a statement can be published under.
@@ -90,6 +93,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
 
+from mureo.policy.always_on_block import is_single_line, render_block
 from mureo.policy.learning_rules import Evidence
 
 if TYPE_CHECKING:
@@ -99,8 +103,9 @@ logger = logging.getLogger(__name__)
 
 #: Longest one platform's statement may be. The only always-on string mureo
 #: ships today — the workspace-routing sentence in
-#: ``mureo.mcp.server._workspace_instruction`` — is 328 characters, so a
-#: platform gets at most one such sentence's worth to say what it is. Enough
+#: ``mureo.mcp.server_instructions.workspace_instruction`` — is 328
+#: characters, so a platform gets at most one such sentence's worth to say
+#: what it is. Enough
 #: for "how delivery is selected and priced, and what therefore does not
 #: exist"; not enough for a manual.
 MAX_STATEMENT_CHARS = 400
@@ -184,7 +189,7 @@ def _validate(model: PlatformModel) -> None:
             f"{len(statement)} characters; the always-on budget is "
             f"{MAX_STATEMENT_CHARS}"
         )
-    if any(char in statement for char in "\r\n"):
+    if not is_single_line(statement):
         raise ValueError(
             f"platform model statement for {model.platform!r} must be one "
             f"paragraph of plain prose (no line breaks)"
@@ -270,8 +275,9 @@ def models_in_scope(tool_owners: Mapping[str, str]) -> tuple[PlatformModel, ...]
     ``tool_prefix`` is owned by the platform the model *names* — matching the
     prefix is not enough, or any plugin could annotate any other platform's
     tools by choosing a prefix. mureo's own built-in tools are not in the map
-    at all, so nothing can be published under their platforms' names; mureo
-    core registers no models, and a claim on ``google_ads_`` renders nothing.
+    at all, so nothing can be published under their platforms' names; the
+    built-in tool families register none, and a claim on ``google_ads_``
+    renders nothing.
 
     Scope is also decided from what this server actually serves, not from what
     is installed: a platform switched off by ``MUREO_DISABLE_*`` exposes no
@@ -288,28 +294,6 @@ def models_in_scope(tool_owners: Mapping[str, str]) -> tuple[PlatformModel, ...]
     )
 
 
-def _fit(
-    models: tuple[PlatformModel, ...], reserve: int
-) -> tuple[list[str], list[str]]:
-    """Greedily fit statement lines into the budget, ``reserve`` held back.
-
-    Whole statements only: half a platform model is worse than none, because a
-    truncated sentence still reads as a complete claim.
-    """
-    lines: list[str] = []
-    dropped: list[str] = []
-    used = len(_HEADING)
-    for model in models:
-        line = f"- {model.platform}: {model.statement}"
-        # +1 for the newline that joins this line to the block.
-        if used + 1 + len(line) + reserve > MAX_TOTAL_CHARS:
-            dropped.append(model.platform)
-            continue
-        used += 1 + len(line)
-        lines.append(line)
-    return lines, dropped
-
-
 def platform_model_instructions(tool_owners: Mapping[str, str]) -> str:
     """Render the always-on block for the platforms in scope, within budget.
 
@@ -317,27 +301,24 @@ def platform_model_instructions(tool_owners: Mapping[str, str]) -> str:
     counting the heading, the statement lines, the newlines joining them and
     the truncation notice. Returns ``""`` when nothing is in scope, which is
     what keeps a default install's ``InitializeResult`` byte-identical.
+
+    Whole statements only, fitted by
+    :func:`~mureo.policy.always_on_block.render_block`: half a platform model
+    is worse than none, because a truncated sentence still reads as a complete
+    claim.
     """
-    models = models_in_scope(tool_owners)
-    if not models:
-        return ""
-    # First pass spends the whole budget on statements; only if something did
-    # not fit is a notice needed, and only then does it cost anything. The
-    # reserve is computed for the largest count the notice could ever carry,
-    # so the second pass cannot overshoot.
-    lines, dropped = _fit(models, reserve=0)
-    note = ""
+    entries = [
+        (model.platform, f"- {model.platform}: {model.statement}")
+        for model in models_in_scope(tool_owners)
+    ]
+    block, dropped = render_block(_HEADING, entries, MAX_TOTAL_CHARS, _omission_note)
     if dropped:
-        lines, dropped = _fit(models, reserve=1 + len(_omission_note(len(models))))
-        note = _omission_note(len(dropped))
         logger.warning(
             "platform model block exceeds %d characters; omitted: %s",
             MAX_TOTAL_CHARS,
             ", ".join(dropped),
         )
-    if not lines:
-        return ""
-    return "\n".join([_HEADING, *lines, *([note] if note else [])])
+    return block
 
 
 __all__ = [

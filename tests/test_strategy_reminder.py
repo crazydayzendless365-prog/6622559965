@@ -109,9 +109,9 @@ class TestIsMutatingBuiltinTool:
 
 
 # ---------------------------------------------------------------------------
-# Full-catalogue truth-table — round-2 review insisted on this
-# (a 22-example parametrize leaves ~150 tools un-pinned and a new
-# mutating tool added without classifier update slips through).
+# Full-catalogue truth-table: a 22-example parametrize would leave ~150
+# tools un-pinned, and a new mutating tool added without a classifier
+# update would slip through.
 # ---------------------------------------------------------------------------
 
 
@@ -142,7 +142,6 @@ _MUTATING_CATALOGUE: frozenset[str] = frozenset(
         "google_ads_campaigns_update_status",
         "google_ads_conversions_create",
         "google_ads_conversions_remove",
-        "google_ads_conversions_tag",
         "google_ads_conversions_update",
         "google_ads_device_targeting_set",
         "google_ads_keywords_add",
@@ -213,8 +212,12 @@ _MUTATING_CATALOGUE: frozenset[str] = frozenset(
         "mureo_strategy_set",
         "mureo_state_action_log_append",
         "mureo_state_report_set",
+        "mureo_state_display_set",
+        "mureo_state_settings_set",
         "mureo_state_platform_metrics_set",
+        "mureo_state_platform_daily_set",
         "mureo_state_platform_not_collected_set",
+        "mureo_state_workspace_not_collected_set",
     }
 )
 
@@ -327,9 +330,8 @@ class TestBuildReminderText:
         assert "title_19" in text
         # Truncated entries must NOT appear, AND the explicit "+N more"
         # indicator must be present so the cap is observable to the
-        # agent. Both halves pinned separately (round-2 review caught
-        # that the v1 ``or`` masked regressions where one half silently
-        # dropped).
+        # agent. Both halves pinned separately: a single ``or`` would
+        # still pass when one half silently dropped.
         assert "title_20" not in text
         assert "title_99" not in text
         assert "+80 more" in text

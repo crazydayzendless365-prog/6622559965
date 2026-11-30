@@ -90,10 +90,14 @@ const MODULES = [
       "humanizeReportFlag",
       "reportFlagKind",
       "flagSeverityRank",
+      "latestReport",
       "clientReportFlags",
       "buildFlagDetail",
       "formatNumber",
       "formatKpi",
+      "reportSummaryTotals",
+      "reportSecondaryStats",
+      "reportStatLabel",
     ],
     moved: [
       "reportsPeriodLabel",
@@ -101,6 +105,7 @@ const MODULES = [
       "humanizeReportFlag",
       "reportFlagKind",
       "flagSeverityRank",
+      "latestReport",
       "clientReportFlags",
       "buildFlagDetail",
       "formatNumber",
@@ -111,6 +116,13 @@ const MODULES = [
       "flagChipKind",
       "flagParamLabel",
       "formatFlagParam",
+      "reportSummaryTotals",
+      "reportSecondaryStats",
+      "reportStatLabel",
+      "reportTotalsBlock",
+      "reportTotalsBlocks",
+      "collectReportStats",
+      "collectReportStatChildren",
     ],
   },
   {
@@ -126,6 +138,51 @@ const MODULES = [
     ],
   },
   {
+    file: "reports_sparkline.js",
+    global: "MUREO_REPORTS_SPARKLINE",
+    // `bound` names the exports a caller reaches for. Only the builder is
+    // used in the product; the rest are exported for the JS suite, which
+    // drives the axis and the gap-splitting directly rather than inferring
+    // them from a rendered <svg>.
+    bound: ["buildSparkline"],
+    moved: ["buildSparkline", "dayNumber", "points", "runs"],
+  },
+  {
+    file: "reports_display.js",
+    global: "MUREO_REPORTS_DISPLAY",
+    // `bound` names what the renderer reaches for; `moved` adds the pure
+    // helpers the JS suite drives directly (the markdown strip and the
+    // legacy-summary cut), which is cheaper and more precise than inferring
+    // them from a rendered row.
+    bound: [
+      "hasDisplay",
+      "navMessage",
+      "highlights",
+      "breakdownRows",
+      "statedValues",
+      "proposalGroups",
+      "attribution",
+      "actionLine",
+    ],
+    moved: [
+      "hasDisplay",
+      "navMessage",
+      "highlights",
+      "breakdownRows",
+      "statedValues",
+      "proposalGroups",
+      "attribution",
+      "actionLine",
+      "stripEmphasis",
+    ],
+  },
+  {
+    file: "reports_chart.js",
+    global: "MUREO_REPORTS_CHART",
+    bound: ["days", "buckets", "incomplete", "buildChart"],
+    moved: ["days", "buckets", "runs", "incomplete", "buildChart", "dayNumber"],
+  },
+  {
     file: "reports_triage.js",
     global: "MUREO_REPORTS_TRIAGE",
     bound: [
@@ -133,6 +190,16 @@ const MODULES = [
       "triageMarksClient",
       "triageItemText",
       "triageItemNextStep",
+      "triageItemSeverity",
+      "triageItemTag",
+      "triageClientHealth",
+      "triageHealthCounts",
+      "triageClientBadges",
+      "groupReportsTriage",
+      "collapseTriageGroups",
+      "partitionTriageGroups",
+      "dismissTriageGroup",
+      "restoreTriageDismissals",
     ],
     moved: [
       "buildReportsTriage",
@@ -141,7 +208,77 @@ const MODULES = [
       "triageItemNextStep",
       "triageItemsForClient",
       "triageRank",
+      "triageItemSeverity",
+      "triageItemTag",
+      "triageClientHealth",
+      "triageHealthCounts",
+      "triageClientBadges",
+      "triageItemBadge",
+      "groupReportsTriage",
+      "collapseTriageGroups",
+      "partitionTriageGroups",
+      "dismissTriageGroup",
+      "restoreTriageDismissals",
+      "triageGroupKey",
+      "triageItemFingerprint",
+      "readDismissedTriage",
+      "writeDismissedTriage",
     ],
+  },
+  {
+    file: "reports_overview.js",
+    global: "MUREO_REPORTS_OVERVIEW",
+    bound: [
+      "reportsViewToShow",
+      "buildReportsPortfolio",
+      "clientPlatformSplit",
+      "platformColorSlot",
+      "buildReportsActionFeed",
+    ],
+    moved: [
+      "reportsViewToShow",
+      "buildReportsPortfolio",
+      "clientPlatformSplit",
+      "platformColorSlot",
+      "statedPlatformRows",
+      "splitBySpend",
+      "buildReportsActionFeed",
+      "statedServerDate",
+      "stampParts",
+      "actionText",
+    ],
+  },
+  {
+    file: "reports_hero.js",
+    global: "MUREO_REPORTS_HERO",
+    // One entry point: the band's whole model. `hasFigures` is the private
+    // helper that decides the fourth block, listed under `moved` so a copy
+    // of it cannot reappear in dashboard.js.
+    bound: ["buildReportsHero"],
+    moved: ["buildReportsHero", "hasFigures"],
+  },
+  {
+    file: "reports_index.js",
+    global: "MUREO_REPORTS_INDEX",
+    // One entry point: the list screen's whole model (#715).
+    bound: ["buildReportsIndexModel"],
+    moved: ["buildReportsIndexModel"],
+  },
+];
+
+/**
+ * Pure modules no dashboard.js binding reads — the page's other modules
+ * resolve them per call. They get every asset check below (one global, no
+ * CommonJS, the same bytes in Node and the browser) but not the dashboard.js
+ * guard ones, and they are not `reports_*.js`, so the directory check does
+ * not cover them: a row here is how they are covered.
+ */
+const STANDALONE_MODULES = [
+  {
+    file: "outcome_text.js",
+    global: "MUREO_OUTCOME_TEXT",
+    bound: ["reasonText", "summaryText", "noteText", "rowRole"],
+    moved: ["reasonText", "summaryText", "noteText", "rowRole"],
   },
 ];
 
@@ -168,7 +305,7 @@ test.describe("the module table covers what actually ships", function () {
   });
 
   test.it("gives each module a distinct global", function () {
-    const globals = MODULES.map(function (m) {
+    const globals = MODULES.concat(STANDALONE_MODULES).map(function (m) {
       return m.global;
     });
     assert.equal(new Set(globals).size, globals.length, "two modules share a global");
@@ -240,7 +377,7 @@ function loadModules(context, except) {
   }
 }
 
-for (const mod of MODULES) {
+for (const mod of MODULES.concat(STANDALONE_MODULES)) {
   test.describe(mod.file + " as a browser asset", function () {
     test.it("publishes its global with no CommonJS in scope", function () {
       const env = browserContext();

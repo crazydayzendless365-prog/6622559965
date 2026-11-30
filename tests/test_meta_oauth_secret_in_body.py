@@ -19,7 +19,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-_TOKEN_URL = "https://graph.facebook.com/v21.0/oauth/access_token"
+from mureo.meta_ads._api_version import OAUTH_TOKEN_URL
+
+_TOKEN_URL = OAUTH_TOKEN_URL
 
 
 def _mock_client(json_body: dict[str, Any]) -> tuple[Any, Any]:
@@ -69,7 +71,9 @@ async def test_refresh_api_posts_secret_in_body() -> None:
     client, _ = _mock_client({"access_token": "NEW-TOKEN", "expires_in": 5183944})
 
     with patch("mureo.auth.httpx.AsyncClient", return_value=client):
-        new_token, _ = await _call_refresh_api(creds)
+        # (token, obtained_at, expires_at) since #726 — the exchange now
+        # reports the new expiry as well as the new token.
+        new_token, _, _ = await _call_refresh_api(creds)
 
     assert new_token == "NEW-TOKEN"
     client.post.assert_awaited_once()

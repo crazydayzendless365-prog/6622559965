@@ -13,6 +13,7 @@ so the EN/JA parity of the key is asserted here against the bundled
 from __future__ import annotations
 
 import json
+import re
 from importlib import resources
 from typing import Any
 
@@ -362,10 +363,9 @@ class TestCreativeStudioDashboardKeysParity:
 @pytest.mark.unit
 class TestReportsDashboardKeysParity:
     """EN/JA parity for the read-only Reports dashboard keys: the nav label,
-    section title + hint, client selector, freshness, KPI labels, the
-    no-metrics/empty states, the latest-report + recent-actions titles, and
-    the relative-age strings (no JS harness — asserted against the bundled
-    i18n.json directly)."""
+    section title, freshness, KPI labels, the no-metrics/empty states, the
+    recent-actions title, and the relative-age strings (no JS harness —
+    asserted against the bundled i18n.json directly)."""
 
     # Distinct EN/JA strings. ``dashboard.reports_kpi_cpa`` ("CPA") and
     # ``dashboard.reports_kpi_ctr`` ("CTR") are intentionally NOT here:
@@ -375,8 +375,6 @@ class TestReportsDashboardKeysParity:
     _KEYS = (
         "dashboard.nav_reports",
         "dashboard.reports_title",
-        "dashboard.reports_hint",
-        "dashboard.reports_client_label",
         "dashboard.reports_period_yesterday",
         "dashboard.reports_period_last_7_days",
         "dashboard.reports_period_last_30_days",
@@ -400,7 +398,6 @@ class TestReportsDashboardKeysParity:
         "dashboard.reports_no_metrics",
         "dashboard.reports_campaign_count",
         "dashboard.reports_back",
-        "dashboard.reports_latest_title",
         "dashboard.reports_generated",
         "dashboard.reports_actions_title",
         "dashboard.reports_observation_due",
@@ -577,3 +574,254 @@ class TestMetaConnectionMethodChooserKeys:
         key = "wizard.auth.meta_method_chooser_subtitle"
         assert "not need both" in data["en"][key]
         assert "どちらか一方" in data["ja"][key]
+
+
+@pytest.mark.unit
+def test_every_data_i18n_key_in_app_html_is_translated() -> None:
+    """Every ``data-i18n`` hook in the markup resolves in BOTH locales.
+
+    Nothing checked this, and #691 phase 2 proved what that costs: a new
+    heading was added with ``data-i18n="dashboard.reports_tier_summary"`` and
+    the catalog entry was not, so app.js found no string and left the English
+    fallback baked into the HTML. In English that is invisible. In Japanese it
+    is an English word in the middle of the page — and the whole point of the
+    attribute is that the fallback is never what an operator reads.
+
+    The list is derived from the markup rather than declared here, so a hook
+    added tomorrow is covered without anybody remembering this test.
+    """
+    ref = resources.files("mureo") / "_data" / "web" / "app.html"
+    with resources.as_file(ref) as path:
+        html = path.read_text(encoding="utf-8")
+    catalog = _load_i18n()
+    keys = sorted(set(re.findall(r'data-i18n="([^"]+)"', html)))
+    assert keys, "no data-i18n hooks found — the regex stopped matching"
+    for locale in ("en", "ja"):
+        missing = [k for k in keys if not catalog[locale].get(k)]
+        assert not missing, f"{locale} has no string for: {missing}"
+
+
+@pytest.mark.unit
+class TestGoogleOauthReuseKeysParity:
+    """#761 — the auth step's "Google is already authorized" note and the
+    button that asks for a fresh authorization anyway.
+
+    The note is no longer a dead end: skipping the Google slot is only
+    acceptable if the operator can still force it back, so the button's
+    label has to exist in both locales next to the note's own key.
+    """
+
+    _KEYS = (
+        "auth_wizard.google.already_authenticated",
+        "auth_wizard.google.reauthorize",
+    )
+
+    def test_keys_present_and_nonempty_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            block = data[locale]
+            for key in self._KEYS:
+                assert key in block, f"{key} missing from i18n.json '{locale}'"
+                assert (
+                    isinstance(block[key], str) and block[key].strip()
+                ), f"{key} empty in '{locale}'"
+
+    def test_keys_are_distinct_translations(self) -> None:
+        data = _load_i18n()
+        for key in self._KEYS:
+            assert data["en"][key] != data["ja"][key], f"{key} not localized"
+
+
+@pytest.mark.unit
+class TestGoogleAdsNeedsCredentialsCopyIsCurrent:
+    """#756 — the official-Google-Ads install hint must not claim that a
+    Developer Token is required.
+
+    Since #751 the token is optional legacy: the only credential the
+    official server actually needs is the service-account JSON path. The
+    JA hint still names the token in a parenthetical that says it is no
+    longer required, so the term itself is not banned — only the specific
+    stale sentences the wizard used to render, per locale.
+    """
+
+    _KEYS = (
+        "wizard.providers_install.needs_credentials.google_ads",
+        "wizard.providers_install.still_needs_credentials",
+    )
+
+    _STALE_PHRASES = {
+        "en": ("Developer Token is also required", "Developer Token was set"),
+        "ja": ("Developer Token も必要", "Developer Token を設定したか"),
+    }
+
+    def test_stale_developer_token_requirement_copy_is_gone(self) -> None:
+        data = _load_i18n()
+        for locale, phrases in self._STALE_PHRASES.items():
+            for key in self._KEYS:
+                value = data[locale][key]
+                for phrase in phrases:
+                    assert phrase not in value, f"{locale}/{key} still says {phrase!r}"
+
+
+@pytest.mark.unit
+class TestReportsCoveredDateKeysParity:
+    """EN/JA parity for the #798 coverage wordings.
+
+    The card's freshness line used to state one fact — when the rollup was
+    written — and an operator read it as "how old are these numbers". The two
+    new strings state what the figures COVER beside it, in the fresh and the
+    stale case; the three existing states (fresh / stale / unknown) keep their
+    own strings for a rollup that states no coverage.
+    """
+
+    _KEYS = (
+        "dashboard.reports_platform_covered_updated",
+        "dashboard.reports_platform_covered_stale",
+    )
+
+    def test_keys_present_and_nonempty_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            block = data[locale]
+            for key in self._KEYS:
+                assert key in block, f"{key} missing from i18n.json '{locale}'"
+                assert (
+                    isinstance(block[key], str) and block[key].strip()
+                ), f"{key} empty in '{locale}'"
+
+    def test_keys_are_distinct_translations(self) -> None:
+        data = _load_i18n()
+        for key in self._KEYS:
+            assert data["en"][key] != data["ja"][key], key
+
+    def test_both_placeholders_survive_in_both_locales(self) -> None:
+        """Each string carries BOTH facts: ``{date}`` is what the figures
+        cover and ``{ago}`` is when they were written. A locale that drops one
+        blends the two back together, which is the defect."""
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            for key in self._KEYS:
+                value = data[locale][key]
+                assert "{date}" in value, f"{locale}/{key} states no covered date"
+                assert "{ago}" in value, f"{locale}/{key} states no update time"
+
+    def test_the_stale_wording_says_so_in_words(self) -> None:
+        """Never colour alone: the card turns the line red for a stale row,
+        and the text has to carry the verdict on its own as well."""
+        data = _load_i18n()
+        stale = "dashboard.reports_platform_covered_stale"
+        fresh = "dashboard.reports_platform_covered_updated"
+        for locale in ("en", "ja"):
+            assert data[locale][stale] != data[locale][fresh], locale
+        assert "stale" in data["en"][stale].lower()
+        assert "古い" in data["ja"][stale]
+
+
+@pytest.mark.unit
+class TestReportsStaleBasisKeysParity:
+    """EN/JA parity for the #798 follow-up: every stale surface names the
+    fact the verdict was taken on.
+
+    The freshness line already named the covered day; the chip, the alert
+    row, the restated-figures note and the detail view's withheld note still
+    reasoned from the write time, so one card contradicted itself. Each gets
+    a coverage variant beside the existing wording, which stays for a verdict
+    taken on the write time. Placeholders are pinned per key: a locale that
+    drops ``{date}`` puts the write-time claim back.
+    """
+
+    _PLACEHOLDERS: dict[str, tuple[str, ...]] = {
+        "dashboard.reports_platform_covered_age_unknown": ("{date}",),
+        "dashboard.reports_platform_covered_stale_age_unknown": ("{date}",),
+        "dashboard.reports_triage_tag_stale_covered": ("{date}",),
+        "dashboard.reports_triage_stale_covered": ("{date}",),
+        "dashboard.reports_stale_figures_to": ("{date}", "{ago}", "{figures}"),
+        "dashboard.reports_stale_figures_to_unknown": ("{date}", "{figures}"),
+        "dashboard.reports_stale_kpis_withheld_covered": (),
+    }
+
+    def test_keys_present_and_nonempty_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            block = data[locale]
+            for key in self._PLACEHOLDERS:
+                assert key in block, f"{key} missing from i18n.json '{locale}'"
+                assert (
+                    isinstance(block[key], str) and block[key].strip()
+                ), f"{key} empty in '{locale}'"
+
+    def test_keys_are_distinct_translations(self) -> None:
+        data = _load_i18n()
+        for key in self._PLACEHOLDERS:
+            assert data["en"][key] != data["ja"][key], key
+
+    def test_placeholders_survive_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            for key, placeholders in self._PLACEHOLDERS.items():
+                for placeholder in placeholders:
+                    assert (
+                        placeholder in data[locale][key]
+                    ), f"{locale}/{key} lost {placeholder}"
+
+    def test_the_stale_line_with_no_update_time_says_stale_in_words(self) -> None:
+        data = _load_i18n()
+        key = "dashboard.reports_platform_covered_stale_age_unknown"
+        assert "stale" in data["en"][key].lower()
+        assert "古い" in data["ja"][key]
+
+    def test_the_existing_write_time_wordings_are_untouched(self) -> None:
+        """The write-time case must read exactly as it did."""
+        data = _load_i18n()
+        assert data["en"]["dashboard.reports_stale_kpis_withheld"].startswith(
+            "These figures were collected before the window shown"
+        )
+        assert (
+            data["en"]["dashboard.reports_triage_tag_stale_aged"] == "Figures {ago} old"
+        )
+        assert (
+            data["en"]["dashboard.reports_stale_last_collected"]
+            == "Last collected {ago}: {figures}"
+        )
+
+
+@pytest.mark.unit
+class TestPluginServedPlatformKeysParity:
+    """A plugin credential provider standing in for a built-in platform:
+    the Setup tab row's note, the wizard's Search Console choice and the
+    auth step's "already configured" line. ``{provider}`` carries the
+    provider's localized name, so a locale that drops it loses the name.
+    """
+
+    _PLACEHOLDERS: dict[str, tuple[str, ...]] = {
+        "dashboard.native_via_plugin": ("{provider}",),
+        "auth_wizard.plugin.already_configured": ("{provider}",),
+        "wizard.provider_choice.search_console_native": (),
+        "wizard.provider_choice.search_console.native_desc": (),
+        "wizard.provider_choice.search_console_native_own": (),
+        "wizard.provider_choice.search_console.native_own_desc": (),
+    }
+
+    def test_keys_present_and_nonempty_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            block = data[locale]
+            for key in self._PLACEHOLDERS:
+                assert key in block, f"{key} missing from i18n.json '{locale}'"
+                assert (
+                    isinstance(block[key], str) and block[key].strip()
+                ), f"{key} empty in '{locale}'"
+
+    def test_keys_are_distinct_translations(self) -> None:
+        data = _load_i18n()
+        for key in self._PLACEHOLDERS:
+            assert data["en"][key] != data["ja"][key], key
+
+    def test_placeholders_survive_in_both_locales(self) -> None:
+        data = _load_i18n()
+        for locale in ("en", "ja"):
+            for key, placeholders in self._PLACEHOLDERS.items():
+                for placeholder in placeholders:
+                    assert (
+                        placeholder in data[locale][key]
+                    ), f"{locale}/{key} lost {placeholder}"

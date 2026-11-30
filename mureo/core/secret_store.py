@@ -87,18 +87,19 @@ class SecretStore(Protocol):
     - ``multi_account_auth: bool`` — set ``True`` to mark the store as a
       multi-account backend whose OAuth credentials are operator-shared
       across many client accounts (e.g. an agency plugin: one Google
-      ``developer_token`` + OAuth client, one Meta app, serving N
-      clients whose ``customer_id`` / ``account_id`` are supplied
-      per-request out of band). The ``mureo configure`` OAuth flow then
-      persists only the shared credentials and skips the per-account
-      picker, redirecting straight to ``/done`` (#198). Honored only
-      when exactly ``True`` (see
+      OAuth client (plus the optional legacy ``developer_token``), one
+      Meta app, serving N clients whose ``customer_id`` /
+      ``account_id`` are supplied per-request out of band). The
+      ``mureo configure`` OAuth flow then persists only the shared
+      credentials and skips the per-account picker, redirecting
+      straight to ``/done`` (#198). Honored only when exactly ``True``
+      (see
       :func:`mureo.core.runtime_context.runtime_multi_account_auth`);
       omit it for single-account stores so the picker is shown as today.
 
     - ``ui_plugin_credential_fields: Mapping[str, Collection[str]]`` —
       a per-provider allow-list of the credential-field keys the
-      configure dashboard's "Plugin credentials" section should render
+      configure dashboard's "Connection credentials" section should render
       (e.g. ``{"yahoo_ads": {"client_id", "client_secret",
       "refresh_token"}}``). A multi-account backend uses it to surface
       only operator-shared auth fields and hide per-account ids that
@@ -139,9 +140,19 @@ class SecretStore(Protocol):
 # ---------------------------------------------------------------------------
 
 
+def default_credentials_path() -> Path:
+    """The legacy location every file-backed reader and writer falls back to
+    when no runtime context relocates it: ``~/.mureo/credentials.json``.
+
+    The only place that path is spelled out (#863). Resolved on each call,
+    so a changed ``HOME`` is honoured.
+    """
+    return Path.home() / ".mureo" / "credentials.json"
+
+
 class FilesystemSecretStore:
     """Persist credentials in a single JSON file (default
-    ``~/.mureo/credentials.json``).
+    :func:`default_credentials_path`).
 
     The file root is a ``dict[str, dict[str, Any]]`` keyed by platform
     name (``"google_ads"``, ``"meta_ads"``, ``"search_console"``, …).
@@ -153,9 +164,7 @@ class FilesystemSecretStore:
     """
 
     def __init__(self, path: Path | None = None) -> None:
-        self.path = (
-            path if path is not None else Path.home() / ".mureo" / "credentials.json"
-        )
+        self.path = path if path is not None else default_credentials_path()
 
     def load(self, key: str) -> dict[str, Any]:
         data = self._read_root()

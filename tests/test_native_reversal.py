@@ -22,43 +22,6 @@ def _seed_state(d) -> None:
 
 
 # ---------------------------------------------------------------------------
-# is_reversible_native_tool
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.unit
-class TestIsReversibleNativeTool:
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "meta_ads_campaigns_pause",
-            "meta_ads_campaigns_enable",
-            "meta_ads_ad_sets_pause",
-            "meta_ads_ad_sets_enable",
-            "meta_ads_ads_pause",
-            "meta_ads_ads_enable",
-            "google_ads_campaigns_update_status",
-            "google_ads_ads_update_status",
-        ],
-    )
-    def test_status_toggles_are_reversible(self, name: str) -> None:
-        assert nr.is_reversible_native_tool(name) is True
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "meta_ads_campaigns_create",
-            "meta_ads_ad_sets_update",
-            "google_ads_budget_update",
-            "meta_ads_campaigns_get",
-            "google_ads_keywords_add",
-        ],
-    )
-    def test_other_tools_are_not_reversible(self, name: str) -> None:
-        assert nr.is_reversible_native_tool(name) is False
-
-
-# ---------------------------------------------------------------------------
 # build_reversal — Meta (dedicated pause/enable tools)
 # ---------------------------------------------------------------------------
 
@@ -198,7 +161,7 @@ class TestCaptureBeforeState:
         )
         monkeypatch.setattr(
             "mureo.mcp._handlers_google_ads._get_client",
-            lambda args: client,
+            AsyncMock(return_value=client),
         )
         status = await nr.capture_before_state(
             "google_ads_ads_update_status",
@@ -250,6 +213,27 @@ class TestRecordNativeMutation:
             "operation": "meta_ads_campaigns_enable",
             "params": {"campaign_id": "c1"},
         }
+
+    def test_promotes_the_call_rationale_and_the_writing_session(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """#758 phase 2 — a native status toggle carries WHY and WHO without
+        ``record_native_mutation`` knowing either exists."""
+        from mureo.context.state import read_state_file
+        from mureo.core import actor
+
+        _seed_state(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(actor, "_session", "sess-native")
+        monkeypatch.setattr(actor, "_client", "Claude Code/1.4.2")
+        with actor.bind_call_reason("CPA is 3x target for 14 days"):
+            nr.record_native_mutation(
+                "meta_ads_campaigns_pause", {"campaign_id": "c1"}, "ACTIVE"
+            )
+        entry = read_state_file(tmp_path / "STATE.json").action_log[0]
+        assert entry.reason == "CPA is 3x target for 14 days"
+        assert entry.session_id == "sess-native"
+        assert entry.client == "Claude Code/1.4.2"
 
     def test_records_sub_campaign_identity(self, tmp_path, monkeypatch) -> None:
         from mureo.context.state import read_state_file
@@ -354,6 +338,23 @@ class TestRecordNativeMutation:
         doc = read_state_file(tmp_path / "STATE.json")
         assert doc.action_log == ()
 
+    def test_skips_recording_on_a_refusal_envelope(self, tmp_path, monkeypatch) -> None:
+        from mureo.context.state import read_state_file
+        from mureo.mcp._helpers import _failure_result
+
+        _seed_state(tmp_path)
+        monkeypatch.chdir(tmp_path)
+        # A create refused by the tracking preflight never reached the
+        # platform (#862).
+        nr.record_native_mutation(
+            "google_ads_ads_create",
+            {"ad_group_id": "ag1"},
+            None,
+            _failure_result("tracking_preflight_failed", "not created", refused=True),
+        )
+        doc = read_state_file(tmp_path / "STATE.json")
+        assert doc.action_log == ()
+
     def test_records_on_success_result(self, tmp_path, monkeypatch) -> None:
         from mcp.types import TextContent
 
@@ -378,15 +379,16 @@ class TestRecordNativeMutation:
 
 @pytest.mark.unit
 class TestSharedIsErrorResult:
-    def test_native_alias_delegates_to_helper(self) -> None:
-        # nr._is_error_result is a thin alias for the shared helper.
+    def test_native_path_uses_the_shared_helper(self) -> None:
+        # native_reversal imports the shared helper itself: no local alias (#862).
         from mcp.types import TextContent
 
         from mureo.mcp._helpers import is_error_result
 
         envelope = [TextContent(type="text", text="API error: boom")]
         assert is_error_result(envelope) is True
-        assert nr._is_error_result(envelope) is True
+        assert nr.is_error_result is is_error_result
+        assert not hasattr(nr, "_is_error_result")
 
     def test_empty_and_none_are_not_errors(self) -> None:
         from mureo.mcp._helpers import is_error_result

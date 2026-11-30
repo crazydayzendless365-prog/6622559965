@@ -19,7 +19,7 @@ from mureo.google_ads._enum_names import (
     MINUTE_OF_HOUR_MAP,
     map_enum_name,
 )
-from mureo.google_ads.client import _wrap_mutate_error
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
 from mureo.google_ads.mappers import (
     AD_GROUP_CRITERION_STATUS_MAP,
     AGE_RANGE_TYPE_MAP,
@@ -47,7 +47,7 @@ _RESOURCE_NAME_PATTERN = re.compile(r"customers/\d+/recommendations/\d+")
 CHANGE_HISTORY_ROW_LIMIT = 100
 
 # Google Ads DeviceEnum integer -> device name mapping
-# API v23 campaign_criterion.device.type_ returns int
+# API v25 campaign_criterion.device.type_ is an int-valued enum (safe as int)
 _DEVICE_ENUM_MAP: dict[int, str] = {
     2: "MOBILE",
     3: "TABLET",
@@ -428,7 +428,7 @@ class _TargetingMixin:
                     op_type,
                     new_modifier,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — one device must not stop the rest
                 detail = (
                     self._extract_error_detail(exc)  # type: ignore[attr-defined]
                     if hasattr(exc, "failure")
@@ -583,6 +583,20 @@ class _TargetingMixin:
         query += f"\n            LIMIT {CHANGE_HISTORY_ROW_LIMIT}"
         response = await self._search(query)  # type: ignore[attr-defined]
         return [map_change_event(row.change_event) for row in response]
+
+    async def get_account_time_zone(self) -> str | None:
+        """The account's IANA time zone name (``customer.time_zone``), or ``None``.
+
+        ``change_event.change_date_time`` is reported in this zone without an
+        offset, so a caller comparing it with offset-bearing times (#1008)
+        needs the zone to place it. API errors propagate, as they do from
+        :meth:`list_change_history`.
+        """
+        query = "SELECT customer.time_zone FROM customer LIMIT 1"
+        response = await self._search(query)  # type: ignore[attr-defined]
+        for row in response:
+            return str(row.customer.time_zone) or None
+        return None
 
     # === Geographic Targeting ===
 

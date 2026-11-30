@@ -61,7 +61,15 @@ from mureo.analysis.tracking import (
     preflight_tracking_consistency,
     records_from_google_ads_ads,
 )
-from mureo.mcp._helpers import _json_result
+
+# Read through the module (not bound to a name here) so a monkeypatched
+# ``get_runtime_context`` is honoured at call time.
+from mureo.core import runtime_context
+from mureo.core.credential_source import (
+    active_source_identity,
+    current_credential_source,
+)
+from mureo.mcp._helpers import _failure_result
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -94,7 +102,13 @@ SNAPSHOT_TTL_SECONDS = 60.0
 #: Consecutive failures before the fail-open path escalates to ERROR.
 _FAILURES_BEFORE_ALARM = 3
 
-_snapshot_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+#: Keyed by ``(customer_id, source identity)``: two credential sources that
+#: resolve to the same customer id must not see each other's rows (#824).
+#: Each entry also holds the credential source it was read under, so that
+#: source's ``id()`` cannot be reused by another object while the entry lives.
+_snapshot_cache: dict[
+    tuple[str, int | None], tuple[float, list[dict[str, Any]], object]
+] = {}
 _consecutive_failures = 0
 
 
@@ -136,9 +150,7 @@ def _strategy_path() -> Path:
     registered through ``mureo.runtime_context_factory`` that does not
     expose one.
     """
-    from mureo.core.runtime_context import get_runtime_context
-
-    store = get_runtime_context().state_store
+    store = runtime_context.get_runtime_context().state_store
     declared = getattr(store, "strategy_path", None)
     if declared is not None:
         return Path(declared)
@@ -159,7 +171,7 @@ def load_workspace_convention() -> TrackingConvention | None:
         if not path.is_file():
             return None
         return parse_tracking_convention(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 - an unreadable STRATEGY.md is not fatal
+    except Exception:  # noqa: BLE001 — an unreadable STRATEGY.md is not fatal
         logger.warning(
             "tracking pre-flight: could not read %s; using default parameter sets",
             STRATEGY_FILENAME,
@@ -181,34 +193,35 @@ def _finding_to_dict(finding: TrackingFinding) -> dict[str, Any]:
 
 
 def _refusal(findings: Sequence[TrackingFinding]) -> list[TextContent]:
-    return _json_result(
-        {
-            "error": "tracking_preflight_failed",
-            "message": (
-                "The ad was NOT created. Its tracking parameters disagree with "
-                "the campaign it would land in — a defect that is silent once "
-                "live, because delivery and spend stay healthy while reporting "
-                "is wrong. Show these findings to the operator and confirm "
-                "which campaign the ad belongs to."
-            ),
-            "findings": [_finding_to_dict(f) for f in findings],
-            "how_to_proceed": (
-                "Fix the final URL, or — if the tagging is deliberate — re-issue "
-                "the same call with acknowledge_tracking_findings=true. Do not "
-                "acknowledge without asking the operator."
-            ),
-        }
+    return _failure_result(
+        "tracking_preflight_failed",
+        (
+            "The ad was NOT created. Its tracking parameters disagree with "
+            "the campaign it would land in — a defect that is silent once "
+            "live, because delivery and spend stay healthy while reporting "
+            "is wrong. Show these findings to the operator and confirm "
+            "which campaign the ad belongs to."
+        ),
+        refused=True,
+        findings=[_finding_to_dict(f) for f in findings],
+        how_to_proceed=(
+            "Fix the final URL, or — if the tagging is deliberate — re-issue "
+            "the same call with acknowledge_tracking_findings=true. Do not "
+            "acknowledge without asking the operator."
+        ),
     )
 
 
-def _fail_open(reason: str, *, exc: BaseException | None = None) -> PreflightOutcome:
+def _fail_open(reason: str) -> PreflightOutcome:
     """Let the create proceed, having counted and logged the miss.
 
     EVERY way the check can fail to run goes through here, including the
     ones that raise nothing. An integration that returns empty data
     instead of erroring is precisely the case where "a permanently
     broken guardrail and a quiet one look identical", so excluding it
-    from the counter would hollow out the escalation below.
+    from the counter would hollow out the escalation below. ``reason``
+    names an exception by its class only; no traceback is logged, since
+    it would print the platform exception's text (#603).
     """
     global _consecutive_failures
     _consecutive_failures += 1
@@ -219,12 +232,9 @@ def _fail_open(reason: str, *, exc: BaseException | None = None) -> PreflightOut
             "unchecked",
             _consecutive_failures,
             reason,
-            exc_info=exc,
         )
     else:
-        logger.warning(
-            "tracking pre-flight did not run (%s); proceeding", reason, exc_info=exc
-        )
+        logger.warning("tracking pre-flight did not run (%s); proceeding", reason)
     return PreflightOutcome(
         note=(
             f"NOT CHECKED: the tracking-parameter pre-flight did not run "
@@ -235,15 +245,35 @@ def _fail_open(reason: str, *, exc: BaseException | None = None) -> PreflightOut
     )
 
 
+def _drop_expired(now: float) -> None:
+    """Forget expired snapshots, so per-call sources do not accumulate."""
+    expired = [
+        key
+        for key, (stored, _rows, _source) in _snapshot_cache.items()
+        if now - stored >= SNAPSHOT_TTL_SECONDS
+    ]
+    for key in expired:
+        del _snapshot_cache[key]
+
+
 async def _account_snapshot(client: Any) -> list[dict[str, Any]]:
-    """Account-wide ad rows, reused for ``SNAPSHOT_TTL_SECONDS``."""
-    key = str(getattr(client, "_customer_id", "") or id(client))
+    """Account-wide ad rows, reused for ``SNAPSHOT_TTL_SECONDS``.
+
+    Keyed by customer id and by the active Google credential source (#824),
+    so a source never reads rows another source (or the host's own
+    credentials) cached for the same customer id.
+    """
+    key = (
+        str(getattr(client, "_customer_id", "") or id(client)),
+        active_source_identity("google"),
+    )
     cached = _snapshot_cache.get(key)
     now = time.monotonic()
     if cached is not None and now - cached[0] < SNAPSHOT_TTL_SECONDS:
         return cached[1]
     rows = list(await client.list_ads())
-    _snapshot_cache[key] = (now, rows)
+    _drop_expired(now)
+    _snapshot_cache[key] = (now, rows, current_credential_source())
     return rows
 
 
@@ -294,8 +324,8 @@ async def google_ads_create_preflight(
             records_from_google_ads_ads(rows),
             convention=load_workspace_convention(),
         )
-    except Exception as exc:  # noqa: BLE001 - a read failure must not block a create
-        return _fail_open(f"{type(exc).__name__} while reading the account", exc=exc)
+    except Exception as exc:  # noqa: BLE001 — a read failure must not block a create
+        return _fail_open(f"{type(exc).__name__} while reading the account")
     _consecutive_failures = 0
     if not report.findings:
         return PreflightOutcome()

@@ -33,7 +33,14 @@ from mureo.web.extensions import (
 )
 from mureo.web.handlers import ConfigureHandler
 from mureo.web.host_paths import HostPaths, get_host_paths
-from mureo.web.instance import probe_mureo_instance, write_state_file
+from mureo.web.instance import (  # noqa: F401
+    # Re-exported, unused here: the port lives in the leaf ``instance``
+    # module so the service backends and the CLI read it without loading
+    # this server (#863).
+    DEFAULT_CONFIGURE_PORT,
+    probe_mureo_instance,
+    write_state_file,
+)
 from mureo.web.oauth_bridge import OAuthBridge
 from mureo.web.session import SUPPORTED_HOSTS, ConfigureSession
 from mureo.web.version_check import (
@@ -42,16 +49,6 @@ from mureo.web.version_check import (
 )
 
 logger = logging.getLogger(__name__)
-
-# #241 — fixed default port for `mureo configure`. Chosen high in the
-# IANA dynamic/private range (49152-65535-ish neighbourhood) and not
-# registered to any common service, so a fresh machine almost always
-# finds it free → a stable, bookmarkable ``http://127.0.0.1:7613/``.
-# When it IS taken, the bind logic falls back to an ephemeral port (and
-# single-instance reuse re-opens an already-running mureo), so the fixed
-# value is a convenience default, never a hard requirement. 7613 spells
-# "MURO" on a phone keypad (6-8-7-6 ≈ m-u-r-o) — a small mnemonic.
-DEFAULT_CONFIGURE_PORT = 7613
 
 # #227: how often the configure wait loop re-asserts cooked mode on the
 # controlling TTY. A leaked raw mode mid-session is healed within one
@@ -63,7 +60,7 @@ _COOKED_REASSERT_SECONDS = 1.0
 def _resolve_static_dir() -> Path:
     """Locate the bundled ``mureo/_data/web`` directory.
 
-    Mirrors ``cli.setup_cmd._get_data_path`` — tries ``importlib.resources``
+    Mirrors ``cli._skill_paths.get_data_path`` — tries ``importlib.resources``
     first (pip install) and falls back to the source-tree layout.
     """
     try:
@@ -110,7 +107,6 @@ class ConfigureWizard:
         bind_host: str = "127.0.0.1",
         home: Path | None = None,
         static_dir: Path | None = None,
-        commands_path: Path | None = None,
     ) -> None:
         self._bind_host = bind_host
         self.home = home
@@ -118,7 +114,6 @@ class ConfigureWizard:
             static_dir if static_dir is not None else _resolve_static_dir()
         )
         self.session = ConfigureSession()
-        self._commands_path_override = commands_path
         self._host_paths: HostPaths = self._build_host_paths()
         self.oauth_bridge = OAuthBridge()
         # Discover third-party extensions once at wizard construction.
@@ -158,27 +153,29 @@ class ConfigureWizard:
         ``SystemExit`` must not tear down configure startup. Only
         ``KeyboardInterrupt`` is honoured so Ctrl+C still works.
 
-        #121 — the in-tree Amazon Ads bridge is not a ``mureo.providers``
-        entry point, so it is registered explicitly (idempotently, from
-        the same single source the MCP startup path uses) or the Amazon
-        credentials card never renders. It goes FIRST so a wholesale
-        entry-point failure cannot take the built-in card down with it.
-        Imported lazily to keep the bridge — and the mcp SDK types it
-        pulls in — off the configure-UI import path.
+        #121 — the providers bundled in mureo (the Amazon Ads bridge today)
+        are not ``mureo.providers`` entry points, so they are registered
+        explicitly (idempotently, from the same table the MCP startup path
+        uses, :mod:`mureo.bundled_providers`) or their credentials cards
+        never render. They go FIRST so a wholesale entry-point failure cannot
+        take the bundled cards down with it. Imported lazily to keep the
+        bridges — and the mcp SDK types they pull in — off the configure-UI
+        import path.
 
-        Audit #53 — ``MUREO_DISABLE_AMAZON_ADS=1`` skips that registration,
-        matching the MCP server's own gate. Both processes must agree: a card
-        rendered here for a bridge the server does not serve would invite the
-        operator to configure credentials that go nowhere.
+        Audit #53 — a bundled provider's ``MUREO_DISABLE_*`` gate (e.g.
+        ``MUREO_DISABLE_AMAZON_ADS=1``) skips its registration, matching the
+        MCP server's own gate. Both processes must agree: a card rendered here
+        for a provider the server does not serve would invite the operator to
+        configure credentials that go nowhere.
         """
         try:
-            from mureo.amazon_ads.provider import (
-                amazon_ads_disabled,
-                register_amazon_provider,
+            # Startup cost (~240 ms CPU): the bridges and the mcp SDK types
+            # they pull in wait for provider discovery (#863).
+            from mureo.bundled_providers import (  # noqa: PLC0415 — startup cost (#863)
+                register_bundled_providers,
             )
 
-            if not amazon_ads_disabled():
-                register_amazon_provider()
+            register_bundled_providers()
             discover_providers()
         except KeyboardInterrupt:
             raise
@@ -195,10 +192,6 @@ class ConfigureWizard:
     @property
     def host_paths(self) -> HostPaths:
         return self._host_paths
-
-    @property
-    def commands_path(self) -> Path:
-        return self._host_paths.commands_dir
 
     @property
     def port(self) -> int:
@@ -342,21 +335,17 @@ class ConfigureWizard:
         BEFORE the session host is switched — keeping the potentially slow
         build off the ``_host_lock`` critical section (#407).
 
-        Base resolution plus the commands-path pin plus the credentials
-        override are all applied to a local value; the caller publishes
-        the result in one assignment. The configure server is threaded,
-        and mutating ``self._host_paths`` step-by-step opened a window in
-        which concurrent requests observed the unresolved host-default
-        credentials path (#406) — with a slow runtime-context factory the
-        window spanned most of a dashboard page load.
+        Base resolution plus the credentials override are both applied to
+        a local value; the caller publishes the result in one assignment.
+        The configure server is threaded, and mutating ``self._host_paths``
+        step-by-step opened a window in which concurrent requests observed
+        the unresolved host-default credentials path (#406) — with a slow
+        runtime-context factory the window spanned most of a dashboard
+        page load.
         """
         paths = get_host_paths(
             host if host is not None else self.session.host, home=self.home
         )
-        if self._commands_path_override is not None:
-            paths = dataclasses.replace(
-                paths, commands_dir=self._commands_path_override
-            )
         return self._with_credentials_override(paths)
 
     def _with_credentials_override(self, paths: HostPaths) -> HostPaths:
@@ -376,7 +365,7 @@ class ConfigureWizard:
         wants a self-contained path bundle rooted at that home. The
         process-global runtime-context factory is resolved from entry
         points and its paths live OUTSIDE that sandbox (in dev/CI a
-        third-party factory such as ``mureo-agency`` resolves against the
+        third-party runtime-context factory resolves against the
         operator's real ``~/.mureo``), so consulting it here would let a
         configure-UI write escape the injected home and clobber real
         credentials. Production ``mureo configure`` always runs with
@@ -401,7 +390,6 @@ def run_configure_wizard(
     home: Path | None = None,
     open_browser: bool = True,
     timeout_seconds: float | None = 600.0,
-    commands_path: Path | None = None,
     preferred_port: int = 0,
     bind_host: str = "127.0.0.1",
 ) -> bool:
@@ -449,7 +437,7 @@ def run_configure_wizard(
                 webbrowser.open(url)
         return True
 
-    wizard = ConfigureWizard(home=home, commands_path=commands_path)
+    wizard = ConfigureWizard(home=home)
     thread = threading.Thread(
         target=wizard.serve, kwargs={"preferred_port": preferred_port}, daemon=True
     )

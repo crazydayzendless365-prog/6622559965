@@ -60,8 +60,11 @@ attached. That never blocks unless the operator wrote
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from mcp.types import TextContent
 
 from mureo.analysis.exclusion_impact import (
     COVERAGE_MEASURED,
@@ -75,9 +78,12 @@ from mureo.analysis.exclusion_impact import (
     unevaluated_rules,
 )
 from mureo.core.control_flow import STOP_EXCEPTIONS
+from mureo.core.tool_failure import EXCLUSION_REFUSAL_PREFIX
 
 # Importing the sources module registers the built-in surfaces.
 from mureo.mcp import exclusion_sources as _sources  # noqa: F401
+from mureo.mcp._helpers import is_error_result
+from mureo.policy.strategy_gate import load_guardrails
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -121,7 +127,9 @@ async def _sample(
         raise
     except BaseException as exc:  # noqa: BLE001 — a read failure is not a refusal
         logger.warning(
-            "exclusion delivery read failed for %r", surface.tool, exc_info=True
+            "exclusion delivery read failed for %r (%s)",
+            surface.tool,
+            type(exc).__name__,
         )
         return DeliverySample(
             records=None,
@@ -170,14 +178,10 @@ async def exclusion_impact_preflight(
     Never raises: an unexpected failure degrades to "not checked", because
     a broken pre-flight must not take the exclusion tools offline.
     """
-    import os
-
     surface = exclusion_surface_for(name)
     if surface is None or os.environ.get(DISABLE_ENV_VAR) == "1":
         return _NOT_A_SURFACE
     try:
-        from mureo.policy.strategy_gate import load_guardrails
-
         rules = exclusion_impact_rules(load_guardrails())
         if not rules.enabled():
             # No rule written ⇒ no platform read, no refusal, no notice.
@@ -191,18 +195,23 @@ async def exclusion_impact_preflight(
         )
     except STOP_EXCEPTIONS:
         raise
-    except BaseException:  # noqa: BLE001 — must never break a tool call
-        logger.warning("exclusion impact pre-flight failed for %r", name, exc_info=True)
+    except BaseException as exc:  # noqa: BLE001 — must never break a tool call
+        logger.warning(
+            "exclusion impact pre-flight failed for %r (%s)", name, type(exc).__name__
+        )
         return _NOT_A_SURFACE
 
 
 def refusal_content(preflight: ExclusionPreflight) -> list[Any]:
-    """The TextContent payload returned in place of a refused exclusion."""
-    from mcp.types import TextContent
+    """The TextContent payload returned in place of a refused exclusion.
 
+    Its first line is :data:`~mureo.core.tool_failure.EXCLUSION_REFUSAL_PREFIX`,
+    which :func:`~mureo.core.tool_failure.failure_of` reads as a ``refused``
+    failure (#1066).
+    """
     reason = preflight.refusal_reason or ""
     impact = preflight.impact
-    body = "Tool call refused by the exclusion delivery-impact guardrail.\n"
+    body = f"{EXCLUSION_REFUSAL_PREFIX}\n"
     body += f"  Tool: {preflight.tool}\n  Reason: {reason}\n"
     if impact is not None:
         body += f"  Coverage: {impact.coverage} (basis: {impact.basis})\n"
@@ -290,15 +299,11 @@ def _inert_rule_lines(preflight: ExclusionPreflight) -> str:
 def append_notice(result: list[Any], preflight: ExclusionPreflight) -> list[Any]:
     """Append the impact notice to an exclusion call's result. Never raises."""
     try:
-        from mureo.mcp._helpers import is_error_result
-
         if preflight.impact is None or is_error_result(result):
             return result
         text = notice_text(preflight)
         if not text:
             return result
-        from mcp.types import TextContent
-
         return [*result, TextContent(type="text", text=text)]
     except Exception:  # noqa: BLE001 — a notice must never break a tool call
         logger.debug("exclusion impact notice failed", exc_info=True)

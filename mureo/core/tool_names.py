@@ -46,6 +46,7 @@ from __future__ import annotations
 import unicodedata
 
 __all__ = [
+    "MUTATION_PREFIXES",
     "READ_ONLY_PREFIXES",
     "WRITE_VERBS",
     "is_read_only_tool_name",
@@ -84,10 +85,57 @@ def is_read_only_tool_name(name: str) -> bool:
     )
 
 
+#: Mutation method-name prefixes: the authoritative mutation vocabulary
+#: (AGENTS.md). The list lives here, in ``core``, and the BYOD clients
+#: (:mod:`mureo.byod._client_common`) import it to refuse a mutation in
+#: read-only mode, so the two cannot drift and ``core`` imports nothing from
+#: ``byod`` (#879).
+#:
+#: Anything matching one of these returns ``skipped_in_byod_readonly`` in BYOD
+#: mode instead of an empty list, so a curious agent never mistakes a mutation
+#: for a successful call.
+MUTATION_PREFIXES: tuple[str, ...] = (
+    "create_",
+    "update_",
+    "delete_",
+    "remove_",
+    "add_",
+    "send_",
+    "upload_",
+    "pause_",
+    "resume_",
+    "enable_",
+    "disable_",
+    "apply_",
+    "publish_",
+    "submit_",
+    "attach_",
+    "detach_",
+    "approve_",
+    "reject_",
+    "cancel_",
+    "set_",
+    "patch_",
+    # A Performance Max text swap (#590): a text Asset is immutable, so the
+    # client method is named for what it does — replace_ matches no generic
+    # prefix above, and without this entry a BYOD call would fall through to
+    # the empty-list read stub and read as a write that quietly did nothing.
+    "replace_",
+    # Meta-specific mutation verbs whose method names do not match any
+    # of the generic prefixes above: boost_post / boost_instagram_post,
+    # end_split_test, duplicate_lead_form, and export_leads_to_csv (the
+    # last writes a local file only, but is still a state-producing
+    # operation that must not silently no-op as an empty read).
+    "boost_",
+    "end_",
+    "duplicate_",
+    "export_",
+)
+
+
 #: Verbs that make a name a write whatever else it says.
 #:
-#: Single-sourced from ``mureo.byod._client_common._MUTATION_PREFIXES``, which
-#: AGENTS.md calls the authoritative mutation vocabulary, so the two cannot
+#: Single-sourced from :data:`MUTATION_PREFIXES` above, so the two cannot
 #: drift and a verb learned in one place is known in the other. The extras
 #: below are shapes that vocabulary has no reason to carry (it names Python
 #: client methods, not MCP tools).
@@ -95,13 +143,9 @@ def is_read_only_tool_name(name: str) -> bool:
 #: Only ever used to REFUSE a reading, never to assert that a name is a write,
 #: so an omission costs a missed read rather than a missed mutation.
 #:
-#: Computed once at import; the ``_MUTATION_PREFIXES`` import is written inside
-#: the function to keep the module-level import block free of a dependency on
-#: a higher layer, not to defer it.
+#: Computed once at import, from :data:`MUTATION_PREFIXES`.
 def _write_verbs() -> frozenset[str]:
-    from mureo.byod._client_common import _MUTATION_PREFIXES
-
-    return frozenset(p.rstrip("_") for p in _MUTATION_PREFIXES) | {
+    return frozenset(p.rstrip("_") for p in MUTATION_PREFIXES) | {
         "put",
         "post",
         "write",
@@ -181,7 +225,7 @@ def reads_as_a_report_only_action(name: str) -> bool:
 
     Why it is not simply added to :func:`is_read_only_tool_name`. That
     predicate has three other callers and every one of them is plugin-facing
-    and safety-relevant: ``mcp.server._register_plugin_pattern_fallbacks``
+    and safety-relevant: ``mcp._plugin_declarations._register_plugin_pattern_fallbacks``
     skips the guardrail money pattern-scan for a name that reads as a read,
     ``mcp.plugin_semantics.derive_semantics`` decides whether a call is
     promoted into ``action_log`` at all, and ``policy.learning_reset``
@@ -200,9 +244,10 @@ def reads_as_a_report_only_action(name: str) -> bool:
     # NFKC first: a fullwidth `ｄｅｌ` is the same verb as `del` to a reader and
     # a different string to `in`, and the whole guard is a string comparison.
     # It does not make the vocabulary complete — a verb written in another
-    # script (`削除_list`) is not reachable from a list of English words, and
-    # this predicate does not pretend otherwise; see the honesty note above
-    # about what a misread costs on this surface.
+    # script (the Japanese word for "delete" followed by `_list`) is not
+    # reachable from a list of English words, and this predicate does not
+    # pretend otherwise; see the honesty note above about what a misread
+    # costs on this surface.
     lowered = unicodedata.normalize("NFKC", name).lower()
     for segment in lowered.split("-"):
         if any(segment.startswith(prefix) for prefix in READ_ONLY_PREFIXES):

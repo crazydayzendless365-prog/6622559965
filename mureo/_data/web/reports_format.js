@@ -63,7 +63,7 @@
   }
 
   // Report flags (reports.daily.flags) are free-form snake_case tags the
-  // analysis skill authors (e.g. "cpa_over_target_logly"). Map the common
+  // analysis skill authors (e.g. "cpa_over_target_acme"). Map the common
   // bases to friendly localized labels; anything unknown is humanized
   // generically so a raw snake_case token never reaches the operator. The
   // LONGEST matching base wins. Only the base label is shown — the trailing
@@ -198,17 +198,40 @@
     positive: "is-success",
   };
 
-  // Severity class for a flag's coloured chip. An object flag carries an
-  // explicit canonical severity; a bare string uses its base entry's curated
-  // severity, falling back to keyword inference (flagChipKind) for unmapped
-  // flags.
-  function reportFlagKind(flag) {
+  /**
+   * The severity class a flag EARNED from the vocabulary, or "".
+   *
+   * "Earned" means one of the two paths that involve a decision somebody
+   * actually made: an object flag whose `severity` is a canonical grade, or
+   * a bare string that matches a curated base entry. Anything else returns
+   * "" — this function never guesses.
+   *
+   * Split out because a guess is fine for a chip's colour and not fine for
+   * everything (#699/#700). Callers that only tint something can use
+   * `reportFlagKind` below; callers that FILE WORK from the answer ask here,
+   * so an accidental keyword match cannot promote a flag into the roster's
+   * "needs attention". `reportFlagKind` is defined in terms of this one, so
+   * the two cannot drift about what "curated" means.
+   */
+  function curatedFlagKind(flag) {
     if (flag && typeof flag === "object") {
       const sev = flag.severity || flag.level || flag.kind;
-      return SEVERITY_CHIP[sev] || flagChipKind(sev);
+      return SEVERITY_CHIP[sev] || "";
     }
     const best = matchReportFlagBase(String(flag == null ? "" : flag));
-    return (best && best[2]) || flagChipKind(flag);
+    return (best && best[2]) || "";
+  }
+
+  // Severity class for a flag's coloured chip. The curated answer where there
+  // is one, else keyword inference (flagChipKind) over the free text — a
+  // legacy shape that predates the vocabulary and still has to render.
+  function reportFlagKind(flag) {
+    const curated = curatedFlagKind(flag);
+    if (curated) return curated;
+    if (flag && typeof flag === "object") {
+      return flagChipKind(flag.severity || flag.level || flag.kind);
+    }
+    return flagChipKind(flag);
   }
 
   // Build the drill-down detail string for a structured flag from its
@@ -286,6 +309,209 @@
     return formatNumber(value);
   }
 
+  // The canonical headline metrics a stored report may state, in the order
+  // the detail view renders them. Same vocabulary the platform cards use —
+  // a report is not a place to invent a metric name.
+  const REPORTS_SUMMARY_TOTAL_KEYS = [
+    "spend",
+    "conversions",
+    "cpa",
+    "ctr",
+    "clicks",
+    "impressions",
+  ];
+
+  /**
+   * A stored report's headline figures as [{key, value}] (#662).
+   *
+   * The report summary is a free-form object written by an agent, and what
+   * this returns is rendered AS FIGURES — so it is deliberately narrow:
+   * only the canonical vocabulary above, only finite numbers. Anything else
+   * (a formatted string, a per-platform breakdown, a metric mureo has no
+   * label for) is not a headline figure — `reportSecondaryStats` below
+   * shows it as what it is instead (#670). Reports already on disk state no
+   * structure at all and get an empty list — they stay readable as the
+   * prose they are, rather than being reformatted by guesswork.
+   *
+   * Two field names are read because the product uses two for the same
+   * thing: `mureo_state_report_set` documents `kpis (per-platform / totals
+   * headline numbers)`, and #662 calls it `totals`. `totals` wins where a
+   * report carries both, and a payload keyed by platform is unwrapped
+   * through its own `totals` — the per-platform half is not headline
+   * figures.
+   */
+  function reportSummaryTotals(report) {
+    let source = reportTotalsBlock(report);
+    if (!source) return [];
+    if (isPlainObject(source.totals)) source = source.totals;
+    const out = [];
+    REPORTS_SUMMARY_TOTAL_KEYS.forEach(function (key) {
+      const value = source[key];
+      if (isHeadlineFigure(key, value)) out.push({ key: key, value: value });
+    });
+    return out;
+  }
+
+  function isPlainObject(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value);
+  }
+
+  // The block the view reads a report's headline figures FROM, or null.
+  // Both spellings the schema uses are read, `totals` wins where a report
+  // carries both. Factored out of reportSummaryTotals so the secondary row
+  // below cannot drift from what the headline row looked at — "what the
+  // headline row did NOT render" is only a true description while both
+  // start from the same object.
+  function reportTotalsBlock(report) {
+    return reportTotalsBlocks(report).winner;
+  }
+
+  // Both blocks, as `{winner, loser}`: the one the headline row reads, and
+  // the other spelling where a report carried both.
+  //
+  // The headline row only ever looks at the winner — that is #662's rule and
+  // it does not change here. But a key that exists ONLY on the losing block
+  // is then written, refused by nothing, and rendered nowhere, which is
+  // exactly the failure #670 is about. So the loser is kept, and the
+  // secondary row reads what the winner does not already carry.
+  //
+  // `loser` is null when a report states one block, or states the same
+  // object under both names.
+  function reportTotalsBlocks(report) {
+    const obj = report && typeof report === "object" ? report : null;
+    const out = { winner: null, loser: null };
+    if (!obj) return out;
+    [obj.kpis, obj.totals].forEach(function (candidate) {
+      if (!isPlainObject(candidate)) return;
+      if (out.winner) out.loser = out.winner;
+      out.winner = candidate;
+    });
+    if (out.loser === out.winner) out.loser = null;
+    return out;
+  }
+
+  // Did the headline row render this pair? (Canonical name, real number.)
+  function isHeadlineFigure(key, value) {
+    return (
+      REPORTS_SUMMARY_TOTAL_KEYS.indexOf(key) !== -1 &&
+      typeof value === "number" &&
+      isFinite(value)
+    );
+  }
+
+  // A value the secondary row can print as it stands. Strings, finite
+  // numbers and booleans stringify losslessly; anything else does not have
+  // a one-line rendering that is still the author's own.
+  function isPrintableStat(value) {
+    if (typeof value === "string" || typeof value === "boolean") return true;
+    return typeof value === "number" && isFinite(value);
+  }
+
+  /**
+   * What a report stated that the headline row did not render (#670).
+   *
+   * Returns `{entries: [{path, value}], hidden}`. #662 chose to STORE keys
+   * outside the canonical six rather than refuse them — a goal review
+   * carries a CVR, a per-goal target, a per-platform split, and refusing
+   * those sends exactly that content back into the paragraph the length
+   * bound exists to empty. Nothing read them back, so they were accepted on
+   * write and invisible for good. This is the read half of that choice.
+   *
+   * Two rules make it safe to show content mureo has no vocabulary for:
+   *
+   *   • the value is returned UNTOUCHED. The caller prints it as written —
+   *     "0.21%" is the author's own rendering of a ratio and 30000 is a
+   *     target in the account's currency, and a separator, a unit or a
+   *     percentage heuristic applied to either states a number the report
+   *     never wrote.
+   *   • what cannot be shown flat is COUNTED in `hidden`, never dropped. A
+   *     per-platform split is flattened one level (`google_ads · spend`) —
+   *     which is also where a string figure the write guard never reached
+   *     becomes visible — and anything deeper, or a list, is reported as
+   *     existing so the operator knows to open the report itself.
+   *
+   * Both blocks are read, not just the winning one. `totals` wins the
+   * headline row where a report carries both spellings, and a key that
+   * exists only on the losing block would otherwise be stored, refused by
+   * nothing and rendered nowhere — the very failure this function exists to
+   * end. A key the winner already carries is read from the WINNER and shown
+   * once: the headline block is the one the report meant, and printing two
+   * values under one name states a disagreement the report never wrote.
+   *
+   * A key with no value (`null` / absent) is not an entry: nothing was
+   * written there to be hidden.
+   */
+  function reportSecondaryStats(report) {
+    const out = { entries: [], hidden: 0 };
+    const blocks = reportTotalsBlocks(report);
+    const winner = blocks.winner;
+    if (!winner) return out;
+    const headline = isPlainObject(winner.totals) ? winner.totals : winner;
+    collectReportStats(winner, winner === headline, headline, null, out);
+    // The other spelling, minus everything the winner already answered for.
+    // Nothing here was a headline figure — the headline row never looked at
+    // this block — so a canonical name on it is a stat like any other.
+    if (blocks.loser) {
+      collectReportStats(blocks.loser, false, headline, winner, out);
+    }
+    return out;
+  }
+
+  // One totals block. Keys keep the author's order — a report's own stats
+  // have no canonical order to sort them into. `alreadyRead`, when given, is
+  // the block whose keys have been read already (see reportSecondaryStats).
+  function collectReportStats(block, isHeadline, headline, alreadyRead, out) {
+    Object.keys(block).forEach(function (key) {
+      if (alreadyRead && Object.prototype.hasOwnProperty.call(alreadyRead, key)) {
+        return;
+      }
+      const value = block[key];
+      if (value == null) return;
+      if (isHeadline && isHeadlineFigure(key, value)) return;
+      if (isPrintableStat(value)) {
+        out.entries.push({ path: [key], value: value });
+        return;
+      }
+      if (isPlainObject(value)) {
+        // The unwrapped headline block, reached from the outer one: its
+        // own non-figure entries belong at the same level as the report's.
+        if (value === headline) {
+          collectReportStats(value, true, headline, null, out);
+        } else {
+          collectReportStatChildren(key, value, out);
+        }
+        return;
+      }
+      out.hidden += 1;
+    });
+  }
+
+  // One level down: a per-platform block's own values. Deeper than this is
+  // a tree, and a tree is read in the report, not in a row of chips.
+  function collectReportStatChildren(parent, block, out) {
+    Object.keys(block).forEach(function (key) {
+      const value = block[key];
+      if (value == null) return;
+      if (isPrintableStat(value)) {
+        out.entries.push({ path: [parent, key], value: value });
+        return;
+      }
+      out.hidden += 1;
+    });
+  }
+
+  // The label for a stat's path. No new vocabulary is invented for a key
+  // mureo has no label for: the same snake_case humanizer the flag params
+  // use, one segment at a time.
+  function reportStatLabel(path) {
+    if (!Array.isArray(path)) return "";
+    return path
+      .map(function (segment) {
+        return humanizeFlagWords(segment);
+      })
+      .join(" · ");
+  }
+
   // Map a free-form flag (string) to a chip kind. Defensive: any field may
   // be absent and the value may be an object with {level, label}.
   function flagChipKind(level) {
@@ -298,12 +524,70 @@
     return "";
   }
 
-  // Flags from a client's latest report (daily → weekly → goal).
+  // The report kinds mureo writes, mirrored from mureo/core/report_kinds.py
+  // and pinned to it by tests/test_report_kind_vocabulary.py (#671). Nine
+  // skills write nine kinds; this view used to know three of them.
+  //
+  // The order is the TIE-BREAK, not a preference — see latestReport.
+  const REPORT_KINDS = [
+    "daily",
+    "weekly",
+    "monthly",
+    "goal",
+    "audience",
+    "experiment",
+    "fatigue",
+    "pacing",
+    "tracking",
+  ];
+
+  /**
+   * The most recently generated of a client's stored reports, or null.
+   *
+   * "Latest" is by `generated_at`, and that is the whole point (#671): the
+   * pick used to be a fixed `daily || weekly || goal`, so once six more
+   * kinds could be written, a monthly report filed this morning would sit
+   * behind a daily one and never appear. A kind that can be written and
+   * cannot be seen is the same failure as one the schema refuses, reached
+   * from the other side.
+   *
+   * Defensive by construction — every field of a stored report is
+   * agent-written and any of it may be absent or the wrong type:
+   *
+   *   • a missing or unparseable `generated_at` does not disqualify a
+   *     report; it ranks below every dated one, and among the undated the
+   *     REPORT_KINDS order decides. That order — not the JSON's key order —
+   *     so the pick cannot change with how a document was serialized.
+   *   • a key outside REPORT_KINDS is ignored. Strict on write (the tool's
+   *     enum), tolerant on read (it stays in the document and reads back
+   *     verbatim), but it does not compete for this block.
+   */
+  function latestReport(reports) {
+    const obj = reports && typeof reports === "object" ? reports : null;
+    if (!obj) return null;
+    let best = null;
+    let bestTime = -Infinity;
+    REPORT_KINDS.forEach(function (kind) {
+      const report = obj[kind];
+      if (!report || typeof report !== "object" || Array.isArray(report)) return;
+      const parsed =
+        typeof report.generated_at === "string"
+          ? Date.parse(report.generated_at)
+          : NaN;
+      const time = isNaN(parsed) ? -Infinity : parsed;
+      // Strictly greater: iteration is in REPORT_KINDS order, so a tie keeps
+      // the earlier kind and the fallback order is the one stated above.
+      if (best === null || time > bestTime) {
+        best = report;
+        bestTime = time;
+      }
+    });
+    return best;
+  }
+
+  // Flags from a client's latest report.
   function clientReportFlags(summary) {
-    const reports =
-      summary && typeof summary.reports === "object" ? summary.reports : null;
-    if (!reports) return [];
-    const r = reports.daily || reports.weekly || reports.goal;
+    const r = latestReport(summary && summary.reports);
     return r && Array.isArray(r.flags) ? r.flags : [];
   }
 
@@ -329,13 +613,23 @@
     pickLocalizedLabel: pickLocalizedLabel,
     flagChipKind: flagChipKind,
     reportFlagKind: reportFlagKind,
+    curatedFlagKind: curatedFlagKind,
     flagSeverityRank: flagSeverityRank,
+    // The write side's vocabulary, mirrored (#671). Exported so the JS suite
+    // can drive every kind through latestReport rather than restating the
+    // list, and so the Python pin has one place to compare against.
+    REPORT_KINDS: REPORT_KINDS,
+    latestReport: latestReport,
     clientReportFlags: clientReportFlags,
     buildFlagDetail: buildFlagDetail,
     flagParamLabel: flagParamLabel,
     formatFlagParam: formatFlagParam,
     formatNumber: formatNumber,
     formatKpi: formatKpi,
+    REPORTS_SUMMARY_TOTAL_KEYS: REPORTS_SUMMARY_TOTAL_KEYS,
+    reportSummaryTotals: reportSummaryTotals,
+    reportSecondaryStats: reportSecondaryStats,
+    reportStatLabel: reportStatLabel,
   };
 
   // Browser: the global the `<script>` tag exists to publish.

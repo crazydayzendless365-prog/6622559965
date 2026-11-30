@@ -6,6 +6,7 @@ RSA analysis, B2B optimization, creative, monitoring, and capture.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from typing import TYPE_CHECKING, Any
@@ -14,12 +15,16 @@ from urllib.parse import urlparse
 if TYPE_CHECKING:
     from mcp.types import TextContent
 
+    from mureo.core.credential_source import GoogleCredentialSource
+
+# Read through the modules (not bound to names here) so monkeypatched
+# credential, account-discovery and BYOD lookups are honoured at call time.
+from mureo import auth, google_ads
+from mureo.byod import runtime as byod_runtime
+from mureo.core.account_scope import normalize_customer_id
+from mureo.core.credential_source import call_source, current_google_source
 from mureo.core.runtime_context import runtime_google_ads_customer_ids
-from mureo.mcp._handlers_google_ads import (
-    _get_client,
-    _no_google_creds,
-    _normalize_customer_id,
-)
+from mureo.mcp._handlers_google_ads import _get_client, _no_google_creds
 from mureo.mcp._helpers import (
     _json_result,
     _opt,
@@ -37,7 +42,7 @@ logger = logging.getLogger(__name__)
 
 @api_error_handler
 async def handle_budget_create(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {"name": _require(args, "name")}
@@ -75,12 +80,15 @@ async def handle_accounts_list(args: dict[str, Any]) -> list[TextContent]:
     real-mode branches filter the response to the allowed set, mirroring
     the Search Console sites-list filtering (#375). BYOD rows are local
     CSV labels with no shared-auth reach and stay unfiltered.
-    """
-    from mureo.byod.runtime import byod_has
 
-    byod = byod_has("google_ads")
+    An active credential source (:mod:`mureo.core.credential_source`, #821)
+    with a ``google`` entry wins over BYOD mode: both branches then run
+    live against the source's credentials, and both are filtered.
+    """
+    google = current_google_source()
+    byod = google is None and byod_runtime.byod_has("google_ads")
     if byod or _opt(args, "customer_id"):
-        client = _get_client(args)
+        client = await _get_client(args)
         if client is None:
             return _no_google_creds()
         result = await client.list_accounts()
@@ -88,14 +96,33 @@ async def handle_accounts_list(args: dict[str, Any]) -> list[TextContent]:
             result = _filter_accounts_to_allowed(result)
         return _json_result(result)
 
-    from mureo.auth import load_google_ads_credentials
-    from mureo.google_ads import list_accessible_accounts
-
-    creds = load_google_ads_credentials()
-    if creds is None:
+    accounts = await _discover_accounts(google)
+    if accounts is None:
         return _no_google_creds()
-    accounts = await list_accessible_accounts(creds)
     return _json_result(_filter_accounts_to_allowed(accounts))
+
+
+async def _discover_accounts(
+    google: GoogleCredentialSource | None,
+) -> list[dict[str, Any]] | None:
+    """Run the id-free roster discovery; ``None`` when there are no credentials.
+
+    With a source (#821) its credentials and ``google.auth`` object are
+    used and the credentials file is not read.
+    """
+    if google is None:
+        creds = auth.load_google_ads_credentials()
+        if creds is None:
+            return None
+        return await google_ads.list_accessible_accounts(creds)
+    creds = call_source("google", google.load_credentials)
+    if creds is None:
+        return None
+    # oauth_credentials() may block (a token refresh): keep it off the loop
+    oauth = await asyncio.to_thread(
+        call_source, "google", google.oauth_credentials, creds
+    )
+    return await google_ads.list_accessible_accounts(creds, oauth_credentials=oauth)
 
 
 def _filter_accounts_to_allowed(accounts: Any) -> Any:
@@ -115,7 +142,7 @@ def _filter_accounts_to_allowed(accounts: Any) -> Any:
     allowed = runtime_google_ads_customer_ids()
     if allowed is None:
         return accounts
-    normalized = {_normalize_customer_id(str(entry)) for entry in allowed}
+    normalized = {normalize_customer_id(str(entry)) for entry in allowed}
     if not isinstance(accounts, list):
         return []
     return [
@@ -132,14 +159,14 @@ def _account_row_id(row: dict[str, Any]) -> str:
     prefix = "customers/"
     if raw.startswith(prefix):
         raw = raw[len(prefix) :]
-    return _normalize_customer_id(raw)
+    return normalize_customer_id(raw)
 
 
 @api_error_handler
 async def handle_network_performance_report(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_network_performance_report(
@@ -153,7 +180,7 @@ async def handle_network_performance_report(
 async def handle_ad_performance_report(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_ad_performance_report(
@@ -171,7 +198,7 @@ async def handle_ad_performance_report(
 
 @api_error_handler
 async def handle_keywords_pause(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -186,7 +213,7 @@ async def handle_keywords_pause(args: dict[str, Any]) -> list[TextContent]:
 async def handle_negative_keywords_remove(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -201,7 +228,7 @@ async def handle_negative_keywords_remove(
 async def handle_negative_keywords_add_to_ad_group(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -221,7 +248,7 @@ async def handle_negative_keywords_add_to_ad_group(
 async def handle_ads_policy_details(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_ad_policy_details(
@@ -240,7 +267,7 @@ async def handle_ads_policy_details(
 async def handle_search_terms_analyze(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.analyze_search_terms(
@@ -254,7 +281,7 @@ async def handle_search_terms_analyze(
 async def handle_negative_keywords_suggest(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.suggest_negative_keywords(
@@ -273,7 +300,7 @@ async def handle_negative_keywords_suggest(
 
 @api_error_handler
 async def handle_keywords_audit(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.audit_keywords(
@@ -288,7 +315,7 @@ async def handle_keywords_audit(args: dict[str, Any]) -> list[TextContent]:
 async def handle_keywords_cross_adgroup_duplicates(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.find_cross_adgroup_duplicates(
@@ -307,7 +334,7 @@ async def handle_keywords_cross_adgroup_duplicates(
 async def handle_performance_analyze(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.analyze_performance(
@@ -321,7 +348,7 @@ async def handle_performance_analyze(
 async def handle_cost_increase_investigate(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.investigate_cost_increase(
@@ -332,7 +359,7 @@ async def handle_cost_increase_investigate(
 
 @api_error_handler
 async def handle_health_check(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.health_check_all_campaigns()
@@ -343,7 +370,7 @@ async def handle_health_check(args: dict[str, Any]) -> list[TextContent]:
 async def handle_ad_performance_compare(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.compare_ad_performance(
@@ -360,7 +387,7 @@ async def handle_ad_performance_compare(
 
 @api_error_handler
 async def handle_budget_efficiency(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.analyze_budget_efficiency(
@@ -373,7 +400,7 @@ async def handle_budget_efficiency(args: dict[str, Any]) -> list[TextContent]:
 async def handle_budget_reallocation(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.suggest_budget_reallocation(
@@ -391,7 +418,7 @@ async def handle_budget_reallocation(
 async def handle_auction_insights_get(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_auction_insights(
@@ -410,7 +437,7 @@ async def handle_auction_insights_get(
 async def handle_rsa_assets_analyze(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.analyze_rsa_assets(
@@ -422,7 +449,7 @@ async def handle_rsa_assets_analyze(
 
 @api_error_handler
 async def handle_rsa_assets_audit(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.audit_rsa_assets(
@@ -441,7 +468,7 @@ async def handle_rsa_assets_audit(args: dict[str, Any]) -> list[TextContent]:
 async def handle_btob_optimizations(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.suggest_btob_optimizations(
@@ -460,7 +487,7 @@ async def handle_btob_optimizations(
 async def handle_landing_page_analyze(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.analyze_landing_page(_require(args, "url"))
@@ -471,7 +498,7 @@ async def handle_landing_page_analyze(
 async def handle_creative_research(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.research_creative(
@@ -491,7 +518,7 @@ async def handle_creative_research(
 async def handle_delivery_goal_evaluate(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.evaluate_delivery_goal(_require(args, "campaign_id"))
@@ -502,7 +529,7 @@ async def handle_delivery_goal_evaluate(
 async def handle_cpa_goal_evaluate(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.evaluate_cpa_goal(
@@ -514,7 +541,7 @@ async def handle_cpa_goal_evaluate(
 
 @api_error_handler
 async def handle_cv_goal_evaluate(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.evaluate_cv_goal(
@@ -528,7 +555,7 @@ async def handle_cv_goal_evaluate(args: dict[str, Any]) -> list[TextContent]:
 async def handle_zero_conversions_diagnose(
     args: dict[str, Any],
 ) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.diagnose_zero_conversions(
@@ -544,7 +571,11 @@ async def handle_zero_conversions_diagnose(
 
 @api_error_handler
 async def handle_capture(args: dict[str, Any]) -> list[TextContent]:
-    from mureo.google_ads._message_match import LPScreenshotter
+    # Startup cost (~47 ms CPU): the landing-page screenshotter and the HTML
+    # parser behind it are deferred to the first capture (#863).
+    from mureo.google_ads._message_match import (  # noqa: PLC0415 — startup cost (#863)
+        LPScreenshotter,
+    )
 
     url = _require(args, "url")
     parsed = urlparse(url)

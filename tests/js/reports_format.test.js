@@ -194,8 +194,8 @@ test.describe("matchReportFlagBase", function () {
   });
 
   test.it("matches a base followed by a descriptor, not a bare prefix", function () {
-    // "cpa_over_target_logly" is the base plus a client name…
-    assert.equal(fmt.matchReportFlagBase("cpa_over_target_logly")[0], "cpa_over_target");
+    // "cpa_over_target_acme" is the base plus a client name…
+    assert.equal(fmt.matchReportFlagBase("cpa_over_target_acme")[0], "cpa_over_target");
     // …but "cpa_over_targeting" only SHARES a prefix and must not match.
     assert.equal(fmt.matchReportFlagBase("cpa_over_targeting"), null);
   });
@@ -232,9 +232,9 @@ test.describe("humanizeReportFlag", function () {
   });
 
   test.it("shows only the base label for a bare-string flag", function () {
-    // The trailing remainder ("_logly") is dropped on purpose — it read as
+    // The trailing remainder ("_acme") is dropped on purpose — it read as
     // distracting, ambiguous parentheses.
-    assert.equal(fmt.humanizeReportFlag("cpa_over_target_logly"), "CPA over target");
+    assert.equal(fmt.humanizeReportFlag("cpa_over_target_acme"), "CPA over target");
   });
 
   test.it("humanizes an unregistered bare-string flag", function () {
@@ -345,10 +345,99 @@ test.describe("flagSeverityRank", function () {
 });
 
 // ---------------------------------------------------------------------------
+// Which of the stored reports is "the latest" (#671)
+// ---------------------------------------------------------------------------
+
+test.describe("latestReport", function () {
+  test.it("picks the newest generated_at, whatever kind wrote it", function () {
+    // The reason this is not a fixed preference list: daily-check runs every
+    // day, so a `daily`-first ranking would hide this month's monthly report
+    // — writable, and invisible.
+    const reports = {
+      daily: { generated_at: "2026-08-01T09:00:00+09:00", narrative: "d" },
+      monthly: { generated_at: "2026-08-03T09:00:00+09:00", narrative: "m" },
+      fatigue: { generated_at: "2026-07-30T09:00:00+09:00", narrative: "f" },
+    };
+    assert.equal(fmt.latestReport(reports).narrative, "m");
+  });
+
+  test.it("accepts every kind the write side accepts", function () {
+    // One kind at a time: each must be reachable on its own, or a skill can
+    // write a report no view will ever show.
+    fmt.REPORT_KINDS.forEach(function (kind) {
+      const reports = {};
+      reports[kind] = { generated_at: "2026-08-03T09:00:00+09:00", narrative: kind };
+      assert.equal(fmt.latestReport(reports).narrative, kind);
+    });
+  });
+
+  test.it("falls back to the stated kind order when nothing is dated", function () {
+    // Reports already on disk may carry no generated_at. The tie-break is
+    // REPORT_KINDS' order, not the JSON's key order — so the pick does not
+    // depend on how a document happened to be serialized.
+    const reports = {
+      goal: { narrative: "g" },
+      weekly: { narrative: "w" },
+      daily: { narrative: "d" },
+    };
+    assert.equal(fmt.latestReport(reports).narrative, "d");
+    delete reports.daily;
+    assert.equal(fmt.latestReport(reports).narrative, "w");
+    delete reports.weekly;
+    assert.equal(fmt.latestReport(reports).narrative, "g");
+  });
+
+  test.it("prefers a dated report over an undated one", function () {
+    const reports = {
+      daily: { narrative: "d" },
+      tracking: { generated_at: "2020-01-01T00:00:00Z", narrative: "t" },
+    };
+    assert.equal(fmt.latestReport(reports).narrative, "t");
+  });
+
+  test.it("ignores an unparseable generated_at rather than throwing", function () {
+    const reports = {
+      daily: { generated_at: "last tuesday", narrative: "d" },
+      weekly: { generated_at: "2026-08-03T09:00:00+09:00", narrative: "w" },
+    };
+    assert.equal(fmt.latestReport(reports).narrative, "w");
+  });
+
+  test.it("ignores a kind outside the vocabulary", function () {
+    // Strict on write (the enum), tolerant on read — but the view still
+    // only ranks kinds it knows, so a hand-written key cannot take over the
+    // block by carrying tomorrow's date.
+    const reports = {
+      quarterly: { generated_at: "2099-01-01T00:00:00Z", narrative: "q" },
+      daily: { generated_at: "2026-08-01T09:00:00+09:00", narrative: "d" },
+    };
+    assert.equal(fmt.latestReport(reports).narrative, "d");
+  });
+
+  test.it("is null rather than throwing when there is no report", function () {
+    [null, undefined, {}, "reports", 7, [], { daily: null }, { daily: "x" }].forEach(
+      function (reports) {
+        assert.equal(fmt.latestReport(reports), null);
+      }
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Which flags a client card shows
 // ---------------------------------------------------------------------------
 
 test.describe("clientReportFlags", function () {
+  test.it("reads the flags off the latest report", function () {
+    const summary = {
+      reports: {
+        daily: { generated_at: "2026-08-01T09:00:00+09:00", flags: ["a"] },
+        pacing: { generated_at: "2026-08-04T09:00:00+09:00", flags: ["p"] },
+      },
+    };
+    assert.deepEqual(fmt.clientReportFlags(summary), ["p"]);
+  });
+
   test.it("prefers daily, then weekly, then goal", function () {
     const summary = {
       reports: {
@@ -471,5 +560,268 @@ test.describe("buildFlagDetail", function () {
     assert.equal(fmt.buildFlagDetail({ code: "x" }), "");
     assert.equal(fmt.buildFlagDetail({ code: "x", params: {} }), "");
     assert.equal(fmt.buildFlagDetail({ code: "x", params: "nope" }), "");
+  });
+});
+
+// ---------------------------------------------------------------------
+// The stored report's headline figures (#662)
+// ---------------------------------------------------------------------
+//
+// `mureo_state_report_set` defines the summary as {totals/kpis, flags,
+// narrative}, and the view rendered `narrative` into a single <p> on the
+// assumption that it is short. Real reports fold the period, the figures,
+// the per-ad findings and the proposal into that one string, and the
+// operator's verdict on it was that nobody reads it.
+//
+// This is the read half: figures the writer DID put in the structure are
+// rendered as figures. It is deliberately narrow — only the canonical
+// metric vocabulary, only real numbers — because everything it accepts it
+// presents as a headline figure, and a report already on disk must stay
+// readable rather than be reformatted by guesswork.
+
+test.describe("a stored report's headline figures", function () {
+  test.it("reads the canonical metrics in display order", function () {
+    assert.deepEqual(
+      fmt.reportSummaryTotals({
+        // Deliberately out of display order in the payload.
+        totals: { conversions: 50, spend: 773957, cpa: 15479 },
+      }),
+      [
+        { key: "spend", value: 773957 },
+        { key: "conversions", value: 50 },
+        { key: "cpa", value: 15479 },
+      ]
+    );
+  });
+
+  test.it("accepts `kpis`, the other spelling the schema documents", function () {
+    // The report-set tool's own description says "kpis (per-platform /
+    // totals headline numbers)"; #662 calls the same field `totals`. Both
+    // are the product's own words for it, so both are read.
+    assert.deepEqual(fmt.reportSummaryTotals({ kpis: { spend: 100 } }), [
+      { key: "spend", value: 100 },
+    ]);
+    // `totals` wins where a report carries both.
+    assert.deepEqual(
+      fmt.reportSummaryTotals({ totals: { spend: 1 }, kpis: { spend: 2 } }),
+      [{ key: "spend", value: 1 }]
+    );
+  });
+
+  test.it("unwraps a per-platform payload's own totals", function () {
+    // "per-platform / totals" — a writer may key by platform and put the
+    // roll-up under `totals`. The per-platform half is not headline figures.
+    assert.deepEqual(
+      fmt.reportSummaryTotals({
+        kpis: {
+          google_ads: { spend: 60 },
+          meta_ads: { spend: 40 },
+          totals: { spend: 100, conversions: 4 },
+        },
+      }),
+      [
+        { key: "spend", value: 100 },
+        { key: "conversions", value: 4 },
+      ]
+    );
+  });
+
+  test.it("takes only real numbers, and only the canonical vocabulary", function () {
+    // Everything this returns is presented as a headline figure. A string,
+    // a null or a name mureo has no label for belongs to the narrative.
+    assert.deepEqual(
+      fmt.reportSummaryTotals({
+        totals: {
+          spend: 100,
+          conversions: null,
+          cpa: "15,479 yen",
+          roas: 3.4,
+          clicks: NaN,
+          impressions: Infinity,
+        },
+      }),
+      [{ key: "spend", value: 100 }]
+    );
+  });
+
+  test.it("returns nothing for a report that stated no structure", function () {
+    // The reports already on disk. They stay readable — as prose, which is
+    // what they are — rather than being reformatted by guesswork.
+    [
+      { narrative: "one very long paragraph" },
+      { totals: null },
+      { totals: "773,957 yen" },
+      { totals: [] },
+      {},
+      null,
+      undefined,
+      "report",
+    ].forEach(function (report) {
+      assert.deepEqual(fmt.reportSummaryTotals(report), []);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------
+// The stats a report states that are not headline figures (#670)
+// ---------------------------------------------------------------------
+//
+// #662 chose, deliberately, to STORE what a report writes outside the six
+// canonical metrics: a goal review carries a CVR, a per-goal target and a
+// per-platform split, and refusing those sends exactly that content back
+// into the paragraph the length bound exists to empty. But nothing read
+// them — accepted on write, invisible for good, which is #659's shape one
+// field over.
+//
+// So this is the read half of that decision: everything in the block the
+// headline row read, minus what the headline row rendered. Two rules make
+// it safe to show content mureo has no vocabulary for:
+//
+//   • the VALUE is passed through untouched. "0.21%" stays "0.21%" and
+//     30000 stays 30000 — reformatting an author's figure is how a view
+//     ends up answering for a period it was never given.
+//   • what cannot be shown flat is COUNTED, never dropped. A silently
+//     discarded entry is the bug this issue is about.
+
+test.describe("a stored report's own statistics", function () {
+  test.it("returns what the headline row left behind, value untouched", function () {
+    assert.deepEqual(
+      fmt.reportSecondaryStats({
+        totals: { spend: 773957, cvr: "0.21%", goal_target_cpa: 30000 },
+      }),
+      {
+        entries: [
+          { path: ["cvr"], value: "0.21%" },
+          { path: ["goal_target_cpa"], value: 30000 },
+        ],
+        hidden: 0,
+      }
+    );
+  });
+
+  test.it("keeps a number a number, so the renderer prints what was written", function () {
+    // Not "30,000", not "¥30,000" — no separator, no unit, no rounding.
+    // The report's own figure, in the report's own words.
+    const stats = fmt.reportSecondaryStats({ totals: { goal_target_cpa: 30000 } });
+    assert.equal(typeof stats.entries[0].value, "number");
+    assert.equal(stats.entries[0].value, 30000);
+  });
+
+  test.it("shows a canonical figure the headline row could not render", function () {
+    // The write guard refuses `cpa: "15,479 yen"` at this level, so this is
+    // a report that arrived another way (a hand-written STATE.json, an
+    // import). The headline row still will not state it as a figure — but
+    // it is no longer invisible.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({ totals: { spend: 100, cpa: "15,479 yen" } }),
+      { entries: [{ path: ["cpa"], value: "15,479 yen" }], hidden: 0 }
+    );
+  });
+
+  test.it("flattens a per-platform split one level, strings and all", function () {
+    // The write guard's coverage stops at the flat headline dict, so a
+    // string figure nested under a platform is neither refused nor rendered
+    // as a figure. It is content an agent wrote, and it reads here as text.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({
+        kpis: {
+          google_ads: { spend: "¥773,957", clicks: 1200 },
+          totals: { spend: 773957, conversions: 50, cvr: "0.21%" },
+        },
+      }),
+      {
+        entries: [
+          { path: ["google_ads", "spend"], value: "¥773,957" },
+          { path: ["google_ads", "clicks"], value: 1200 },
+          { path: ["cvr"], value: "0.21%" },
+        ],
+        hidden: 0,
+      }
+    );
+  });
+
+  test.it("counts what it cannot show flat instead of dropping it", function () {
+    // A deeper tree and a list have no honest one-line rendering here. The
+    // operator is told they exist; the stored report is where they are read.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({
+        totals: { spend: 1, breakdown: { daily: { mon: 1 } }, top_terms: ["a", "b"] },
+      }),
+      { entries: [], hidden: 2 }
+    );
+  });
+
+  test.it("treats an absent value as absent, not as a hidden entry", function () {
+    assert.deepEqual(fmt.reportSecondaryStats({ totals: { spend: 1, note: null } }), {
+      entries: [],
+      hidden: 0,
+    });
+  });
+
+  test.it("has nothing to say about a report that stated no structure", function () {
+    [
+      { narrative: "one very long paragraph" },
+      { totals: null },
+      { totals: "773,957 yen" },
+      { totals: [] },
+      {},
+      null,
+      undefined,
+      "report",
+    ].forEach(function (report) {
+      assert.deepEqual(fmt.reportSecondaryStats(report), { entries: [], hidden: 0 });
+    });
+  });
+
+  test.it("reads the block the headline row did NOT win with", function () {
+    // `totals` wins the headline row where a report carries both spellings
+    // — that is #662's rule and it is untouched. But a key that exists only
+    // on the losing block would then be stored, refused by nothing and
+    // rendered nowhere, which is the failure this whole row exists to end.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({ totals: { spend: 1 }, kpis: { roas: 3.4 } }),
+      { entries: [{ path: ["roas"], value: 3.4 }], hidden: 0 }
+    );
+    // Including what it cannot show flat: counted there too, never dropped.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({
+        totals: { spend: 1 },
+        kpis: { breakdown: { daily: { mon: 1 } } },
+      }),
+      { entries: [], hidden: 1 }
+    );
+  });
+
+  test.it("shows a key both blocks carry once, with the winner's value", function () {
+    // Two values under one name is a disagreement the report never wrote.
+    // The winning block is the one the headline row read, so it answers.
+    assert.deepEqual(
+      fmt.reportSecondaryStats({
+        totals: { spend: 1, cvr: "0.21%" },
+        kpis: { spend: 2, cvr: "9.9%" },
+      }),
+      { entries: [{ path: ["cvr"], value: "0.21%" }], hidden: 0 }
+    );
+  });
+
+  test.it("excludes headline figures from the winning block only", function () {
+    // `clicks` IS canonical, but the headline row only ever reads the
+    // winner, so this one is rendered as a figure nowhere. Excluding it
+    // here on the strength of its name would hide it for good.
+    const report = { totals: { spend: 1 }, kpis: { clicks: 500 } };
+    assert.deepEqual(fmt.reportSummaryTotals(report), [{ key: "spend", value: 1 }]);
+    assert.deepEqual(fmt.reportSecondaryStats(report), {
+      entries: [{ path: ["clicks"], value: 500 }],
+      hidden: 0,
+    });
+  });
+
+  test.it("labels a path with the humanizer the flag params already use", function () {
+    // No new vocabulary is invented for a key mureo has no label for: the
+    // same snake_case humanizer, one path segment at a time.
+    assert.equal(fmt.reportStatLabel(["cvr"]), "CVR");
+    assert.equal(fmt.reportStatLabel(["goal_target_cpa"]), "Goal target CPA");
+    assert.equal(fmt.reportStatLabel(["google_ads", "spend"]), "Google ads · Spend");
+    assert.equal(fmt.reportStatLabel([]), "");
   });
 });

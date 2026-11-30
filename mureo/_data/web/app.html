@@ -29,12 +29,6 @@
           Start setup
         </button>
       </div>
-
-      <div class="landing-legacy-notice" data-landing-legacy-notice hidden>
-        <h2 data-i18n="landing.legacy_notice_title">Legacy commands detected</h2>
-        <p data-i18n="landing.legacy_notice_desc">Older mureo versions left workflow files in ~/.claude/commands/. They are now superseded by skills.</p>
-        <button type="button" data-landing-legacy-remove data-i18n="landing.legacy_notice_button">Remove legacy files</button>
-      </div>
     </section>
 
     <!-- Wizard root -->
@@ -129,7 +123,7 @@
             </div>
 
             <div class="dashboard-section" data-dashboard-plugin-credentials>
-              <h2 data-i18n="dashboard.plugin_credentials_title">Plugin credentials</h2>
+              <h2 data-i18n="dashboard.plugin_credentials_title">Connection credentials</h2>
               <div data-dashboard-plugin-credentials-list></div>
             </div>
 
@@ -164,6 +158,7 @@
                   </label>
                   <label>
                     <span data-i18n="dashboard.env_value_label">Value</span>
+                    <span data-env-value-status></span>
                     <input type="password" name="env_value" autocomplete="off">
                   </label>
                   <button type="submit" class="btn btn-primary" data-i18n="dashboard.env_submit">Save</button>
@@ -184,66 +179,444 @@
                     <span data-i18n="dashboard.reports_back">← Clients</span>
                   </button>
                 </div>
-                <div class="dashboard-reports-meta">
-                  <!-- Period toggle (前日｜30日). Populated by renderReports()
+                <!-- The period tabs + sync time. ONE node, moved between
+                     the two slots by `moveReportsMeta`: the index wants them
+                     up here beside "Reports", the detail view wants them on
+                     its own toolbar. A second copy would give two nodes the
+                     same `data-reports-period` hook, and querySelector would
+                     pick whichever came first — #691's defect exactly. -->
+                <div class="dashboard-reports-head-meta-slot" data-reports-head-meta-slot>
+                <div class="dashboard-reports-meta" data-reports-meta>
+                  <!-- Period toggle (Yesterday | 30 days). Populated by renderReports()
                        from summary.periods; hidden unless >= 2 windows. -->
                   <div class="dashboard-reports-period" data-reports-period
                        role="group" aria-label="Report period" hidden></div>
                   <!-- Freshness: "synced N ago" from last_synced_at. -->
                   <span class="dashboard-reports-freshness" data-reports-freshness></span>
                 </div>
+                </div>
               </div>
 
-              <!-- Triage layer (#651): which of the clients below needs
-                   attention today, ranked by what mureo can act on, each row
-                   naming what to run. It belongs ABOVE the grid it triages,
-                   and it renders only when it holds something — there is no
-                   "0 alerts" state. Index view only, so a single-workspace
-                   install (no Agency seam) never shows it. -->
-              <section class="reports-triage" data-reports-triage hidden
-                       aria-labelledby="reports-triage-title">
-                <h3 class="reports-triage-title" id="reports-triage-title"
-                    data-reports-triage-title></h3>
-                <ul class="reports-triage-list" data-reports-triage-list></ul>
+              <!-- The band across the top of the list screen (#706 step 3-b):
+                   the roster's health at a glance, before anything is
+                   clicked. Everything in it is a COUNT OF CLIENTS — the day
+                   the HOST says it is, how many of the roster raised nothing,
+                   and the four health blocks. Not one verdict is decided
+                   here: the counts come from the triage layer the cards below
+                   are marked from, so the band cannot call a client healthy
+                   that the alerts call urgent.
+
+                   Drawn only for a roster (two clients or more). A single
+                   client keeps exactly the index it had before — with one
+                   card, "which do I open first?" is not a question. -->
+              <section class="reports-hero" data-reports-hero hidden
+                       aria-labelledby="reports-hero-title">
+                <div class="reports-hero-ident">
+                  <h3 class="reports-hero-title" id="reports-hero-title"
+                      data-i18n="dashboard.reports_hero_title">Today across your clients</h3>
+                  <!-- The server's own date, never the browser's. Absent
+                       rather than guessed when the daemon did not state one. -->
+                  <span class="reports-hero-date" data-reports-hero-date hidden></span>
+                </div>
+                <div class="reports-hero-ratio">
+                  <span class="reports-hero-ratio-value" data-reports-hero-ratio></span>
+                  <span class="reports-hero-ratio-label"
+                        data-i18n="dashboard.reports_hero_ratio_label">clients with nothing raised</span>
+                </div>
+                <!-- Four blocks, each carrying its count AND its word: colour
+                     never carries the meaning alone. -->
+                <div class="reports-hero-blocks" data-reports-hero-blocks
+                     role="list" aria-label="Client health"></div>
               </section>
 
-              <!-- INDEX view (#307): one card per client (KPIs + latest-report
-                   flags). Click a card → that client's DETAIL view. Shown only
-                   for >1 client (Agency); a single-workspace OSS install skips
-                   the index and opens the detail directly. -->
-              <div class="dashboard-reports-clients" data-reports-clients
-                   role="list" aria-label="Clients" hidden></div>
+              <!-- "mureo could not check n of these just now" (#714). Under
+                   the band and above everything the band's numbers are about,
+                   because it qualifies all of it: a client whose summary never
+                   arrived contributes no figure to the strip and no finding to
+                   the alerts. NOT a health state and NOT a fifth block — those
+                   clients keep the bucket they had, so the four blocks stay a
+                   partition of the roster. Absent entirely, text and all, when
+                   every summary arrived. -->
+              <p class="reports-unreachable" data-reports-unreachable hidden></p>
 
-              <!-- Archived clients. Un-archiving has to be reachable from
-                   this screen: if the only way back were editing the client
-                   registry by hand, archiving would be a trap. Collapsed and
-                   unobtrusive, and shown only when the registry reports at
-                   least one archived client. -->
-              <details class="reports-archived" data-reports-archived hidden>
-                <summary data-reports-archived-summary></summary>
-                <p class="muted" data-i18n="dashboard.reports_archived_hint">Archived clients are not synced, so no figures are collected while they are archived. Restoring one resumes collection from that point; the gap is not backfilled.</p>
-                <ul class="reports-archived-list" data-reports-archived-list></ul>
-              </details>
+              <!-- Portfolio strip: what the whole roster spent, converted and
+                   paid per conversion, and how many clients have findings.
+                   Every cell carries the number of clients it was stated over
+                   — a client whose totals are withheld is excluded, never
+                   counted as zero. Index view only; hidden until it has been
+                   rendered at least once. -->
+              <div class="reports-kpis" data-reports-kpis hidden></div>
+
+
+              <!-- INDEX body, two columns (one under 960px): the alerts
+                   and the client grid they triage on the left, and where the
+                   roster's money went on the right. -->
+              <div class="reports-index-grid" data-reports-index-grid hidden>
+                <div class="reports-index-main">
+                  <!-- Triage layer (#651): which of the clients below needs
+                       attention today, ranked by what mureo can act on, each row
+                       naming what to run. It belongs ABOVE the grid it triages,
+                       and it renders only when it holds something — there is no
+                       "0 alerts" state. Index view only, so a single-workspace
+                       install (no Agency seam) never shows it. -->
+                  <section class="reports-triage" data-reports-triage hidden
+                           aria-labelledby="reports-triage-title">
+                    <div class="reports-panel-head">
+                      <h3 class="reports-triage-title" id="reports-triage-title"
+                          data-reports-triage-title></h3>
+                      <span class="reports-count-badge" data-reports-triage-count></span>
+                    </div>
+                    <ul class="reports-triage-list" data-reports-triage-list></ul>
+                    <!-- The list opens at its top rows (the ranking is stated
+                         in code, so "the top rows" means the ones mureo can do
+                         most about). This is the rest. The COUNT above is
+                         never collapsed — it is over every finding. -->
+                    <button type="button" class="reports-triage-more"
+                            data-reports-triage-more hidden></button>
+                    <!-- The price of the row-level dismiss control: an alert an
+                         operator closed is HIDDEN, not resolved, so while
+                         anything is hidden this says how many, says in words
+                         that closing them resolved nothing, and offers the way
+                         back. A finding that left no trace when it was closed is
+                         the failure mode this whole layer was built against. -->
+                    <div class="reports-triage-hidden" data-reports-triage-hidden hidden></div>
+                  </section>
+
+                  <section class="reports-panel">
+                    <div class="reports-panel-head">
+                      <h3 data-i18n="dashboard.reports_clients_title">Clients</h3>
+                      <span class="reports-count-badge" data-reports-clients-count></span>
+                    </div>
+
+                    <!-- Health filter over the grid below. The chips are built
+                         from the triage layer's own findings, so a card the
+                         alerts call urgent cannot be filtered as healthy. -->
+                    <div class="reports-filters" data-reports-filters
+                         role="group" aria-label="Filter clients by health" hidden></div>
+
+                    <!-- Roster view switch + client-name search. Shown only
+                         for a roster the table is offered for (2+ visible
+                         clients) — see dashboard_reports_table.js. -->
+                    <div class="reports-roster-tools" data-reports-roster-tools hidden>
+                      <div class="reports-view-switch" role="group" data-reports-view-switch>
+                        <span class="sr-only" data-i18n="dashboard.reports_view_switch">Roster view</span>
+                        <button type="button" class="reports-view-btn" data-reports-view="table" aria-pressed="true" data-i18n="dashboard.reports_view_table">Table</button>
+                        <button type="button" class="reports-view-btn" data-reports-view="cards" aria-pressed="false" data-i18n="dashboard.reports_view_cards">Cards</button>
+                      </div>
+                      <span class="reports-sorted-by" data-reports-sorted-by></span>
+                      <label class="reports-roster-search">
+                        <span class="sr-only" data-i18n="dashboard.reports_search_clients">Search by client name</span>
+                        <input type="search" data-reports-client-search>
+                      </label>
+                    </div>
+
+                    <!-- The dense roster table (Agency, 2+ clients). Empty and
+                         hidden whenever the card grid is the chosen view. -->
+                    <div class="reports-roster-table" data-reports-roster-table hidden></div>
+
+                    <!-- Every row filtered out by the search. -->
+                    <p class="reports-clients-empty" data-reports-search-empty hidden
+                       data-i18n="dashboard.reports_search_no_match">No client matches that name.</p>
+
+                    <!-- One card per client (KPIs + latest-report flags). Click
+                         a card → that client's DETAIL view. -->
+                    <div class="dashboard-reports-clients" data-reports-clients
+                         role="list" aria-label="Clients" hidden></div>
+
+                    <!-- Archived clients. Un-archiving has to be reachable from
+                         this screen: if the only way back were editing the client
+                         registry by hand, archiving would be a trap. Collapsed and
+                         unobtrusive, and shown only when the registry reports at
+                         least one archived client. -->
+                    <details class="reports-archived" data-reports-archived hidden>
+                      <summary data-reports-archived-summary></summary>
+                      <p class="muted" data-i18n="dashboard.reports_archived_hint">Archived clients are not synced, so no figures are collected while they are archived. Restoring one resumes collection from that point; the gap is not backfilled.</p>
+                      <ul class="reports-archived-list" data-reports-archived-list></ul>
+                    </details>
+                  </section>
+                </div>
+
+                <div class="reports-index-rail">
+                <!-- What mureo did today, across the roster, newest first.
+                     Built from the `recent_actions` the index already
+                     fetched, so it costs no request — and dated by the
+                     SERVER (`server_today`), because a browser deciding the
+                     day from its own clock would list yesterday's work as
+                     today's for anyone outside the host's timezone. A day
+                     with nothing on it renders no panel at all. -->
+                <aside class="reports-panel reports-feed-panel" data-reports-feed hidden>
+                  <div class="reports-panel-head">
+                    <h3 data-i18n="dashboard.reports_feed_title">What mureo did today</h3>
+                    <span class="reports-count-badge" data-reports-feed-count></span>
+                  </div>
+                  <ul class="reports-feed" data-reports-feed-list></ul>
+                  <!-- A quiet day, in one line. On a ROSTER the panel stays
+                       and says so: an absent panel and a day with nothing on
+                       it look identical, and "is this broken?" is not a
+                       question the rail should leave open. Below two clients
+                       the panel is absent as before. -->
+                  <p class="reports-feed-empty" data-reports-feed-empty hidden
+                     data-i18n="dashboard.reports_feed_empty">Nothing logged today yet.</p>
+                  <p class="reports-panel-note" data-reports-feed-more></p>
+                </aside>
+
+                <!-- Where the roster's money went. Summed over the clients
+                     whose totals mureo can state, and it says how many that
+                     was — hidden entirely when it is none. -->
+                <aside class="reports-panel reports-platforms" data-reports-platforms hidden>
+                  <div class="reports-panel-head">
+                    <h3 data-i18n="dashboard.reports_platform_split_title">Spend by platform</h3>
+                  </div>
+                  <div data-reports-platform-rows></div>
+                  <p class="reports-panel-note" data-reports-platform-note></p>
+                </aside>
+                </div>
+              </div>
 
               <!-- DETAIL view: one client's full report. -->
               <div class="dashboard-reports-detail" data-reports-detail hidden>
-                <!-- Selected client name (multi-client / Agency only). -->
-                <h3 class="dashboard-reports-detail-client" data-reports-detail-client hidden></h3>
-
-                <!-- Per-platform KPI cards (generic over the API's platforms). -->
-                <div class="dashboard-reports-cards" data-reports-cards></div>
-
-                <!-- Latest generated report summary (daily/weekly/goal). -->
-                <div class="dashboard-reports-block" data-reports-latest hidden>
-                  <h3 data-i18n="dashboard.reports_latest_title">Latest report</h3>
-                  <div data-reports-latest-body></div>
+                <!-- The detail view's own toolbar. The period tabs and the
+                     sync time are NOT duplicated here — the shared head owns
+                     those nodes, and `setReportsView` moves the one node into
+                     this row on the detail view and back to the head on the
+                     index. Two nodes carrying `data-reports-period` would
+                     make querySelector pick whichever came first in the
+                     document, which is the #691 defect exactly. -->
+                <div class="reports-detail-toolbar">
+                  <div class="reports-detail-ident">
+                    <!-- The client's name. Shown on a single-client install
+                         too: a screen about one client should say which. -->
+                    <h3 class="dashboard-reports-detail-client" data-reports-detail-client hidden></h3>
+                    <span class="reports-detail-health" data-reports-detail-health hidden></span>
+                  </div>
+                  <div class="reports-detail-controls">
+                    <!-- Which platform's figures the funnel and the chart
+                         describe. ONE platform, never a sum: adding two
+                         platforms' impressions is arithmetic nobody asked
+                         for and their CPAs cannot be added at all. Hidden
+                         when the client has fewer than two platforms. -->
+                    <div class="reports-detail-platform" data-reports-detail-platform hidden></div>
+                    <!-- Where the head's period tabs + sync time land. -->
+                    <div class="reports-detail-meta-slot" data-reports-detail-meta-slot></div>
+                  </div>
                 </div>
 
-                <!-- Recent autonomous actions from the action log. -->
+                <!-- ============================================================
+                     #706 step 3-a: the contract-driven screen. Every section
+                     below is hidden unless `summary.display` states it, and a
+                     client with NO contract hides all of them and shows the
+                     three legacy tiers further down instead. Both are
+                     complete screens; the switch is made once, in
+                     dashboard_reports_detail.js.
+                     ============================================================ -->
+
+                <!-- Navigation band: the one line to act on today, plus who wrote
+                     this screen and when (the contract is replaced whole by
+                     whoever writes it last, so the content cannot answer
+                     that about itself). -->
+                <div class="reports-nav-band" data-reports-nav hidden>
+                  <span class="reports-nav-mark" aria-hidden="true">&#10022;</span>
+                  <p class="reports-nav-text" data-reports-nav-text></p>
+                  <span class="reports-nav-by" data-reports-nav-by></span>
+                  <button type="button" class="reports-nav-toggle" aria-hidden="true" tabindex="-1">&#8964;</button>
+                </div>
+
+                <!-- KPI funnel: spend → impressions → clicks → conversions,
+                     each with the rate it implies. DERIVED from the canonical
+                     totals — deliberately not in the contract, so no agent
+                     writes it and no agent can state it wrongly. -->
+                <section class="reports-funnel" data-reports-funnel hidden
+                         aria-labelledby="reports-funnel-title">
+                  <h3 class="sr-only" id="reports-funnel-title"
+                      data-i18n="dashboard.reports_funnel_title">Performance funnel</h3>
+                  <div class="reports-funnel-row" data-reports-funnel-body></div>
+                </section>
+
+                <div class="reports-detail-grid">
+                  <!-- The daily chart, from the stored day-grain history with
+                       its gaps intact. Hidden entirely below two buckets: one
+                       point is not a trend, and a reserved box is a promise
+                       the data has not kept. -->
+                  <section class="reports-chart" data-reports-chart hidden
+                           aria-labelledby="reports-chart-title">
+                    <div class="reports-panel-head">
+                      <h3 id="reports-chart-title"
+                          data-i18n="dashboard.reports_chart_title">Daily trend</h3>
+                      <div class="reports-chart-switches">
+                        <div class="reports-chart-tabs" data-reports-chart-metrics
+                             role="group" aria-label="Chart metric"></div>
+                        <div class="reports-chart-tabs" data-reports-chart-grains
+                             role="group" aria-label="Chart granularity"></div>
+                      </div>
+                    </div>
+                    <!-- Axis labels live in the DOM, not in the <svg>:
+                         the chart uses preserveAspectRatio="none" so it can
+                         take whatever width CSS gives it, which stretches
+                         any <text> inside it out of shape. -->
+                    <div class="reports-chart-plot">
+                      <div class="reports-chart-yaxis" data-reports-chart-yaxis></div>
+                      <div class="reports-chart-body" data-reports-chart-body></div>
+                    </div>
+                    <div class="reports-chart-xaxis" data-reports-chart-xaxis></div>
+                    <!-- A week or month missing days is not that period's
+                         total. #690 refused to zero-fill a day nobody
+                         collected; summing would smuggle the zero back one
+                         level up, so a partial bucket says so. -->
+                    <p class="reports-panel-note" data-reports-chart-note></p>
+                  </section>
+
+                  <!-- What mureo proposes, and how much has been carried
+                       out. Open proposals lead; the counts are the record. -->
+                  <aside class="reports-panel reports-proposals" data-reports-proposals hidden
+                         aria-labelledby="reports-proposals-title">
+                    <div class="reports-panel-head">
+                      <h3 id="reports-proposals-title"
+                          data-i18n="dashboard.reports_proposals_title">Proposals from mureo</h3>
+                      <span class="reports-proposals-count" data-reports-proposals-count></span>
+                      <!-- The mockup's "all" chip. Static until the list it
+                           would open exists (step 3-b): a control that does
+                           nothing when pressed is worse than a label. -->
+                      <span class="reports-proposals-pill"
+                            data-i18n="dashboard.reports_proposals_all">All</span>
+                    </div>
+                    <ul class="reports-proposal-list" data-reports-proposals-list></ul>
+                  </aside>
+                </div>
+
+                <!-- Per-entity breakdown, campaigns then ad groups. Each
+                     table is hidden when the contract holds no rows for that
+                     level — an empty table with a header row is a table
+                     nobody filled. -->
+                <section class="reports-breakdown" data-reports-breakdown-campaigns hidden
+                         aria-labelledby="reports-breakdown-campaigns-title">
+                  <h3 id="reports-breakdown-campaigns-title"
+                      data-i18n="dashboard.reports_breakdown_campaigns">By campaign</h3>
+                  <table class="reports-breakdown-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_name">Name</th>
+                        <th scope="col" data-i18n="dashboard.reports_kpi_spend">Spend</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_mcpa">mCPA</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_target">Target CPA</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_state">State</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_note">Note</th>
+                      </tr>
+                    </thead>
+                    <tbody data-reports-breakdown-campaigns-body></tbody>
+                  </table>
+                </section>
+
+                <section class="reports-breakdown" data-reports-breakdown-adgroups hidden
+                         aria-labelledby="reports-breakdown-adgroups-title">
+                  <h3 id="reports-breakdown-adgroups-title"
+                      data-i18n="dashboard.reports_breakdown_adgroups">By ad group</h3>
+                  <table class="reports-breakdown-table">
+                    <thead>
+                      <tr>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_name">Name</th>
+                        <th scope="col" data-i18n="dashboard.reports_kpi_spend">Spend</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_mcpa">mCPA</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_target">Target CPA</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_state">State</th>
+                        <th scope="col" data-i18n="dashboard.reports_breakdown_note">Note</th>
+                      </tr>
+                    </thead>
+                    <tbody data-reports-breakdown-adgroups-body></tbody>
+                  </table>
+                </section>
+
+                <!-- What this report stated, as chips. The legacy label/value
+                     table (reportSecondaryStats) is NOT drawn for a client
+                     with a contract: these arrived bounded, so they fit the
+                     shape a free-form report's values could not. -->
+                <section class="reports-stated" data-reports-stated hidden
+                         aria-labelledby="reports-stated-title">
+                  <h3 id="reports-stated-title"
+                      data-i18n="dashboard.reports_stated_title">Key figures in this report</h3>
+                  <div class="reports-stated-row" data-reports-stated-body></div>
+                </section>
+
+                <!-- The verdict chips, tone-coloured from the severity the
+                     finding already carried. -->
+                <div class="reports-highlights" data-reports-highlights hidden></div>
+
+                <!-- Recent autonomous actions from the action log. One
+                     short line each — a display line where the entry has
+                     one, and otherwise the summary with its markdown
+                     emphasis stripped and its tail behind a disclosure.
+                     Both screens render it: the shape is a property of the
+                     ENTRY, not of the client. -->
                 <div class="dashboard-reports-block" data-reports-actions hidden>
                   <h3 data-i18n="dashboard.reports_actions_title">Recent actions</h3>
                   <ul class="dashboard-reports-actions-list" data-reports-actions-list></ul>
+                  <!-- Five rows at a time (#729). Static markup rather than
+                       nodes built per render, so the two buttons keep one
+                       listener each however many times the log is redrawn.
+                       Hidden outright when the log fits on one page: a quiet
+                       account must see exactly the block it saw before. -->
+                  <div class="dashboard-reports-actions-pager" data-reports-actions-pager hidden>
+                    <button type="button" class="reports-actions-page-btn"
+                            data-reports-actions-prev
+                            data-i18n="dashboard.reports_actions_prev">Previous</button>
+                    <span class="reports-actions-page-count" aria-live="polite"
+                          data-reports-actions-page></span>
+                    <button type="button" class="reports-actions-page-btn"
+                            data-reports-actions-next
+                            data-i18n="dashboard.reports_actions_next">Next</button>
+                  </div>
                 </div>
+
+                <!-- The agent's own prose, kept but no longer rendered at
+                     everyone by default: opened deliberately. -->
+                <details class="reports-prose" data-reports-prose hidden>
+                  <summary data-i18n="dashboard.reports_prose_open">Open the report text</summary>
+                  <div data-reports-prose-body></div>
+                </details>
+
+                <!-- The detail view is three numbered tiers (#691): what the
+                     report CONCLUDED, what CHANGED since yesterday, then
+                     everything. The order is the argument — the conclusion is
+                     the thing an operator came for, and it used to be the last
+                     paragraph under two rows of chips. -->
+
+                <!-- (1) Summary: the latest report's narrative, conclusion first. -->
+                <section class="reports-tier" data-reports-latest hidden>
+                  <div class="reports-tier-head">
+                    <h3>
+                      <span class="reports-tier-no" aria-hidden="true">&#9312;</span>
+                      <span data-i18n="dashboard.reports_tier_summary">Summary</span>
+                    </h3>
+                    <span class="reports-tier-note" data-reports-latest-period></span>
+                  </div>
+                  <div data-reports-latest-body></div>
+                </section>
+
+                <!-- (2) Today's changes: the metrics that moved most against the
+                     day before. Hidden outright when no platform carries a
+                     day-over-day delta — see buildChangeHighlights. -->
+                <section class="reports-tier" data-reports-changes hidden>
+                  <div class="reports-tier-head">
+                    <h3>
+                      <span class="reports-tier-no" aria-hidden="true">&#9313;</span>
+                      <span data-i18n="dashboard.reports_tier_changes">Today's changes</span>
+                    </h3>
+                    <span class="reports-tier-note" data-reports-changes-note data-i18n="dashboard.reports_tier_changes_note">The metrics that moved most against the day before</span>
+                  </div>
+                  <div class="reports-changes" data-reports-changes-body></div>
+                </section>
+
+                <!-- (3) By platform: per-platform KPI cards (generic over the
+                     API's platforms). -->
+                <section class="reports-tier" data-reports-platform-tier hidden>
+                  <div class="reports-tier-head">
+                    <h3>
+                      <span class="reports-tier-no" aria-hidden="true">&#9314;</span>
+                      <span data-i18n="dashboard.reports_tier_platforms">By platform</span>
+                    </h3>
+                    <span class="reports-tier-note" data-reports-platform-count></span>
+                  </div>
+                  <div class="dashboard-reports-cards" data-reports-cards></div>
+                </section>
 
                 <!-- Empty state: no platforms / no synced data yet. -->
                 <div class="dashboard-reports-empty" data-reports-empty hidden>
@@ -333,6 +706,59 @@
                   </form>
                 </details>
               </div>
+
+              <!-- guardrails-card:start -->
+              <!-- The card is the ACTIVE workspace's STRATEGY.md and nothing
+                   else. A backend with a client roster is served the page
+                   WITHOUT it: everything between these two markers is cut
+                   before the response leaves the server (#790, see
+                   mureo/web/app_html.py). There the currency is a per-client
+                   setting and belongs on the client's own edit form, and this
+                   card would write the operator's ambient workspace, which is
+                   no client's file. Keep the markers around the whole card. -->
+              <div class="dashboard-section" data-dashboard-guardrails>
+                <h2 data-i18n="dashboard.guardrails_title">Guardrails</h2>
+                <p data-i18n="dashboard.guardrails_desc">The unit the money caps in the Guardrails section of STRATEGY.md are written in. Meta carries budgets and bids in the account currency's minor units, so mureo divides them by this currency's offset before comparing. Zero-decimal currencies such as JPY need no conversion.</p>
+                <label>
+                  <span data-i18n="dashboard.guardrails_currency_label">Account currency</span>
+                  <select data-guardrails-currency></select>
+                </label>
+                <button type="button" class="btn btn-primary" data-guardrails-save data-i18n="dashboard.guardrails_save">Save</button>
+                <p class="dashboard-guardrails-result" data-guardrails-result role="status" aria-live="polite"></p>
+                <small class="field-hint" data-guardrails-path></small>
+                <h3 data-i18n="dashboard.guardrails_fields_title">Rules</h3>
+                <p data-i18n="dashboard.guardrails_fields_desc">Every rule in the Guardrails section of STRATEGY.md. An empty value means the rule is not declared, so it limits nothing. Only the rules you change are written.</p>
+                <table class="dashboard-guardrails-table" data-guardrails-fields>
+                  <thead>
+                    <tr>
+                      <th data-i18n="dashboard.guardrails_col_rule">Rule</th>
+                      <th data-i18n="dashboard.guardrails_col_value">Value</th>
+                      <th data-i18n="dashboard.guardrails_col_state">In STRATEGY.md</th>
+                    </tr>
+                  </thead>
+                  <tbody data-guardrails-rows></tbody>
+                </table>
+                <button type="button" class="btn btn-primary" data-guardrails-fields-save data-i18n="dashboard.guardrails_fields_save">Save rules</button>
+                <p class="dashboard-guardrails-result" data-guardrails-fields-result role="status" aria-live="polite"></p>
+              </div>
+              <!-- Ops history (#848): the same scope as the Guardrails card
+                   above, the ACTIVE workspace's STATE.json, so it sits inside
+                   the same markers and is cut with it. -->
+              <div class="dashboard-section" data-dashboard-ops-history>
+                <h2 data-i18n="dashboard.ops_history_title">Ops history</h2>
+                <p data-i18n="dashboard.ops_history_desc">Record why each change was made and what it should move. While this is on, every change made through mureo must carry a reason and at least one expected effect, and is refused without them; each change is linked to a decision record and its evaluation is scored against that expectation.</p>
+                <label>
+                  <span data-i18n="dashboard.ops_history_label">Ops history</span>
+                  <select data-ops-history-enabled>
+                    <option value="off" data-i18n="dashboard.ops_history_off">Off</option>
+                    <option value="on" data-i18n="dashboard.ops_history_on">On</option>
+                  </select>
+                </label>
+                <button type="button" class="btn btn-primary" data-ops-history-save data-i18n="dashboard.ops_history_save">Save</button>
+                <p class="dashboard-guardrails-result" data-ops-history-result role="status" aria-live="polite"></p>
+                <small class="field-hint" data-ops-history-path></small>
+              </div>
+              <!-- guardrails-card:end -->
             </div>
           </div>
 
@@ -348,8 +774,10 @@
                 <span data-i18n="dashboard.demo_target_label">Target directory</span>
                 <input type="text" data-demo-target autocomplete="off" placeholder="/Users/you/mureo-demo">
               </label>
-              <button type="button" class="btn btn-secondary" data-demo-browse data-i18n="dashboard.browse">Browse…</button>
-              <button type="button" class="btn btn-primary" data-demo-create data-i18n="dashboard.demo_create">Create demo</button>
+              <div class="form-actions">
+                <button type="button" class="btn btn-secondary" data-demo-browse data-i18n="dashboard.browse">Browse…</button>
+                <button type="button" class="btn btn-primary" data-demo-create data-i18n="dashboard.demo_create">Create demo</button>
+              </div>
               <p class="dashboard-demo-result" data-demo-result></p>
             </div>
           </div>
@@ -466,21 +894,71 @@
 
   <script src="/static/app.js"></script>
   <script src="/static/landing.js"></script>
+  <script src="/static/wizard_provider_choice.js"></script>
+  <script src="/static/wizard_platforms.js"></script>
   <script src="/static/wizard.js"></script>
   <!-- Shared by the dashboard's Amazon card and the wizard's Amazon
        step, so it must load before both. -->
   <script src="/static/amazon_oauth.js"></script>
+  <!-- Shared by the Meta connector card and the TikTok install card, so
+       it must load before both. -->
+  <script src="/static/connector_url_row.js"></script>
   <script src="/static/auth_wizards_meta.js"></script>
+  <script src="/static/auth_wizards_plugin.js"></script>
+  <script src="/static/wizard_install_slots.js"></script>
+  <script src="/static/wizard_auth_queue.js"></script>
+  <script src="/static/wizard_plugin_slot.js"></script>
   <script src="/static/auth_wizards.js"></script>
   <!-- The Reports dashboard's DOM-free halves: the money-safety logic
        (#540), the display vocabulary and the card order (#556), and the
-       multi-client triage layer (#651, which reads the first at call time).
+       multi-client triage layer (#651, which reads the first at call time)
+       and the index view's own routing + portfolio figures.
        dashboard.js binds them all at load and throws naming the missing
        one, so they MUST come first. -->
   <script src="/static/reports_logic.js"></script>
   <script src="/static/reports_format.js"></script>
+  <script src="/static/outcome_text.js"></script>
+  <script src="/static/reports_sparkline.js"></script>
+  <script src="/static/reports_display.js"></script>
+  <script src="/static/reports_chart.js"></script>
   <script src="/static/reports_order.js"></script>
   <script src="/static/reports_triage.js"></script>
+  <script src="/static/reports_overview.js"></script>
+  <!-- The list screen's band (#706 step 3-b). AFTER reports_logic.js and
+       reports_overview.js, both of which it reads at call time. -->
+  <script src="/static/reports_hero.js"></script>
+  <!-- The list screen's whole model (#715). It composes the three above it
+       and reads all of them at call time, so it comes last of the pure
+       modules. -->
+  <script src="/static/reports_index.js"></script>
+  <script src="/static/dashboard_setup.js"></script>
+  <script src="/static/dashboard_workspace.js"></script>
+  <script src="/static/dashboard_guardrails.js"></script>
+  <script src="/static/dashboard_ops_history.js"></script>
+  <script src="/static/dashboard_about.js"></script>
+  <script src="/static/dashboard_advisors.js"></script>
+  <script src="/static/dashboard_reports_state.js"></script>
+  <script src="/static/dashboard_reports_report.js"></script>
+  <!-- The detail view's tier (2) (#715). Binds dashboard_reports_state.js
+       and dashboard_reports_report.js at load, so it follows both. -->
+  <script src="/static/dashboard_reports_changes.js"></script>
+  <script src="/static/dashboard_reports_chart.js"></script>
+  <script src="/static/dashboard_reports_detail.js"></script>
+  <!-- The ops history section's expanded row and shared helpers (#851).
+       The section binds it at load, so it comes first. -->
+  <script src="/static/dashboard_ops_history_detail.js"></script>
+  <script src="/static/dashboard_ops_history_section.js"></script>
+  <script src="/static/dashboard_reports_overview.js"></script>
+  <script src="/static/dashboard_reports_hero.js"></script>
+  <script src="/static/dashboard_reports_cards.js"></script>
+  <script src="/static/dashboard_reports_triage.js"></script>
+  <script src="/static/dashboard_reports_table.js"></script>
+  <script src="/static/dashboard_reports.js"></script>
+  <script src="/static/dashboard_creative.js"></script>
+  <!-- The plugin OAuth card's token status row and Disconnect button;
+       dashboard_plugins.js reads its global, so it must load first. -->
+  <script src="/static/plugin_disconnect.js"></script>
+  <script src="/static/dashboard_plugins.js"></script>
   <script src="/static/dashboard.js"></script>
   <script src="/static/extensions.js"></script>
 

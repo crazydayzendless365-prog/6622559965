@@ -24,12 +24,14 @@ mureo <subcommand-group> <command> [options]
 | `upgrade` | Upgrade mureo and its plugins (also re-deploys skills) |
 | `byod` | Bring Your Own Data — analyse ad-account data locally, no OAuth |
 | `demo` | Scaffold a self-contained demo workspace |
-| `providers` | Install / list / remove official MCP providers (Google Ads, Meta, GA4) |
+| `providers` | Install / list / confirm / remove official MCP providers (Google Ads, Meta, GA4, TikTok Ads). `add` injects the stored credential env into the provider's MCP entry, prints which names are still missing when it cannot authenticate yet, and leaves the native tools active until then |
 | `amazon` | Amazon Ads official-MCP bridge setup |
 | `install-desktop` | Wire mureo into Claude Desktop chat (macOS) |
 | `learn` | Append insights to the diagnostic knowledge base |
+| `journal` | Show the append-only journal of MCP tool calls |
 | `rollback` | Inspect reversible actions recorded in STATE.json |
 | `repair` | Repair STATE.json problems mureo can fix without guessing |
+| `version` | Show the mureo version (same as `mureo --version`) |
 
 Run `mureo --help` to see all available groups.
 
@@ -109,8 +111,15 @@ mureo auth check-google
 # Check Meta Ads credentials (masked output)
 mureo auth check-meta
 
+# Check Amazon Ads credentials (masked output)
+mureo auth check-amazon
+
 # Interactive authentication wizard (terminal prompts)
 mureo auth setup
+
+# Re-authorize Google with the stored client id/secret, adding the
+# Search Console and GA4 read-only scopes to an older authorization
+mureo auth upgrade-google
 
 # Browser configuration UI (no terminal input needed) — supersedes the
 # removed `mureo auth setup --web`
@@ -120,7 +129,7 @@ mureo configure
 Credential entry has two front doors:
 
 - **`mureo auth setup` (terminal, default)** — walks you through Google Ads / Meta Ads setup via stdin prompts. Best when you're comfortable pasting secrets into a terminal.
-- **`mureo configure` (browser)** — starts a local UI on `http://127.0.0.1:<random-port>/` and opens your browser. It does the same credential entry (HTML forms + standard OAuth redirects, each field deep-linked to the right console) **and** the rest of Claude setup: pick the host, run basic setup, add official MCP providers, scaffold Demo/BYOD. Recommended when an AI agent (Claude Code, etc.) pointed you here, or you just prefer a GUI. (The old `mureo auth setup --web` was removed and folded into `mureo configure`.)
+- **`mureo configure` (browser)** — starts a local UI on `http://127.0.0.1:<random-port>/` and opens your browser. It does the same credential entry (HTML forms + standard OAuth redirects, each field deep-linked to the right console) **and** the rest of Claude setup: pick the host, run basic setup, add official MCP providers, edit the active workspace's Guardrails — the account currency and every other rule, each with a readable name and description (Advanced → Guardrails card), scaffold Demo/BYOD. Recommended when an AI agent (Claude Code, etc.) pointed you here, or you just prefer a GUI. (The old `mureo auth setup --web` was removed and folded into `mureo configure`.)
 
 Both end at the same destination: `~/.mureo/credentials.json` is populated and Claude (or any other MCP client) picks up mureo after a restart.
 
@@ -128,7 +137,7 @@ See [authentication.md](authentication.md) for details on credentials.
 
 ## Amazon Ads Commands
 
-`mureo amazon` sets up the Amazon Ads official-MCP bridge. Enter the Amazon credentials first — in the **Amazon Ads** card of the **Plugin credentials** section of `mureo configure` (recommended), via the `AMAZON_ADS_*` environment variables, or by hand in the `amazon_ads` section of `~/.mureo/credentials.json`. The card also carries the **Authorize with Amazon** flow, which obtains the tokens for you: Amazon has no loopback callback, so it is a guided paste-code flow — mureo opens Amazon's consent page and you paste the redirected address back.
+`mureo amazon` sets up the Amazon Ads official-MCP bridge. Enter the Amazon credentials first — in the **Amazon Ads** tab of the **Connection credentials** section of `mureo configure` (recommended), via the `AMAZON_ADS_*` environment variables, or by hand in the `amazon_ads` section of `~/.mureo/credentials.json`. The tab also carries the **Authorize with Amazon** flow, which obtains the tokens for you: Amazon has no loopback callback, so it is a guided paste-code flow — mureo opens Amazon's consent page and you paste the redirected address back.
 
 ```bash
 # Discover Amazon's MCP tools and (re)write amazon_tools.json beside
@@ -140,6 +149,47 @@ mureo amazon refresh-manifest
 
 See [amazon-ads.md](amazon-ads.md) for the full walkthrough.
 
+## Provider Commands
+
+`mureo providers` wires official MCP servers into Claude Code (`~/.claude/settings.json`). Run `mureo providers list` for the catalog ids.
+
+```bash
+mureo providers list                          # every catalog entry and its install status
+mureo providers add google-ads-official       # install one (--all for every entry, --dry-run to preview)
+mureo providers confirm meta-ads-official     # once a hosted connector shows Connected, switch the overlapping native tools off
+mureo providers remove google-ads-official    # remove the settings entry (does not uninstall the package)
+```
+
+## Demo Commands
+
+```bash
+mureo demo list                               # registered demo scenarios
+mureo demo init                               # ./mureo-demo with the default scenario (seasonality-trap), imported into ~/.mureo/byod/
+mureo demo init ./my-demo --scenario halo-effect --skip-import
+```
+
+`--force` overwrites a non-empty target and replaces conflicting BYOD data.
+
+## Claude Desktop Command
+
+```bash
+mureo install-desktop                         # workspace defaults to ~/mureo
+mureo install-desktop --workspace ~/ads --with-demo seasonality-trap
+mureo install-desktop --dry-run               # show what would be written
+```
+
+`--force` overwrites an existing `mureo` entry without prompting; a timestamped backup of the Claude Desktop config is always saved first.
+
+## Learn Commands
+
+```bash
+mureo learn add "<insight markdown>"          # append to the operator tier (default --scope operator)
+mureo learn add "<insight markdown>" --scope workspace
+mureo learn tiers                             # which knowledge tiers are configured (read-only)
+```
+
+`--scope workspace` exits non-zero with a hint when no workspace tier is configured.
+
 ## Configure UI & Always-On Service
 
 `mureo configure` normally runs the browser UI on demand and stops when idle. To keep it running across reboots — so the dashboard (including the read-only **Reports** tab) is always reachable — register it as a user-level auto-start service.
@@ -148,6 +198,9 @@ See [amazon-ads.md](amazon-ads.md) for the full walkthrough.
 # Open the configure UI (or surface the already-running one)
 mureo configure
 mureo open                 # bring an already-running configure UI to the front
+mureo open --url-only      # print the dashboard URL without opening a browser
+mureo configure --no-browser          # start the UI without opening a browser tab
+mureo configure --timeout-seconds 1200  # auto-stop cap (default 600; ignored under --serve)
 
 # Run headless as a long-lived daemon (no browser, no idle timeout).
 # This is what the service backend invokes; you rarely run it by hand.
@@ -163,8 +216,9 @@ mureo service uninstall    # remove the auto-start registration
 
 Notes:
 
-- **Windows**: `mureo service install` registers an on-logon Scheduled Task. Creating it writes to the Task Scheduler root, which needs an **elevated** shell — run it from a PowerShell opened via *Run as administrator* (being in the Administrators group is not enough). The task itself then runs at logon with your normal (non-elevated) rights.
+- **Windows**: `mureo service install` registers an on-logon Scheduled Task limited to your own user account, so a normal (non-elevated) shell is enough, and the task runs at logon with your normal rights. The task may start on battery, is not stopped when the computer switches to battery, and has no run-time limit. If an earlier version was installed from an elevated shell and `mureo service uninstall` or `mureo service install` fails with an access-denied error, run `mureo service uninstall` once from a PowerShell opened via *Run as administrator*, then `mureo service install` from a normal shell.
 - After upgrading mureo, run `mureo service restart` so the running daemon picks up the new code (Task Scheduler and the supervisors do not relaunch a cleanly-exited process automatically on every platform).
+- The service definition records the `PATH` of the shell that ran `mureo service install`, so the daemon finds `pipx`, `npm` and other tools the way your shell does. If you install such a tool later, or `mureo configure` reports that one is not found, run `mureo service install` again: it overwrites the definition and restarts the daemon on macOS and Linux. `mureo service restart` alone keeps the old definition. The recorded `PATH` is a snapshot: entries that disappear later (a removed virtualenv or version-manager shim directory) are not followed, so run `mureo service install` again after such changes.
 - The configure dashboard's **About** tab also has a **Restart configure** button that does the same thing from the browser: a managed service restarts via its supervisor, while an interactive `mureo configure` restarts itself in place. The page waits for the server to come back and reloads automatically.
 
 ### Configure log
@@ -199,16 +253,24 @@ Only mureo's own log records go to this file. Third-party libraries (the Google 
 
 `mureo upgrade` upgrades mureo and its plugins inside the current (pipx) venv in one pip invocation — `pipx upgrade mureo` only touches the primary package, leaving same-venv plugins behind.
 
+Before the packages, `mureo upgrade` upgrades pip itself (`python -m pip install --upgrade pip`): pip < 26.2.2 reads its own bundled certifi regardless of the OS trust store, so the pip that resolves the upgrade must itself be current (#910). If the pip self-upgrade fails, the command says so on stderr and upgrades the packages with the pip already installed.
+
+Installs made before this release: upgrade pip once by hand first — `python -m pip install --upgrade pip` with the venv's python (for a pipx install: `pipx upgrade-shared`), then run `mureo upgrade`; from this release on `mureo upgrade` and the configure UI's update do it before every package install. The first `mureo upgrade` on such an install still runs the old code, which does not upgrade pip. The optional `creative` extra's Chromium (installed by playwright) has its own trust store and is outside the certifi / grpcio floors.
+
 ```bash
 mureo upgrade              # upgrade mureo itself
 mureo upgrade --all        # upgrade mureo + every installed `mureo-*` plugin
-mureo upgrade --dry-run    # print the pip command without running it
+mureo upgrade mureo-foo    # upgrade named package(s); a pinned spec (`mureo-foo==1.2.3`) also works
+mureo upgrade --dry-run    # print the pip commands without running them
 mureo upgrade --no-refresh # upgrade the package(s) only; skip the post-upgrade refresh
+mureo version              # show the installed version (also `mureo --version`)
 ```
 
 After a successful upgrade, mureo runs a **post-upgrade refresh** so the new code actually takes effect: it re-deploys the bundled skills into `~/.claude/skills/` and any plugin-provided native slash skills (the `mureo.native_skills` entry-point group, #439) into both `~/.claude/skills/` and `~/.codex/skills/`, upgrades the installed credential-guard hooks, and restarts the always-on service. The refresh only touches a host that already has a skills directory, so it never force-installs skills you removed on purpose. Pass `--no-refresh` to upgrade the package(s) alone.
 
-The configure UI's **About mureo** tab surfaces the same capability for GUI users: it shows installed versions, checks the index for newer mureo / plugin releases in the background, and offers a one-click "update all" button.
+Upgrading the package **by itself does not update the deployed workflow skills** — they are copies, and only an install rewrites them. `pip install -U mureo` (or `pipx upgrade mureo`) therefore leaves them behind, as does the refresh above for a host it does not deploy the bundle to. Re-install them with `mureo setup claude-code --skip-auth` (`mureo setup codex --skip-auth` for Codex); it is safe to re-run and needs no OAuth. `mureo upgrade` closes each run by naming the state of every host skills directory it finds — `up to date`, `stale (<old> installed, <new> shipped)` or `incomplete` — and the configure UI's **Setup** tab flags a stale set on the workflow-skills row with the same command (#728).
+
+The configure UI's **About mureo** tab surfaces the same capability for GUI users: it shows installed versions, checks the index for newer mureo / plugin releases in the background, and offers a one-click "update all" button. That button also upgrades pip itself before the packages (#910); if the pip self-upgrade fails, the failure is logged and the update still runs.
 
 ## Rollback Commands
 
@@ -274,9 +336,34 @@ Agent: rollback_apply({index: 0, confirm: true}) → dispatches.
 
 A bulk pass wrapped in a batch (`mureo_batch_begin` / `mureo_batch_end`) is planned as one unit by `rollback_plan_get` with `batch_id` instead of `index` — it reports every member, overall and per-platform coverage (`full` / `partial` / `none`), and the reason each member it cannot reverse. That surface is **MCP-only**: `mureo rollback list` / `show` still work entry by entry, and neither the batch tools nor batch planning has a CLI command today. Ask the agent for the batch plan before applying anything; a batch where only some members can be restored will say so there.
 
+## Journal Commands
+
+`mureo journal` reads back the append-only record of **every** MCP tool call — including the ones that were denied, refused or failed, which never reach `action_log`. Read-only: the file is never rewritten by this command (the MCP server rotates it by size — see below). See [`mcp-server.md`](mcp-server.md#journal-journaljsonl) for the record schema and where the file lives.
+
+```bash
+mureo journal                          # the last 50 calls, as a plain table
+mureo journal --last 200               # a longer tail
+mureo journal --failures               # only outcome != ok (denied/refused/failed)
+mureo journal --mutations              # only calls classified as mutations
+mureo journal --tool meta_ads_campaigns_update
+mureo journal --since 2026-09-01       # UTC date, inclusive
+mureo journal --json                   # raw records, one JSON object per line
+mureo journal --path ./JOURNAL.jsonl   # read a specific file
+mureo journal --all                    # include the rotated files, oldest first
+mureo journal --verify                 # check the hash chain over all of them
+```
+
+The last column reads `reason/rationale`: for a non-`ok` call it is why the call failed, and for a successful one it is the `reason` the agent passed — why the change was made. `--json` carries both in full, under their own keys.
+
+Filters combine, and `--last` applies **after** filtering — `--failures --last 20` means the last 20 failures, not the failures among the last 20 calls. A missing journal is not an error (`no journal at <path>`, exit 0): a workspace where no tool has run yet, or an operator who set `MUREO_DISABLE_JOURNAL=1`, simply has none. Unparseable lines — a half-written final line after a crash — are skipped and counted on stderr rather than failing the read.
+
+**Rotated files (#758 phase 6).** A full journal is renamed to `JOURNAL.<UTC stamp>.jsonl` and a fresh one started. The default view still reads only the live file and notes on stderr how many rotated ones it left out; `--all` reads them too, oldest first, with the filters and `--last` applied to the combined result. `--all` is **bounded**: each rotated file can be as large as the live one was allowed to get, so it reads the last 20 000 lines across the whole set (newest file first) — the same budget `mureo_history_query` spends — and says so on stderr (`(scanned the last 20000 lines; older records not shown)`) when that budget ran out.
+
+**`--verify`** walks the live file and its rotated siblings as one hash chain, prints a line per file (`<name>: <n> records`) and then the verdict — `chain ok`, `chain BROKEN at <file>:<line> (<why>)` (`prev_mismatch` / `hash_mismatch` / `unparseable`), plus a count of `unchained` records written before the chain existed. It **ignores the filter flags** — a chain is a property of the file, not of a selection from it. `--json` prints the report as one object instead. Exit codes: **0** the chain holds, **1** it is broken, **2** there is no journal to check. What the chain cannot prove — a truncated tail — is stated in [`mcp-server.md`](mcp-server.md#the-hash-chain-758-phase-6). If you delete or move a rotated file by hand, expect `prev_mismatch` at line 1 of the oldest file still there: the chain cannot tell a file you pruned from one somebody removed, and mureo never deletes a rotated file itself.
+
 ## Repair Commands
 
-`mureo repair` fixes the STATE.json problems mureo can fix **without guessing**. Today that is one: a `platforms` entry filed under a key that names no advertising platform at all — an agent writing LOGLY snapshots under `logly_ads` when the bridge's provider is `logly_ads_context`, for instance. Both keys then carry the same ad account, and the dashboard reports the spend, conversions and CPA as double-counted.
+`mureo repair` fixes the STATE.json problems mureo can fix **without guessing**. Today that is one: a `platforms` entry filed under a key that names no advertising platform at all — an agent writing snapshots under `acme_ads` when the bridge's provider is `acme_ads_context`, for instance. Both keys then carry the same ad account, and the dashboard reports the spend, conversions and CPA as double-counted.
 
 ### What is actually removed, and what is only reported
 
@@ -302,13 +389,13 @@ mureo repair platform-key --apply
 mureo repair platform-key --apply --yes
 
 # Narrow it to one key, or point at another workspace's STATE.json.
-mureo repair platform-key --key logly_ads
+mureo repair platform-key --key acme_ads
 mureo repair platform-key --state-file /path/to/STATE.json
 
 # Remove the half of a duplicate YOU decided is wrong, even though mureo
 # can resolve its key. Dry run first, as always.
-mureo repair platform-key --key plugin:mureo-logly-bridge --drop-duplicate
-mureo repair platform-key --key plugin:mureo-logly-bridge --drop-duplicate --apply
+mureo repair platform-key --key plugin:mureo-acme-bridge --drop-duplicate
+mureo repair platform-key --key plugin:mureo-acme-bridge --drop-duplicate --apply
 
 # Survey every client on this machine instead of one workspace.
 mureo repair platform-key --all
@@ -318,11 +405,11 @@ mureo repair platform-key --all --apply
 The dry run names the key, the ad account, how many campaigns the entry carries, whether it holds a `totals` rollup, which windows it covers with each window's fetch time, and any `not_collected` note — for the entry being removed **and** for every other entry holding the same ad account, whether or not mureo can resolve those — then states why it can go and exactly what would change:
 
 ```
-  logly_ads — mureo cannot resolve this key.
+  acme_ads — mureo cannot resolve this key.
     It is not one of mureo's own platform names, no plugin installed here
     registers it, and it is not a plugin:<distribution>:<provider> key.
 
-    Why it can go: the same ad account is stored under logly_ads_context, which
+    Why it can go: the same ad account is stored under acme_ads_context, which
     mureo CAN resolve — so this entry duplicates a record that survives, and
     holds nothing a sync cannot refill.
 
@@ -333,15 +420,15 @@ The dry run names the key, the ad account, how many campaigns the entry carries,
       periods:     LAST_30_DAYS (fetched 2026-08-01T03:00:00+00:00)
 
     The same ad account is also stored under:
-      logly_ads_context — mureo CAN resolve this key; it stays.
+      acme_ads_context — mureo CAN resolve this key; it stays.
         campaigns:   1
         totals:      stored, covering LAST_30_DAYS, fetched 2026-08-12T03:00:00+00:00
         periods:     none stored
 
-    Would change: the whole logly_ads entry is removed from STATE.json.
+    Would change: the whole acme_ads entry is removed from STATE.json.
     Would NOT change: no figures are added together, moved or edited, and every
     other platform entry is left exactly as it is.
-    Afterwards: the next sync refills logly_ads_context from the platform itself.
+    Afterwards: the next sync refills acme_ads_context from the platform itself.
 ```
 
 Nothing is ever merged or summed: two partial entries added together over-count exactly as much as dropping one under-counts. The unresolvable entry is **removed**, and the next sync refills the key the account is really stored under.
@@ -351,18 +438,18 @@ Nothing is ever merged or summed: two partial entries added together over-count 
 ```
     Would NOT change: no figures are added together, moved or edited. Every
     platform entry other than the 2 this run removes is left exactly as it is.
-    This run removes: logly_ads, logly_adz.
+    This run removes: acme_ads, acme_adz.
 ```
 
 **When every entry for one ad account is in the plan**, both blocks say so before the confirmation, rather than each describing its own removal in isolation:
 
 ```
     The same ad account is also stored under:
-      logly_adz — this run removes this entry too.
+      acme_adz — this run removes this entry too.
         ...
 
     Afterwards: this run removes every entry for ad account 1234567890
-    (logly_ads, logly_adz), so STATE.json will hold NO record of that account at all.
+    (acme_ads, acme_adz), so STATE.json will hold NO record of that account at all.
     The figures stay in the backup; re-sync the platform under its real
     key once you know what that is.
 ```
@@ -370,7 +457,7 @@ Nothing is ever merged or summed: two partial entries added together over-count 
 **An entry mureo will not remove** is shown in the same shape, with `Would change: nothing.` and what to do about it:
 
 ```
-  logly_ads — mureo cannot resolve this key, and will NOT remove it.
+  acme_ads — mureo cannot resolve this key, and will NOT remove it.
     It is not one of mureo's own platform names, no plugin installed here
     registers it, and it is not a plugin:<distribution>:<provider> key.
 
@@ -421,7 +508,7 @@ A STATE.json mureo cannot read — bad JSON, or valid JSON that does not satisfy
 
 ```
 Error: mureo cannot read STATE.json: /path/to/STATE.json
-       Campaign is missing required field 'campaign_name': {'campaign_id': 'c-1'}
+       decision record is missing required field 'recorded_at'
        Nothing was changed. This command will not repair a document it cannot
        read in full: writing it back would drop whatever the read skipped.
 ```
@@ -436,14 +523,14 @@ One ad account stored under two keys that **both** name real platforms is the ca
 
 ```
 One ad account (1234567890) is stored under platform keys that
-BOTH name real platforms (plugin:mureo-logly-bridge, logly_ads_context), so its spend,
+BOTH name real platforms (plugin:mureo-acme-bridge, acme_ads_context), so its spend,
 conversions and CPA are counted twice.
 What each entry holds:
-  plugin:mureo-logly-bridge
+  plugin:mureo-acme-bridge
     campaigns:   0
     totals:      stored, covering LAST_30_DAYS, fetched 2026-07-07
     periods:     YESTERDAY (fetched 2026-08-17T10:17:42+09:00)
-  logly_ads_context
+  acme_ads_context
     campaigns:   3
     totals:      none stored
     periods:     YESTERDAY (fetched 2026-08-13); LAST_30_DAYS (fetched 2026-08-13)
@@ -477,12 +564,12 @@ A bad key is rarely one directory's problem. It is written by an agent, and an a
 Surveyed 7 clients.
 
   Need repair (2 of 7):
-    acme (Acme Co) — logly_ads
-    beta (Beta Ltd) — logly_ads
+    acme (Acme Co) — acme_ads
+    beta (Beta Ltd) — acme_ads
 
   Need your decision (2 of 7):
     epsilon (Epsilon GmbH) [archived] — one ad account under two real platform keys (see below)
-    theta (Theta AB) — mureo cannot resolve logly_ads_v2, and will not remove it (see below)
+    theta (Theta AB) — mureo cannot resolve acme_ads_v2, and will not remove it (see below)
 
   Clean (2 of 7):
     gamma (Gamma KK)
@@ -526,7 +613,7 @@ GA4 and Search Console are **not** part of the BYOD bundle pipeline — they rem
 
 ### Read-only guarantee
 
-BYOD mode rejects every mutation tool. Methods whose name starts with `create_`, `update_`, `delete_`, `remove_`, `add_`, `send_`, `upload_`, `pause_`, `resume_`, `enable_`, `disable_`, `apply_`, `publish_`, `submit_`, `attach_`, `detach_`, `approve_`, `reject_`, `cancel_`, `set_`, or `patch_` return:
+BYOD mode rejects every mutation tool. Methods whose name starts with `create_`, `update_`, `delete_`, `remove_`, `add_`, `send_`, `upload_`, `pause_`, `resume_`, `enable_`, `disable_`, `apply_`, `publish_`, `submit_`, `attach_`, `detach_`, `approve_`, `reject_`, `cancel_`, `set_`, `patch_`, `replace_`, `boost_`, `end_`, `duplicate_`, or `export_` return:
 
 ```json
 {
@@ -548,13 +635,16 @@ mureo auth check-google | jq .
 
 ```json
 {
-  "developer_token": "***************abcd",
+  "developer_token": null,
   "client_id": "123456789.apps.googleusercontent.com",
   "client_secret": "***************wxyz",
   "refresh_token": "***************efgh",
-  "login_customer_id": "1234567890"
+  "login_customer_id": "1234567890",
+  "customer_id": "1234567890"
 }
 ```
+
+`developer_token` is `null` unless a legacy token is stored; a stored one is shown masked (`"***************abcd"`).
 
 Secrets are masked, showing only the last 4 characters.
 

@@ -2,7 +2,7 @@
 name: _mureo-meta-ads
 description: "Meta Ads: Manage campaigns, ad sets, ads, insights, and audiences on Facebook/Instagram."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
   openclaw:
     category: "advertising"
     requires:
@@ -11,8 +11,12 @@ metadata:
     cliHelp: "mureo --help"
 ---
 
-# Meta Ads (Marketing API v21.0)
+# Meta Ads (Marketing API v26.0)
 > PREREQUISITE: Read `../_mureo-shared/SKILL.md` for auth, global flags, and security rules.
+
+**Before you diagnose or change anything**: Run the **Diagnostic preamble** from ../_mureo-shared/SKILL.md — load learning insights (mureo_learning_insights_get) and consult advisors (mureo_consult_advisor) before drawing conclusions or making a change.
+
+> Tool names below refer to the built-in platforms; a namespaced variant (see `_mureo-shared` → Namespaced built-in variants) is used with its prefix substituted.
 
 ## Tool Summary
 
@@ -99,7 +103,7 @@ metadata:
 | 79 | `meta_ads_instagram_media` | Instagram | Read | List Instagram posts |
 | 80 | `meta_ads_instagram_boost` | Instagram | Write | Boost an Instagram post |
 | 81 | `meta_ads_pages_list` | Page | Read | List manageable Facebook Pages (personal + business-owned) |
-| 82 | `meta_ads_pages_upload_photo` | Page | Write | Upload a Page photo (returns a Page photo id) |
+| 82 | `meta_ads_pages_photos_list` | Page | Read | List a Page's existing photos (pick a Page photo id) |
 | 83 | `meta_ads_creatives_create_lead` | Lead / Creative | Write | Create a Lead Ad AdCreative attached to an Instant Form |
 | 84 | `meta_ads_lead_forms_update` | Lead | Write | Change a lead form status (ACTIVE / ARCHIVED) |
 | 85 | `meta_ads_lead_forms_duplicate` | Lead | Write | Duplicate a lead form under a Page with a new name |
@@ -178,6 +182,8 @@ metadata:
             targeting (object), status (default: "PAUSED")
   ```
   Optimization goals: `REACH`, `IMPRESSIONS`, `OFFSITE_CONVERSIONS`, `LINK_CLICKS`, `LANDING_PAGE_VIEWS`, `LEAD_GENERATION`, `VALUE`
+
+  Since Marketing API v26.0, an ad set under a special-ad-category campaign (`HOUSING`, `EMPLOYMENT`, `CREDIT`, `FINANCIAL_PRODUCTS_SERVICES`) whose targeting is relaxable is rejected unless `targeting.targeting_automation.advantage_audience` is set to `1` or `0` — `targeting` is passed through as-is, so set it inside `targeting`.
 
 - `update` -- Update ad set settings. **Requires user confirmation.**
   ```
@@ -573,9 +579,11 @@ different one.
   When to use `context_card`: lifts conversion rate measurably. Always
   worth a `{title, content, style=PARAGRAPH_STYLE}` minimum for any
   campaign that survives past a 1-week test. `cover_photo_id` (a PAGE
-  photo id from `meta_ads_pages_upload_photo`) is write-only — Meta reads
-  it back as `context_card.cover_photo.id`, so asking for
-  `context_card{cover_photo_id}` returns a 400.
+  photo id picked from `meta_ads_pages_photos_list`) is write-only — Meta
+  reads it back as `context_card.cover_photo.id`, so asking for
+  `context_card{cover_photo_id}` returns a 400. Reusing an existing Page
+  photo as a cover is undocumented by Meta: if the create call rejects
+  the id, drop the cover or set it in Ads Manager — do not retry.
 
   When to use `conditional_questions_choices`: when a follow-up
   question is only relevant given a prior answer (e.g. "How many
@@ -902,7 +910,7 @@ Step 2: Send a purchase event (CONFIRM WITH USER)
 ## Important Notes
 
 - **Budget in cents**: All budget and monetary values are in **cents** (1/100 of the account currency). For example, `daily_budget: 500000` = 5,000 in the account currency.
-- **account_id format**: Must include the `act_` prefix (e.g., `"act_123456789"`).
+- **account_id format**: Use the `act_` form (a bare numeric id is prefixed), e.g. `"act_123456789"`.
 - **Status values**: Meta uses `ACTIVE` / `PAUSED` (not `ENABLED`).
 - **Creative-first model**: In Meta Ads, you create a creative object first, then reference its `creative_id` when creating an ad.
 - **Targeting object**: The targeting structure follows the Meta Marketing API format. Common fields include `geo_locations`, `age_min`, `age_max`, `genders`, `interests`, `behaviors`, and `custom_audiences`.

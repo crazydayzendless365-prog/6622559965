@@ -46,6 +46,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from mureo.core import clock
+
 if TYPE_CHECKING:
     from mureo.context.models import ActionLogEntry, BatchRecord, StateDocument
 
@@ -63,9 +65,12 @@ class BatchError(Exception):
 
 
 #: Number of random bytes in the id suffix. Ids are workspace-local names, not
-#: secrets — this is collision avoidance across same-second batches, nothing
-#: more.
-_ID_ENTROPY_BYTES = 4
+#: secrets — this is collision avoidance across same-second ids, nothing more.
+#:
+#: Public because :mod:`mureo.context.decisions` mints ids to the same shape
+#: and must not drift from it: one workspace should not hand out four bytes of
+#: entropy in a batch id and two in a decision id.
+ID_ENTROPY_BYTES = 4
 
 #: How long a batch may stay open before it is reported as stale. A bulk pass
 #: is one working session; a batch still open a day later has almost certainly
@@ -86,7 +91,7 @@ def new_batch_id(started_at: str = "") -> str:
     from the timestamp, so two batches opened in the same second are still
     distinct.
     """
-    suffix = secrets.token_hex(_ID_ENTROPY_BYTES)
+    suffix = secrets.token_hex(ID_ENTROPY_BYTES)
     stamp = "".join(ch for ch in started_at[:19] if ch.isdigit() or ch == "T")
     return f"batch-{stamp}-{suffix}" if stamp else f"batch-{suffix}"
 
@@ -175,10 +180,6 @@ def batch_open_hours(record: BatchRecord, now: datetime | None = None) -> float 
     unnoticed. Resolved through the MODULE (``clock.server_now()``) rather than
     a bound name, which is what keeps
     ``monkeypatch.setattr(mureo.core.clock, "server_now", …)`` effective.
-
-    The import is deliberately lazy: ``mureo.core.__init__`` → ``runtime_context``
-    → ``state_store`` → ``mureo.context.state`` → this module is a real import
-    chain, so reaching ``mureo.core`` at module load would close the cycle.
     """
     if record.ended_at is not None:
         return None
@@ -186,8 +187,6 @@ def batch_open_hours(record: BatchRecord, now: datetime | None = None) -> float 
     if started is None:
         return None
     if now is None:
-        from mureo.core import clock
-
         now = clock.server_now()
     current = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
     return (current - started).total_seconds() / 3600.0
@@ -291,6 +290,7 @@ def batch_platforms(doc: StateDocument, batch_id: str) -> tuple[str, ...]:
 
 
 __all__ = [
+    "ID_ENTROPY_BYTES",
     "STALE_AFTER_HOURS",
     "BatchError",
     "active_batch",

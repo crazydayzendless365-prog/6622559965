@@ -107,14 +107,14 @@ _MUTATING_BUILTIN_SUFFIXES: frozenset[str] = frozenset(
         "_upload",
         "_send",
         "_set",
-        "_tag",
+        # "_tag" is deliberately absent: google_ads_conversions_tag only
+        # fetches tag snippets and does not change platform state.
         "_boost",
         "_activate",
         "_revoke",
         "_append",
-        # v0.9.24 round-2 review: real Meta Ads tools that the
-        # initial suffix list missed (caught by the cross-check
-        # against the registry; both are platform-state mutators).
+        # Real Meta Ads tools that the generic suffixes above miss;
+        # both are platform-state mutators.
         "_duplicate",  # meta_ads_lead_forms_duplicate
         "_end",  # meta_ads_split_tests_end
         # Specific compound suffixes that appear in real tool names
@@ -138,8 +138,7 @@ _MUTATING_BUILTIN_SUFFIXES: frozenset[str] = frozenset(
 # Explicit individual mutating tool names that do NOT match any of the
 # suffixes above. Kept in a separate set so a future maintainer who
 # adds an explicit name does not accidentally turn it into a suffix
-# match against unrelated tools (the v1 design conflated these into
-# the same frozenset, which the round-2 review flagged as confusing).
+# match against unrelated tools.
 _MUTATING_BUILTIN_EXACT_NAMES: frozenset[str] = frozenset(
     {
         "rollback_apply",
@@ -220,7 +219,7 @@ def _read_strategy_reminder(tool_name: str) -> str | None:
         ctx = get_runtime_context()
         entries = list(ctx.state_store.read_strategy())
         return build_reminder_text(entries)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 — a reminder must never break a tool call
         logger.debug(
             "strategy reminder: build failed for tool %s (%s); skipping reminder",
             tool_name,

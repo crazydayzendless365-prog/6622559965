@@ -45,8 +45,11 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from mureo.context.models import StateDocument
+from mureo.context.state import read_state_file
+from mureo.core import runtime_context
 from mureo.core.strategy_reminder import is_mutating_builtin_tool
 from mureo.core.tool_names import is_read_only_tool_name
 from mureo.policy.declarations import declared_read_only_hint
@@ -59,12 +62,23 @@ from mureo.policy.learning_rules import (
     rules_for_tool,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
 logger = logging.getLogger(__name__)
 
-#: Tool-name prefixes mureo owns. For these, the pinned mutating-tool
-#: classifier in :mod:`mureo.core.strategy_reminder` is authoritative, so a
-#: name it does not recognise is a read rather than an unknown mutation.
-_BUILTIN_PREFIXES = ("google_ads_", "meta_ads_", "search_console_", "mureo_")
+#: The built-in ad / search platform tool prefixes. A namespaced built-in
+#: variant (``<builtin_platform>_<suffix>_<operation>``, see
+#: ``_mureo-shared`` -> "Namespaced built-in variants") shares one of these
+#: with the built-in it mirrors, so the prefix alone does not make a name
+#: mureo's own.
+_BUILTIN_PLATFORM_PREFIXES = ("google_ads_", "meta_ads_", "search_console_")
+
+#: The prefix of mureo's own context / analysis tools. Every name under it is
+#: mureo's, so the pinned mutating-tool classifier in
+#: :mod:`mureo.core.strategy_reminder` is authoritative and a name it does not
+#: recognise is a read rather than an unknown mutation.
+_MUREO_PREFIX = "mureo_"
 
 #: The argument key a campaign-scoped mutation carries. Tools keyed on
 #: something else (``google_ads_budget_update`` takes a ``budget_id``) yield
@@ -156,6 +170,73 @@ def _evidence_dict(evidence: Evidence | None) -> dict[str, str] | None:
 # ---------------------------------------------------------------------------
 
 
+#: Every built-in platform tool name, published by ``mureo.mcp.server`` at
+#: load through :func:`set_builtin_platform_tool_names` (#863). ``None`` until
+#: then — which :func:`_builtin_platform_tool_names` refuses rather than reads
+#: as "no built-in tools".
+_BUILTIN_PLATFORM_TOOL_NAMES: frozenset[str] | None = None
+
+
+def set_builtin_platform_tool_names(names: Iterable[str]) -> None:
+    """Publish every built-in platform tool name (whole set, not a merge).
+
+    The MCP server calls this at load with the names of the same ``TOOLS``
+    lists it serves, so a built-in tool added there is recognised here with no
+    second list to keep in step — and this pure policy layer never imports
+    ``mureo.mcp`` (#863), the way plugin read-only hints reach it through
+    :mod:`mureo.policy.declarations`.
+    """
+    global _BUILTIN_PLATFORM_TOOL_NAMES
+    _BUILTIN_PLATFORM_TOOL_NAMES = frozenset(names)
+
+
+def _builtin_platform_tool_names() -> frozenset[str]:
+    """Every built-in platform tool name the server published.
+
+    Fails closed: an empty answer would make :func:`builtin_equivalent` return
+    ``None`` for every built-in tool and silently drop the learning-reset
+    verdicts, so a read before the server published raises instead.
+    """
+    if _BUILTIN_PLATFORM_TOOL_NAMES is None:
+        raise RuntimeError(
+            "built-in platform tool names were not published; "
+            "mureo.mcp.server publishes them at load"
+        )
+    return _BUILTIN_PLATFORM_TOOL_NAMES
+
+
+def builtin_equivalent(tool_name: str) -> str | None:
+    """The built-in tool ``tool_name`` mirrors, or ``None``.
+
+    An exact built-in platform tool name is its own equivalent. A namespaced
+    variant ``<builtin_platform>_<suffix>_<operation>`` maps to
+    ``<builtin_platform>_<operation>`` when that is a built-in tool name; the
+    longest ``<operation>`` wins, so ``google_ads_<suffix>_negative_keywords_add``
+    maps to ``google_ads_negative_keywords_add``, not ``google_ads_keywords_add``.
+    The match is on the name alone: a variant is defined as carrying the
+    built-in's operation set and input schemas, so it is classified as the
+    built-in is. Anything else, ``mureo_*`` included, is ``None``.
+    """
+    known = _builtin_platform_tool_names()
+    if tool_name in known:
+        return tool_name
+    prefix = next(
+        (p for p in _BUILTIN_PLATFORM_PREFIXES if tool_name.startswith(p)), None
+    )
+    if prefix is None:
+        return None
+    remainder = tool_name[len(prefix) :]
+    # Split after the first ``_`` first: the shortest non-empty <suffix> leaves
+    # the longest <operation>.
+    for index, char in enumerate(remainder):
+        if char != "_" or index == 0:
+            continue
+        candidate = prefix + remainder[index + 1 :]
+        if candidate in known:
+            return candidate
+    return None
+
+
 def _is_mutation(tool_name: str) -> bool:
     """Does ``tool_name`` change platform state?
 
@@ -186,10 +267,19 @@ def _is_mutation(tool_name: str) -> bool:
     agent's mistakes, not against an installed plugin that lies about itself:
     such a plugin already escapes the money pattern-fallback scan the same way
     (#517), and runs arbitrary code besides.
+
+    A namespaced built-in variant is classified as the built-in it mirrors
+    (:func:`builtin_equivalent`, #837). A name that merely starts with a
+    built-in platform prefix but mirrors no built-in operation is not mureo's,
+    so it gets the declaration-then-name rule above rather than a forced
+    "read".
     """
+    equivalent = builtin_equivalent(tool_name)
+    if equivalent is not None:
+        return is_mutating_builtin_tool(equivalent)
     if is_mutating_builtin_tool(tool_name):
         return True
-    if tool_name.startswith(_BUILTIN_PREFIXES):
+    if tool_name.startswith(_MUREO_PREFIX):
         return False
     hint = declared_read_only_hint(tool_name)
     if hint is not None:
@@ -205,7 +295,10 @@ def classify_change(tool_name: str, arguments: dict[str, Any]) -> ChangeAssessme
     (``triggers_are_enumerated``). Everything else is ``UNKNOWN`` — mureo does
     not guess in either direction.
     """
-    rules = rules_for_tool(tool_name)
+    # A namespaced built-in variant is matched against the built-in's own
+    # trigger table, argument rules included; messages keep the called name.
+    matched_name = builtin_equivalent(tool_name) or tool_name
+    rules = rules_for_tool(matched_name)
     platform = rules.platform if rules is not None else ""
     if not _is_mutation(tool_name):
         return ChangeAssessment(
@@ -216,7 +309,7 @@ def classify_change(tool_name: str, arguments: dict[str, Any]) -> ChangeAssessme
         )
     if rules is not None:
         for trigger in rules.triggers:
-            if trigger.matches(tool_name, arguments):
+            if trigger.matches(matched_name, arguments):
                 return ChangeAssessment(
                     platform=platform,
                     risk=ResetRisk.RESETS,
@@ -537,9 +630,7 @@ _state_cache: dict[str, tuple[float, Any]] = {}
 
 def _state_path() -> Path:
     try:
-        from mureo.core.runtime_context import get_runtime_context
-
-        store = get_runtime_context().state_store
+        store = runtime_context.get_runtime_context().state_store
         state_path = getattr(store, "state_path", None)
         if state_path is not None:
             return Path(state_path)
@@ -550,8 +641,6 @@ def _state_path() -> Path:
 
 def load_state_document() -> Any:
     """Read STATE.json (TTL-cached). Returns an empty document on any error."""
-    from mureo.context.models import StateDocument
-
     path = _state_path()
     key = str(path)
     now = time.monotonic()
@@ -559,8 +648,6 @@ def load_state_document() -> Any:
     if cached is not None and (now - cached[0]) < _CACHE_TTL_SECONDS:
         return cached[1]
     try:
-        from mureo.context.state import read_state_file
-
         doc = read_state_file(path) if path.exists() else StateDocument()
     except Exception:  # noqa: BLE001 — a pre-flight must never take mureo down
         logger.debug("learning pre-flight: could not read STATE.json", exc_info=True)
@@ -581,6 +668,7 @@ __all__ = [
     "LearningPreflight",
     "LearningReading",
     "build_preflight",
+    "builtin_equivalent",
     "campaign_id_from",
     "classify_change",
     "learning_reset_denial",
@@ -588,4 +676,5 @@ __all__ = [
     "load_state_document",
     "preflight_notice",
     "read_learning_state",
+    "set_builtin_platform_tool_names",
 ]

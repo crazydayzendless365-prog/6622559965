@@ -4,8 +4,8 @@ The adapter implements three runtime-checkable Protocols
 (:class:`CampaignProvider`, :class:`KeywordProvider`,
 :class:`ExtensionProvider`) by delegating each Phase 1 method to the
 existing :class:`GoogleAdsApiClient`. The Audience Protocol is
-deliberately NOT implemented in Phase 1 (CTO decision: ``mureo/google_ads``
-has no audience mixin).
+deliberately NOT implemented in Phase 1 (``mureo/google_ads`` has no
+audience mixin).
 
 Sync ↔ async bridge
 -------------------
@@ -30,9 +30,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Sequence
 from datetime import date
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from mureo.adapters.google_ads.errors import UnsupportedOperation
 from mureo.adapters.google_ads.mappers import (
@@ -66,7 +67,15 @@ from mureo.core.providers.models import (
     UpdateAdRequest,
     UpdateCampaignRequest,
 )
-from mureo.google_ads.client import GoogleAdsApiClient
+
+if TYPE_CHECKING:
+    # Deferred on purpose (#807). This adapter package is imported by a
+    # ``mureo.runtime_context_factory`` plugin's factory, which runs while
+    # the MCP server is still importing; importing the client here loaded
+    # the platform SDK (generated API surface, gRPC, crypto) before a
+    # single tool had been called. The one runtime use is the constructor's
+    # ``isinstance`` check, which imports it there.
+    from mureo.google_ads.client import GoogleAdsApiClient
 
 _T = TypeVar("_T")
 
@@ -76,10 +85,15 @@ logger = logging.getLogger(__name__)
 
 # Static digit-only check for GAQL ``campaign.id = X`` interpolation.
 # Re-derived locally (instead of importing the private gaql_validator)
-# so the adapter stays inside its import allowlist.
+# so the adapter stays inside its import allowlist. Same rule as the
+# validator: ASCII ``[0-9]`` (``str.isdigit`` also accepts ``²`` and
+# Arabic-Indic digits) capped at 20 digits (int64 fits).
+_CAMPAIGN_ID_RE = re.compile(r"[0-9]{1,20}")
+
+
 def _validate_campaign_id(value: str) -> str:
-    """Return ``value`` if it is a bare digit string, else raise ``ValueError``."""
-    if not isinstance(value, str) or not value or not value.isdigit():
+    """Return ``value`` if it is 1-20 ASCII digits, else raise ``ValueError``."""
+    if not isinstance(value, str) or not _CAMPAIGN_ID_RE.fullmatch(value):
         raise ValueError(
             f"invalid campaign_id: {value!r} (must be digits-only, GAQL safety)"
         )
@@ -175,6 +189,11 @@ class GoogleAdsAdapter:
     )
 
     def __init__(self, client: GoogleAdsApiClient) -> None:
+        # Startup cost (~0.7 s CPU): the Google Ads SDK is deferred to the first adapter built (#807).
+        from mureo.google_ads.client import (  # noqa: PLC0415 — startup cost (#807)
+            GoogleAdsApiClient,
+        )
+
         if not isinstance(client, GoogleAdsApiClient):
             raise TypeError(
                 f"GoogleAdsAdapter requires a GoogleAdsApiClient instance, "
@@ -188,7 +207,7 @@ class GoogleAdsAdapter:
 
     @property
     def _account_id(self) -> str:
-        # CTO-approved single private-attribute read; tracked for a
+        # The one deliberate private-attribute read; tracked for a
         # follow-up rename of ``GoogleAdsApiClient._customer_id`` → public.
         return self._client._customer_id  # noqa: SLF001
 
@@ -250,8 +269,8 @@ class GoogleAdsAdapter:
         * ``request.start_date`` and ``request.end_date`` are NOT wired
           through to the underlying client yet. Supplying either field
           raises :class:`UnsupportedOperation` instead of being silently
-          dropped (CTO directive: silent failures are worse than an
-          explicit refusal).
+          dropped (a silent failure is worse than an explicit
+          refusal).
         * The budget micros value is forwarded to
           ``GoogleAdsApiClient.create_budget`` via the integer
           ``amount_micros`` key so float precision is preserved

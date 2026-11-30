@@ -176,21 +176,21 @@ async def test_legacy_patch_target_intercepts_meta_wizard(tmp_path: Path) -> Non
 @pytest.mark.unit
 @pytest.mark.parametrize("name", ["list_accessible_accounts", "list_meta_ad_accounts"])
 def test_legacy_patch_target_intercepts_web_auth_probe(name: str) -> None:
-    """``mureo.cli.web_auth`` resolves the probes through its own attribute.
+    """``mureo.web.auth_wizard`` resolves the probes through its own attribute.
 
-    The configure wizard patches ``mureo.cli.web_auth.<name>`` in six tests,
+    The configure wizard patches ``mureo.web.auth_wizard.<name>`` in six tests,
     one of which (``test_web_auth_multi_account``) uses a ``side_effect`` that
     FAILS if called — i.e. it asserts the probe does *not* run. If the module
     resolved the callable via a function-local source import, that patch would
     be bypassed, the assertion would never fire, and the test would pass while
     the real network probe ran. Pin the resolution mechanism directly.
     """
-    from mureo.cli import web_auth
+    from mureo.web import auth_wizard
 
     sentinel = MagicMock(name=name)
-    with patch.object(web_auth, name, sentinel):
-        assert web_auth._reexport(name) is sentinel, (
-            f"mureo.cli.web_auth._reexport({name!r}) bypassed the patched "
+    with patch.object(auth_wizard, name, sentinel):
+        assert auth_wizard._reexport(name) is sentinel, (
+            f"mureo.web.auth_wizard._reexport({name!r}) bypassed the patched "
             "module attribute"
         )
 
@@ -199,13 +199,21 @@ def test_legacy_patch_target_intercepts_web_auth_probe(name: str) -> None:
 def test_list_accessible_accounts_signature_is_stable() -> None:
     """Argument shape stays ``(credentials: GoogleAdsCredentials) ->
     list[dict[str, Any]]`` so consumers don't break on the move.
+
+    The one positional parameter is pinned; anything added later must be
+    keyword-only with a default (``oauth_credentials``, #821), so every
+    existing call keeps working.
     """
     from mureo.google_ads import list_accessible_accounts
 
     sig = inspect.signature(list_accessible_accounts)
     params = list(sig.parameters.values())
-    assert len(params) == 1
     assert params[0].name == "credentials"
+    assert params[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    extra = params[1:]
+    assert [p.name for p in extra] == ["oauth_credentials"]
+    assert all(p.kind is inspect.Parameter.KEYWORD_ONLY for p in extra)
+    assert all(p.default is None for p in extra)
     assert inspect.iscoroutinefunction(list_accessible_accounts)
 
 
@@ -335,3 +343,48 @@ async def test_resolves_name_for_account_under_separate_mcc() -> None:
         "a client must be constructed with the separately-linked MCC "
         "as its own login_customer_id"
     )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_accessible_accounts_builds_client_without_developer_token() -> None:
+    """#751: the account probe runs on the OAuth client alone.
+
+    Google stopped issuing developer tokens on 2026-09-09, so a
+    credential loaded from a file that never had one carries ``None`` —
+    which is passed straight through. The API version is pinned so the
+    services the probe calls stay on the version whose types mureo
+    imports.
+    """
+    from mureo.auth import GoogleAdsCredentials
+    from mureo.google_ads import list_accessible_accounts
+    from mureo.google_ads._api_version import GOOGLE_ADS_API_VERSION
+
+    creds = GoogleAdsCredentials(
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+    )
+
+    captured: list[dict[str, Any]] = []
+    empty_response = MagicMock()
+    empty_response.resource_names = []
+
+    def _client_factory(**kwargs: Any) -> MagicMock:
+        captured.append(kwargs)
+        client = MagicMock()
+        customer_service = MagicMock()
+        customer_service.list_accessible_customers.return_value = empty_response
+        client.get_service.return_value = customer_service
+        return client
+
+    with patch(
+        "google.ads.googleads.client.GoogleAdsClient",
+        side_effect=_client_factory,
+    ):
+        accounts = await list_accessible_accounts(creds)
+
+    assert accounts == []
+    assert captured, "a GoogleAdsClient must have been constructed"
+    assert captured[0]["developer_token"] is None
+    assert captured[0]["version"] == GOOGLE_ADS_API_VERSION

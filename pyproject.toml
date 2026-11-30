@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mureo"
-version = "0.11.0"
+version = "0.49.1"
 description = "Your local-first AI ad ops crew. Works with Claude Code, Cursor, Codex & Gemini."
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -23,10 +23,9 @@ classifiers = [
 ]
 
 dependencies = [
-    "google-ads>=28.0,<30",
+    "google-ads>=32.0,<33",
     "google-auth>=2.28,<3",
     "google-auth-oauthlib>=1.2,<2",
-    "facebook-business>=20.0,<22",
     "httpx>=0.27,<1",
     "beautifulsoup4>=4.12,<5",
     "lxml>=6.1,<7",
@@ -34,7 +33,9 @@ dependencies = [
     "typer>=0.12,<1",
     "rich>=13.0,<14",
     "simple-term-menu>=1.6,<2",
-    "mcp>=1.0,<2",
+    # 1.8.0 is the first release that ships mcp.client.streamable_http, which
+    # mureo.learning.federation imports at module level.
+    "mcp>=1.8.0,<2",
     # jsonschema validates every built-in tool's inputSchema at the MCP
     # dispatch boundary (mureo.mcp.server._validate_tool_input) so declared
     # bounds like budget/bid `minimum` are enforced server-side before a
@@ -56,6 +57,20 @@ dependencies = [
     # pins a package BELOW what is installed is never mis-reported as an
     # available update. Ubiquitous, tiny, pure-Python; pinned <26 for room.
     "packaging>=23.0,<26",
+    # certifi 2026.10.19 drops the compromised emSign ECC Root CA - G3
+    # (eMudhra incident, 2026-10). httpx verifies every REST platform call
+    # with certifi; the floor makes `mureo upgrade` pull the fixed bundle
+    # onto installs that predate it (pip leaves a satisfied dep alone).
+    "certifi>=2026.10.19",
+    # grpcio ships its own roots.pem (the OS store is never consulted);
+    # 1.84.1 is the first release without the compromised root. google-ads
+    # already requires grpcio>=1.59.0,<2.0.0, so this only raises the floor.
+    "grpcio>=1.84.1,<2",
+    # zoneinfo reads the operating system's time zone database, and Windows
+    # ships none. mureo.chatgpt_ads resolves a reporting period in the ad
+    # account's IANA zone; without this package every zone lookup fails there
+    # and the period silently falls back to UTC days.
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -79,7 +94,8 @@ dev = [
     "pytest-cov>=4.1,<7",
     "pytest-mock>=3.12,<4",
     "black>=23.12,<25",
-    "ruff>=0.3,<1",
+    # 0.12.0 is the first release where PLC0415 is stable (no --preview).
+    "ruff>=0.12.0,<1",
     "mypy>=1.8,<2",
 ]
 
@@ -114,7 +130,13 @@ line-length = 88
 target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "N", "W", "UP", "B", "A", "SIM", "TCH"]
+# BLE (flake8-blind-except) flags `except Exception` / `except BaseException`.
+# A broad except stays where a wider set of exceptions is genuinely possible
+# (platform clients, plugin isolation, best-effort hints), and then it names
+# why on the line: `# noqa: BLE001 — <reason>`. Where the failing call and its
+# exception types are known, the except is narrowed instead. No path is
+# excused, tests/ included (tests/test_ble001_reasons.py, #865).
+select = ["E", "F", "I", "N", "W", "UP", "B", "A", "SIM", "TCH", "PLC0415", "BLE"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
@@ -126,12 +148,11 @@ known-first-party = ["mureo"]
 # file. Anything not listed here is enforced in tests exactly as in mureo/.
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = [
-    # N802 (function name should be lowercase) assumes an ASCII, case-bearing
-    # identifier. Test names here deliberately spell out the behaviour under
-    # test in Japanese (`test_コンストラクタ_customer_idからハイフン除去`) or quote a
-    # platform constant verbatim (`test_GoogleAdsException`, `test_PAUSED`,
-    # `test_RESOURCE_NOT_FOUND`). Neither has a lowercase form; renaming ~400
-    # of them would destroy the one thing a test name is for.
+    # N802 (function name should be lowercase) fires on test names that
+    # quote a platform constant verbatim (`test_GoogleAdsException`,
+    # `test_PAUSED`, `test_RESOURCE_NOT_FOUND`). Lowercasing them would hide
+    # the very constant the test is about. (Test names are English-only;
+    # scripts/check_english_only.py enforces that, #818.)
     "N802",
     # N806 (non-lowercase variable in a function) fires on the name bound by
     # `with patch("...") as MockClient:`. That name IS the class stand-in the
@@ -152,6 +173,13 @@ known-first-party = ["mureo"]
     "TC001",
     "TC002",
     "TC003",
+    # PLC0415 (import outside the module's top level) guards library code
+    # against imports hidden in function bodies. Tests import inside test
+    # bodies on purpose: patch first and then import the module under test,
+    # skip when an optional dependency is absent, or load a module fresh to
+    # check what its import does. Hoisting those would defeat the test.
+    # No path under mureo/ is excused (tests/test_plc0415_reasons.py).
+    "PLC0415",
 ]
 
 [tool.pytest.ini_options]

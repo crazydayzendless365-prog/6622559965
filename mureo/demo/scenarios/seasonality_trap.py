@@ -16,8 +16,9 @@ The "wow" the demo is designed to deliver: mureo identifies that
 Meta-only CPA spiked while Google CPA stayed flat — a tracking-break
 signature, not a bidding problem. It also surfaces a hidden winner
 ("Sample Box - Free Shipping") whose pre-Day-22 results were the
-strongest in the account, and a Google Ads search term
-"敏感肌 化粧水 おすすめ" with CVR ~3.5x the surrounding ad group.
+strongest in the account, and a Japanese Google Ads search term
+("sensitive skin / toner / recommended", the first non-brand entry in
+``_GADS_SEARCH_TERMS``) with CVR ~3.5x the surrounding ad group.
 
 All numbers are deterministic — re-running ``mureo demo init`` on the
 same scenario produces an identical bundle.
@@ -26,10 +27,19 @@ same scenario produces an identical bundle.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING
 
-from mureo.demo.scenarios._base import Scenario, campaign_id
+from mureo.demo.scenarios._base import (
+    GoogleCampaignSpec,
+    Scenario,
+    action_iso,
+    build_google_ad_groups_rows,
+    build_google_keywords_rows,
+    build_google_search_terms_rows,
+    campaign_id,
+    date_for_day,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -67,16 +77,6 @@ _ACTION_PAUSE_AWARENESS_DAY = 35  # Awareness Carousel paused
 _ACTION_PAUSE_LEAD_FORM_DAY = 50  # Lead Form paused
 
 
-def _days_iso() -> list[str]:
-    return [
-        (_END_DATE - timedelta(days=_DAYS - 1 - i)).isoformat() for i in range(_DAYS)
-    ]
-
-
-def _date_for_day(d: int) -> date:
-    return _END_DATE - timedelta(days=_DAYS - 1 - d)
-
-
 # ---------------------------------------------------------------------------
 # Google Ads — stable throughout the period
 # ---------------------------------------------------------------------------
@@ -87,10 +87,10 @@ def _date_for_day(d: int) -> date:
 
 _GADS_CAMPAIGNS = (
     # name, daily_impr, ctr, cpc_jpy, cvr
-    ("Brand - Exact", 600, 0.22, 60.0, 0.12),
-    ("Generic - Sensitive Skin", 5000, 0.04, 150.0, 0.05),
-    ("Generic - Discovery", 8000, 0.025, 175.0, 0.030),
-    ("Retargeting - Search", 1500, 0.08, 225.0, 0.14),
+    GoogleCampaignSpec("Brand - Exact", 600, 0.22, 60.0, 0.12),
+    GoogleCampaignSpec("Generic - Sensitive Skin", 5000, 0.04, 150.0, 0.05),
+    GoogleCampaignSpec("Generic - Discovery", 8000, 0.025, 175.0, 0.030),
+    GoogleCampaignSpec("Retargeting - Search", 1500, 0.08, 225.0, 0.14),
 )
 
 # Each ad group: (parent_campaign, ad_group_name, share_of_campaign)
@@ -104,8 +104,9 @@ _GADS_AD_GROUPS = (
 )
 
 # Search terms — aggregated, no daily breakdown. Includes the HIDDEN
-# WINNER ("敏感肌 化粧水 おすすめ"): CVR ~11% in an ad group whose
-# average is ~5%, a 2x outlier worth promoting to its own campaign.
+# WINNER ("sensitive skin / toner / recommended", the first non-brand
+# row): CVR ~11% in an ad group whose average is ~5%, a 2x outlier worth
+# promoting to its own campaign.
 _GADS_SEARCH_TERMS = (
     # search_term, campaign, ad_group, impressions, clicks, cost_jpy, conversions
     ("flavorbox", "Brand - Exact", "Brand - Exact", 32000, 7040, 422400, 985),
@@ -312,74 +313,13 @@ def _build_google_campaigns_rows() -> list[list[object]]:
     rows: list[list[object]] = [
         ["day", "campaign", "impressions", "clicks", "cost", "conversions"]
     ]
-    days = _days_iso()
-    for name, base_impr, ctr, cpc, cvr in _GADS_CAMPAIGNS:
-        for d in days:
-            clicks = int(round(base_impr * ctr))
-            cost = round(clicks * cpc, 2)
-            conv = round(clicks * cvr, 2)
-            rows.append([d, name, base_impr, clicks, cost, conv])
-    return rows
-
-
-def _build_google_ad_groups_rows() -> list[list[object]]:
-    rows: list[list[object]] = [
-        [
-            "day",
-            "campaign",
-            "ad_group",
-            "impressions",
-            "clicks",
-            "cost",
-            "conversions",
-        ]
-    ]
-    by_campaign = {c[0]: c for c in _GADS_CAMPAIGNS}
-    days = _days_iso()
-    for camp_name, ag_name, share in _GADS_AD_GROUPS:
-        _, base_impr, ctr, cpc, cvr = by_campaign[camp_name]
-        for d in days:
-            impr = int(round(base_impr * share))
-            clicks = int(round(impr * ctr))
-            cost = round(clicks * cpc, 2)
-            conv = round(clicks * cvr, 2)
-            rows.append([d, camp_name, ag_name, impr, clicks, cost, conv])
-    return rows
-
-
-def _build_google_search_terms_rows() -> list[list[object]]:
-    rows: list[list[object]] = [
-        [
-            "search_term",
-            "campaign",
-            "ad_group",
-            "impressions",
-            "clicks",
-            "cost",
-            "conversions",
-        ]
-    ]
-    for term, camp, ag, impr, clicks, cost, conv in _GADS_SEARCH_TERMS:
-        rows.append([term, camp, ag, impr, clicks, cost, conv])
-    return rows
-
-
-def _build_google_keywords_rows() -> list[list[object]]:
-    rows: list[list[object]] = [
-        [
-            "keyword",
-            "match_type",
-            "quality_score",
-            "campaign",
-            "ad_group",
-            "impressions",
-            "clicks",
-            "cost",
-            "conversions",
-        ]
-    ]
-    for kw, mt, qs, camp, ag, impr, clicks, cost, conv in _GADS_KEYWORDS:
-        rows.append([kw, mt, qs, camp, ag, impr, clicks, cost, conv])
+    for c in _GADS_CAMPAIGNS:
+        for d in range(_DAYS):
+            day_iso = date_for_day(d, end_date=_END_DATE, days=_DAYS).isoformat()
+            clicks = int(round(c.daily_impr * c.ctr))
+            cost = round(clicks * c.cpc, 2)
+            conv = round(clicks * c.cvr, 2)
+            rows.append([day_iso, c.name, c.daily_impr, clicks, cost, conv])
     return rows
 
 
@@ -527,7 +467,7 @@ def _build_meta_ads_rows() -> list[list[object]]:
     for d in range(_DAYS):
         phase = _phase_for_day(d)
         pf = _pixel_factor(d)
-        date_iso = _date_for_day(d).isoformat()
+        date_iso = date_for_day(d, end_date=_END_DATE, days=_DAYS).isoformat()
         for ad in _META_ADS:
             spend = ad.spend[phase]
             if spend == 0:
@@ -630,15 +570,6 @@ _META_ADS_STATE_CAMPAIGNS = (
 )
 
 
-def _action_iso(day: int, hour: int = 10, minute: int = 0) -> str:
-    """Build a ``YYYY-MM-DDTHH:MM:SS+09:00`` timestamp for ``day``."""
-    d = _date_for_day(day)
-    dt = datetime(
-        d.year, d.month, d.day, hour, minute, tzinfo=timezone(timedelta(hours=9))
-    )
-    return dt.isoformat(timespec="seconds")
-
-
 # Derive each action's metrics from the same row arithmetic the
 # bundle uses. ``end_day_inclusive`` is the day BEFORE the action so
 # the snapshot reflects what the manager was looking at when they
@@ -650,7 +581,9 @@ _a3_meta_cpa, _a3_meta_rpd = _meta_metrics_window(_ACTION_PAUSE_LEAD_FORM_DAY - 
 
 _ACTION_LOG = (
     {
-        "timestamp": _action_iso(_ACTION_BUDGET_BUMP_DAY, 10, 0),
+        "timestamp": action_iso(
+            _ACTION_BUDGET_BUMP_DAY, 10, 0, end_date=_END_DATE, days=_DAYS
+        ),
         "action": (
             "Increased Meta total budget by +40% across all Awareness "
             "and Conversion ads"
@@ -666,10 +599,14 @@ _ACTION_LOG = (
             "meta_results_per_day": _a1_meta_rpd,
             "google_cpa": _GOOGLE_CPA_BASELINE,
         },
-        "observation_due": _date_for_day(_ACTION_BUDGET_BUMP_DAY + 9).isoformat(),
+        "observation_due": date_for_day(
+            _ACTION_BUDGET_BUMP_DAY + 9, end_date=_END_DATE, days=_DAYS
+        ).isoformat(),
     },
     {
-        "timestamp": _action_iso(_ACTION_PAUSE_AWARENESS_DAY, 14, 30),
+        "timestamp": action_iso(
+            _ACTION_PAUSE_AWARENESS_DAY, 14, 30, end_date=_END_DATE, days=_DAYS
+        ),
         "action": "Paused Awareness - Carousel campaign",
         "platform": "meta_ads",
         "campaign_id": campaign_id("Awareness - Carousel"),
@@ -683,10 +620,14 @@ _ACTION_LOG = (
             "meta_results_per_day": _a2_meta_rpd,
             "google_cpa": _GOOGLE_CPA_BASELINE,
         },
-        "observation_due": _date_for_day(_ACTION_PAUSE_AWARENESS_DAY + 14).isoformat(),
+        "observation_due": date_for_day(
+            _ACTION_PAUSE_AWARENESS_DAY + 14, end_date=_END_DATE, days=_DAYS
+        ).isoformat(),
     },
     {
-        "timestamp": _action_iso(_ACTION_PAUSE_LEAD_FORM_DAY, 11, 0),
+        "timestamp": action_iso(
+            _ACTION_PAUSE_LEAD_FORM_DAY, 11, 0, end_date=_END_DATE, days=_DAYS
+        ),
         "action": "Paused Lead Form - Waitlist campaign",
         "platform": "meta_ads",
         "campaign_id": campaign_id("Lead Form - Waitlist"),
@@ -700,7 +641,9 @@ _ACTION_LOG = (
             "meta_results_per_day": _a3_meta_rpd,
             "google_cpa": _GOOGLE_CPA_BASELINE,
         },
-        "observation_due": _date_for_day(_ACTION_PAUSE_LEAD_FORM_DAY + 14).isoformat(),
+        "observation_due": date_for_day(
+            _ACTION_PAUSE_LEAD_FORM_DAY + 14, end_date=_END_DATE, days=_DAYS
+        ).isoformat(),
     },
 )
 
@@ -775,9 +718,11 @@ _STRATEGY_MD = """# STRATEGY — FlavorBox (demo: Seasonality Trap)
 
 _SHEET_ROWS: Mapping[str, Sequence[Sequence[object]]] = {
     "campaigns": _build_google_campaigns_rows(),
-    "ad_groups": _build_google_ad_groups_rows(),
-    "search_terms": _build_google_search_terms_rows(),
-    "keywords": _build_google_keywords_rows(),
+    "ad_groups": build_google_ad_groups_rows(
+        _GADS_CAMPAIGNS, _GADS_AD_GROUPS, end_date=_END_DATE, days=_DAYS
+    ),
+    "search_terms": build_google_search_terms_rows(_GADS_SEARCH_TERMS),
+    "keywords": build_google_keywords_rows(_GADS_KEYWORDS),
     "meta_ads": _build_meta_ads_rows(),
 }
 

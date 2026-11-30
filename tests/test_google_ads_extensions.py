@@ -6,6 +6,7 @@ Mocks _search / _get_service / _client to eliminate any external API calls.
 
 from __future__ import annotations
 
+import logging
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -550,7 +551,7 @@ class TestGetBidAdjustments:
         ``google_ads_bid_adjustments_get`` promises "DEVICE" (#588).
         """
         from google.ads.googleads import util
-        from google.ads.googleads.v23.services.types.google_ads_service import (
+        from google.ads.googleads.v25.services.types.google_ads_service import (
             GoogleAdsRow,
         )
 
@@ -655,7 +656,7 @@ class TestListChangeHistory:
         Asserting against the vendored proto rather than a hardcoded list, so
         the check keeps working when the query gains a field.
         """
-        from google.ads.googleads.v23.resources.types.change_event import (
+        from google.ads.googleads.v25.resources.types.change_event import (
             ChangeEvent,
         )
 
@@ -671,6 +672,44 @@ class TestListChangeHistory:
             f"that the proto does not declare — the API will reject this query. "
             f"Check the spelling against the vendored SDK."
         )
+
+
+@pytest.mark.unit
+class TestGetAccountTimeZone:
+    """``change_event`` times are account-local; this names the account's zone."""
+
+    @pytest.fixture()
+    def client(self) -> _MockExtensionsClient:
+        return _MockExtensionsClient()
+
+    @pytest.mark.asyncio
+    async def test_returns_the_zone_name(self, client: _MockExtensionsClient) -> None:
+        row = MagicMock()
+        row.customer.time_zone = "Asia/Tokyo"
+        client._search = AsyncMock(return_value=[row])
+
+        assert await client.get_account_time_zone() == "Asia/Tokyo"
+        query = client._search.await_args.args[0]
+        assert "customer.time_zone" in query
+        assert "FROM customer" in query
+
+    @pytest.mark.asyncio
+    async def test_no_row_is_none(self, client: _MockExtensionsClient) -> None:
+        client._search = AsyncMock(return_value=[])
+        assert await client.get_account_time_zone() is None
+
+    @pytest.mark.asyncio
+    async def test_an_empty_value_is_none(self, client: _MockExtensionsClient) -> None:
+        row = MagicMock()
+        row.customer.time_zone = ""
+        client._search = AsyncMock(return_value=[row])
+        assert await client.get_account_time_zone() is None
+
+    @pytest.mark.asyncio
+    async def test_an_api_error_propagates(self, client: _MockExtensionsClient) -> None:
+        client._search = AsyncMock(side_effect=RuntimeError("quota"))
+        with pytest.raises(RuntimeError, match="quota"):
+            await client.get_account_time_zone()
 
 
 # ---------------------------------------------------------------------------
@@ -750,7 +789,7 @@ class TestListScheduleTargeting:
         (#588).
         """
         from google.ads.googleads import util
-        from google.ads.googleads.v23.services.types.google_ads_service import (
+        from google.ads.googleads.v25.services.types.google_ads_service import (
             GoogleAdsRow,
         )
 
@@ -834,9 +873,9 @@ class TestGetConversionPerformance:
 
     @pytest.mark.asyncio
     async def test_cost_query_failure_fallback(
-        self, client: _MockExtensionsClient
+        self, client: _MockExtensionsClient, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """When cost fetch fails, CPA is returned as 0."""
+        """When cost fetch fails, CPA is null (unknown), not 0 (#865)."""
         cv_row = MagicMock()
         cv_row.campaign.id = 1
         cv_row.campaign.name = "Campaign A"
@@ -852,15 +891,18 @@ class TestGetConversionPerformance:
                 [],  # LP
             ]
         )
-        result = await client.get_conversion_performance()
+        with caplog.at_level(logging.WARNING):
+            result = await client.get_conversion_performance()
         assert result["total_conversions"] == 3.0
-        assert result["actions"][0]["cost_per_conversion"] == 0
+        assert result["actions"][0]["cost_per_conversion"] is None
+        messages = [r.getMessage() for r in caplog.records]
+        assert "Failed to retrieve cost per campaign (RuntimeError)" in messages
 
     @pytest.mark.asyncio
     async def test_lp_query_failure_graceful(
-        self, client: _MockExtensionsClient
+        self, client: _MockExtensionsClient, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Returns normally even when per-LP CV fetch fails."""
+        """A failed per-LP CV read is null (unknown), not [] (#900)."""
         cv_row = MagicMock()
         cv_row.campaign.id = 1
         cv_row.campaign.name = "Campaign A"
@@ -880,9 +922,14 @@ class TestGetConversionPerformance:
                 RuntimeError("lp fail"),  # LP fetch failure
             ]
         )
-        result = await client.get_conversion_performance()
+        with caplog.at_level(logging.WARNING):
+            result = await client.get_conversion_performance()
         assert result["total_conversions"] == 2.0
-        assert result["landing_pages"] == []
+        assert "landing_pages" in result
+        assert result["landing_pages"] is None
+        messages = [r.getMessage() for r in caplog.records]
+        assert "Failed to retrieve CV by landing page (RuntimeError)" in messages
+        assert not any("lp fail" in m for m in messages)
 
     @pytest.mark.asyncio
     async def test_with_lp_data(self, client: _MockExtensionsClient) -> None:

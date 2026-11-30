@@ -19,7 +19,8 @@ Safety contract:
   the source as already reversed; a second call is refused.
 - Dispatch failures never write to ``action_log``. A raised exception
   propagates to the caller; an ``api_error_handler`` "API error: ..."
-  envelope is detected via ``is_error_result`` and returned with
+  envelope, or a policy-gate or exclusion-guardrail refusal of the
+  reversal, is detected via ``is_error_result`` and returned with
   ``status="error"``. Either way STATE.json stays consistent.
 - The appended rollback entry carries ``reversible_params=None`` so
   rollbacks of rollbacks do not chain by default.
@@ -39,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 from mureo.context.models import ActionLogEntry
 from mureo.context.state import append_action_log, read_state_file
 from mureo.core.clock import server_now_iso
+from mureo.core.tool_failure import is_error_result
 from mureo.rollback.models import RollbackStatus
 from mureo.rollback.planner import plan_rollback
 
@@ -129,11 +131,6 @@ async def execute_rollback(
         raise RollbackExecutionError(
             f"Rollback not supported for entry #{index}: {plan.notes}"
         )
-    # Lazy import: ``mureo.mcp`` imports the rollback package, so importing the
-    # helper at module load would risk a circular import. ``_helpers`` itself
-    # pulls in nothing from mureo, so this is safe and cheap here.
-    from mureo.mcp._helpers import is_error_result
-
     # Planner guarantees these are populated when status != NOT_SUPPORTED.
     # Use explicit raises (not `assert`) so the contract holds under `python -O`.
     if plan.operation is None or plan.params is None:
@@ -174,11 +171,11 @@ async def execute_rollback(
     finally:
         _rollback_dispatch_active.reset(token)
 
-    # ``api_error_handler`` turns an API-level failure into an "API error: ..."
-    # envelope instead of raising, so a dispatch that did *not* change platform
-    # state can still return here without an exception. Detect that envelope and
-    # refuse to record the rollback — otherwise STATE.json would gain a
-    # ``rollback_of`` marker (blocking any retry via the already-rolled-back
+    # An API-level failure comes back as an "API error: ..." envelope and a
+    # policy-gate or exclusion-guardrail refusal as text, neither raising, so a
+    # dispatch that did *not* change platform state can still return here. Detect
+    # those results and refuse to record the rollback — otherwise STATE.json gains
+    # a ``rollback_of`` marker (blocking any retry via the already-rolled-back
     # guard above) while the campaign keeps running at the un-reverted value.
     # Mirrors the native (native_reversal) and plugin (server) promotion paths,
     # which both skip ``action_log`` on ``is_error_result``.

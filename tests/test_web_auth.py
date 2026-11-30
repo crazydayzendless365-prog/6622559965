@@ -1,4 +1,4 @@
-"""Tests for mureo.cli.web_auth — the browser-based OAuth wizard.
+"""Tests for mureo.web.auth_wizard — the browser-based OAuth wizard.
 
 The wizard is spawned per-platform by ``mureo.web.oauth_bridge`` on
 behalf of the ``mureo configure`` UI: the user walks through secret-
@@ -12,24 +12,36 @@ the network.
 
 from __future__ import annotations
 
+import http.client
+import io
+import logging
+import socket
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mureo.cli.web_auth import (  # noqa: I001
+from mureo.core.ga4_adc import ADC_SUFFIX
+from mureo.meta_ads._api_version import OAUTH_DIALOG_URL
+from mureo.web._helpers import SOCKET_READ_TIMEOUT_SECONDS
+from mureo.web.auth_wizard import (  # noqa: I001
     WebAuthWizard,
     WizardSession,
+    _WizardHandler,
     render_google_account_picker,
     render_google_secrets_form,
     render_meta_account_picker,
     render_meta_secrets_form,
 )
+from tests.test_mcp_exception_text_routing import _platform_shaped
+from tests.test_platform_exception_logs import _assert_class_name_only
 
 if TYPE_CHECKING:
     from http.client import HTTPResponse
@@ -74,13 +86,25 @@ class TestRenderGoogleSecretsForm:
         assert 'name="csrf_token"' in html
         assert "TOKEN_123" in html
 
-    def test_has_three_required_secret_fields(self) -> None:
+    def test_has_three_secret_fields(self) -> None:
         session = WizardSession()
         html = render_google_secrets_form(session)
         for field in ("developer_token", "client_id", "client_secret"):
             assert f'name="{field}"' in html
         # client_secret should be type=password to avoid over-the-shoulder leak.
         assert 'type="password"' in html
+
+    def test_developer_token_field_is_not_required(self) -> None:
+        """#751: Google stopped issuing developer tokens on 2026-09-09, so
+        the browser must not block the submit on an empty field."""
+        html = render_google_secrets_form(WizardSession())
+        dev_token_input = next(
+            line for line in html.splitlines() if 'id="developer_token"' in line
+        )
+        assert "required" not in dev_token_input
+        for field in ("client_id", "client_secret"):
+            line = next(ln for ln in html.splitlines() if f'id="{field}"' in ln)
+            assert "required" in line
 
     def test_posts_to_submit_endpoint(self) -> None:
         html = render_google_secrets_form(WizardSession())
@@ -93,7 +117,17 @@ class TestRenderGoogleSecretsForm:
         html = render_google_secrets_form(WizardSession())
         # Full path (not host-only substring) — precise + CodeQL-clean.
         assert "https://console.cloud.google.com/apis/credentials" in html
-        assert "https://ads.google.com/aw/apicenter" in html
+        assert (
+            "https://console.cloud.google.com/apis/api/googleads.googleapis.com/overview"
+            in html
+        )
+
+    def test_no_link_to_the_retired_google_ads_api_center(self) -> None:
+        """#751: the API Center no longer issues developer tokens, so the
+        wizard must not send anyone there — in either locale."""
+        for locale in ("en", "ja"):
+            html = render_google_secrets_form(WizardSession(locale=locale))
+            assert "apicenter" not in html
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +135,7 @@ class TestRenderGoogleSecretsForm:
 # ---------------------------------------------------------------------------
 
 
+# Own fixture and helpers: this is WebAuthWizard (HTML forms), not ConfigureWizard.
 @pytest.fixture
 def wizard(tmp_path: Path) -> Any:
     """Launch a real WebAuthWizard server on a random port for each test."""
@@ -122,6 +157,29 @@ def _url(wiz: Any, path: str) -> str:
 
 def _fetch(wiz: Any, path: str) -> HTTPResponse:
     return urllib.request.urlopen(_url(wiz, path), timeout=2.0)
+
+
+_ADS_SCOPE = "https://www.googleapis.com/auth/adwords"
+_GA4_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
+
+
+def _prime_google_callback(wiz: Any) -> None:
+    """A session that has just been sent to Google's consent screen."""
+    wiz.session.google_flow = MagicMock()
+    wiz.session.google_developer_token = None
+    wiz.session.google_client_id = "123456789012-abc.apps.googleusercontent.com"
+    wiz.session.google_client_secret = "SECRET-xyz"
+    wiz.session.google_oauth_state = "state-xyz"
+
+
+def _open_no_redirect(wiz: Any, target: str | urllib.request.Request) -> None:
+    """Open ``target`` and expect the wizard's 302."""
+    if isinstance(target, str):
+        target = _url(wiz, target)
+    opener = urllib.request.build_opener(_NoRedirect())
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        opener.open(target, timeout=2.0)
+    assert exc_info.value.code == 302
 
 
 class TestGoogleAdsFormRoute:
@@ -214,10 +272,10 @@ class TestGoogleAdsSubmitRoute:
 
         with (
             patch(
-                "mureo.cli.web_auth.build_google_flow", return_value=fake_flow
+                "mureo.web.auth_wizard.build_google_flow", return_value=fake_flow
             ) as mock_build,
             patch(
-                "mureo.cli.web_auth.google_auth_url",
+                "mureo.web.auth_wizard.google_auth_url",
                 return_value=(
                     "https://accounts.google.com/o/oauth2/auth?fake=1",
                     "state-xyz",
@@ -254,6 +312,61 @@ class TestGoogleAdsSubmitRoute:
         assert kwargs["redirect_uri"] == (
             f"http://localhost:{wizard.port}/google-ads/callback"
         )
+
+    def test_empty_developer_token_still_proceeds(self, wizard: Any) -> None:
+        """#751: the developer token is optional — an empty field must
+        reach Google's sign-in, not a validation error."""
+        fake_flow = MagicMock()
+
+        with (
+            patch("mureo.web.auth_wizard.build_google_flow", return_value=fake_flow),
+            patch(
+                "mureo.web.auth_wizard.google_auth_url",
+                return_value=(
+                    "https://accounts.google.com/o/oauth2/auth?fake=1",
+                    "state-xyz",
+                ),
+            ),
+        ):
+            data = urllib.parse.urlencode(
+                {
+                    "csrf_token": wizard.session.csrf_token,
+                    "developer_token": "",
+                    "client_id": "CID-abc",
+                    "client_secret": "SECRET-xyz",
+                }
+            ).encode()
+            req = urllib.request.Request(
+                _url(wizard, "/google-ads/submit"), data=data, method="POST"
+            )
+            opener = urllib.request.build_opener(_NoRedirect())
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                opener.open(req, timeout=2.0)
+
+            assert exc_info.value.code == 302
+
+        assert wizard.session.google_developer_token is None
+        assert wizard.session.google_client_id == "CID-abc"
+
+    def test_missing_client_id_returns_400(self, wizard: Any) -> None:
+        """The OAuth pair stays mandatory — and the message says so."""
+        data = urllib.parse.urlencode(
+            {
+                "csrf_token": wizard.session.csrf_token,
+                "developer_token": "DT-123",
+                "client_id": "",
+                "client_secret": "SECRET-xyz",
+            }
+        ).encode()
+        req = urllib.request.Request(
+            _url(wizard, "/google-ads/submit"), data=data, method="POST"
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=2.0)
+
+        assert exc_info.value.code == 400
+        body = exc_info.value.read().decode("utf-8")
+        assert "Client ID and Client Secret are required." in body
 
 
 class TestGoogleAdsCallbackRoute:
@@ -303,14 +416,14 @@ class TestGoogleAdsCallbackRoute:
 
         with (
             patch(
-                "mureo.cli.web_auth.exchange_google_code",
+                "mureo.web.auth_wizard.exchange_google_code",
                 return_value=OAuthResult(
                     refresh_token="REFRESH_TOKEN",
                     access_token="ACCESS_TOKEN",
                 ),
             ) as mock_exchange,
             patch(
-                "mureo.cli.web_auth.list_accessible_accounts",
+                "mureo.web.auth_wizard.list_accessible_accounts",
                 side_effect=_fake_list,
             ),
         ):
@@ -360,14 +473,14 @@ class TestGoogleAdsCallbackRoute:
 
         with (
             patch(
-                "mureo.cli.web_auth.exchange_google_code",
+                "mureo.web.auth_wizard.exchange_google_code",
                 return_value=OAuthResult(
                     refresh_token="REFRESH_TOKEN",
                     access_token="ACCESS_TOKEN",
                 ),
             ),
             patch(
-                "mureo.cli.web_auth.list_accessible_accounts",
+                "mureo.web.auth_wizard.list_accessible_accounts",
                 side_effect=_fake_list,
             ),
         ):
@@ -395,6 +508,100 @@ class TestGoogleAdsCallbackRoute:
         assert g["login_customer_id"] is None
         # Session cleared on the fallback path (no picker to reach).
         assert wizard.session.google_developer_token is None
+
+    @pytest.mark.parametrize(
+        ("granted", "ga4_written"),
+        [((_ADS_SCOPE, _GA4_SCOPE), True), ((_ADS_SCOPE,), False)],
+    )
+    def test_callback_passes_the_granted_scopes_to_the_save(
+        self,
+        wizard: Any,
+        tmp_path: Path,
+        granted: tuple[str, ...],
+        ga4_written: bool,
+    ) -> None:
+        """The GA4 section is derived from the authorization only when
+        Google granted analytics.readonly with it."""
+        _prime_google_callback(wizard)
+
+        from mureo.auth_setup import OAuthResult
+
+        async def _no_accounts(_creds: Any) -> list[dict[str, Any]]:
+            return []
+
+        with (
+            patch(
+                "mureo.web.auth_wizard.exchange_google_code",
+                return_value=OAuthResult(
+                    refresh_token="REFRESH_TOKEN",
+                    access_token="ACCESS_TOKEN",
+                    granted_scopes=granted,
+                ),
+            ),
+            patch(
+                "mureo.web.auth_wizard.list_accessible_accounts",
+                side_effect=_no_accounts,
+            ),
+        ):
+            _open_no_redirect(
+                wizard, "/google-ads/callback?code=AUTH_CODE&state=state-xyz"
+            )
+
+        import json
+
+        creds_file = tmp_path / ".mureo" / "credentials.json"
+        data = json.loads(creds_file.read_text(encoding="utf-8"))
+        assert ("ga4" in data) is ga4_written
+        adc = tmp_path / ".mureo" / ("credentials" + ADC_SUFFIX)
+        assert adc.exists() is ga4_written
+        if ga4_written:
+            assert data["ga4"]["service_account_path"] == str(adc)
+
+    def test_picker_submit_uses_the_scopes_from_the_callback(
+        self, wizard: Any, tmp_path: Path
+    ) -> None:
+        """The account picker saves later, from the session; the scopes the
+        callback saw travel with it and are cleared with the secrets."""
+        _prime_google_callback(wizard)
+
+        from mureo.auth_setup import OAuthResult
+
+        async def _one_account(_creds: Any) -> list[dict[str, Any]]:
+            return [{"id": "1111111111", "name": "A", "parent_id": None}]
+
+        with (
+            patch(
+                "mureo.web.auth_wizard.exchange_google_code",
+                return_value=OAuthResult(
+                    refresh_token="REFRESH_TOKEN",
+                    access_token="ACCESS_TOKEN",
+                    granted_scopes=(_ADS_SCOPE, _GA4_SCOPE),
+                ),
+            ),
+            patch(
+                "mureo.web.auth_wizard.list_accessible_accounts",
+                side_effect=_one_account,
+            ),
+        ):
+            _open_no_redirect(
+                wizard, "/google-ads/callback?code=AUTH_CODE&state=state-xyz"
+            )
+        assert wizard.session.google_granted_scopes == (_ADS_SCOPE, _GA4_SCOPE)
+
+        data = urllib.parse.urlencode(
+            {"csrf_token": wizard.session.csrf_token, "account_id": "1111111111"}
+        ).encode()
+        req = urllib.request.Request(
+            _url(wizard, "/google-ads/select-account"), data=data, method="POST"
+        )
+        _open_no_redirect(wizard, req)
+
+        import json
+
+        creds_file = tmp_path / ".mureo" / "credentials.json"
+        saved = json.loads(creds_file.read_text(encoding="utf-8"))
+        assert saved["ga4"]["project_id"] == "123456789012"
+        assert wizard.session.google_granted_scopes == ()
 
     def test_user_declines_shows_friendly_error(self, wizard: Any) -> None:
         """Google redirects back with ``error=access_denied`` when the
@@ -429,6 +636,24 @@ class TestGoogleAdsCallbackRoute:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             _fetch(wizard, "/google-ads/callback?code=abc&state=attacker-state")
         assert exc_info.value.code == 403
+
+    def test_exchange_failure_logs_class_name_only(
+        self, wizard: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failed code exchange is logged by class, without a traceback (#865)."""
+        wizard.session.google_flow = MagicMock()
+        wizard.session.google_oauth_state = "state-xyz"
+        exc = _platform_shaped(RuntimeError)
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch("mureo.web.auth_wizard.exchange_google_code", side_effect=exc),
+            pytest.raises(urllib.error.HTTPError) as exc_info,
+        ):
+            _fetch(wizard, "/google-ads/callback?code=AUTH_CODE&state=state-xyz")
+
+        assert exc_info.value.code == 400
+        _assert_class_name_only(caplog, exc, logging.ERROR)
 
 
 class TestMetaAdsFormRoute:
@@ -508,7 +733,7 @@ class TestMetaAdsSubmitRoute:
         """Even if build_meta_auth_url is somehow subverted to return a
         non-Facebook URL, the handler refuses to emit a 302 to it."""
         with patch(
-            "mureo.cli.web_auth.build_meta_auth_url",
+            "mureo.web.auth_wizard.build_meta_auth_url",
             return_value="https://evil.example.com/oauth",
         ):
             data = urllib.parse.urlencode(
@@ -526,10 +751,10 @@ class TestMetaAdsSubmitRoute:
             assert exc_info.value.code == 500
 
     def test_valid_submit_redirects_to_facebook(self, wizard: Any) -> None:
-        fake_url = "https://www.facebook.com/v21.0/dialog/oauth?client_id=A"
+        fake_url = f"{OAUTH_DIALOG_URL}?client_id=A"
 
         with patch(
-            "mureo.cli.web_auth.build_meta_auth_url", return_value=fake_url
+            "mureo.web.auth_wizard.build_meta_auth_url", return_value=fake_url
         ) as mock_build:
             data = urllib.parse.urlencode(
                 {
@@ -623,11 +848,11 @@ class TestMetaAdsCallbackRoute:
 
         with (
             patch(
-                "mureo.cli.web_auth.exchange_meta_code",
+                "mureo.web.auth_wizard.exchange_meta_code",
                 side_effect=_fake_exchange,
             ) as mock_exchange,
             patch(
-                "mureo.cli.web_auth.list_meta_ad_accounts",
+                "mureo.web.auth_wizard.list_meta_ad_accounts",
                 side_effect=_fake_list,
             ),
         ):
@@ -674,11 +899,11 @@ class TestMetaAdsCallbackRoute:
 
         with (
             patch(
-                "mureo.cli.web_auth.exchange_meta_code",
+                "mureo.web.auth_wizard.exchange_meta_code",
                 side_effect=_fake_exchange,
             ),
             patch(
-                "mureo.cli.web_auth.list_meta_ad_accounts",
+                "mureo.web.auth_wizard.list_meta_ad_accounts",
                 side_effect=_fake_list,
             ),
         ):
@@ -706,9 +931,28 @@ class TestMetaAdsCallbackRoute:
         assert m.get("account_id") is None
         assert wizard.session.meta_app_id is None
 
+    def test_exchange_failure_logs_class_name_only(
+        self, wizard: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A failed code exchange is logged by class, without a traceback (#865)."""
+        wizard.session.meta_app_id = "APP-123"
+        wizard.session.meta_app_secret = "SECRET-abc"
+        wizard.session.meta_oauth_state = "state-xyz"
+        exc = _platform_shaped(RuntimeError)
+
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch("mureo.web.auth_wizard.exchange_meta_code", side_effect=exc),
+            pytest.raises(urllib.error.HTTPError) as exc_info,
+        ):
+            _fetch(wizard, "/meta-ads/callback?code=AUTH_CODE&state=state-xyz")
+
+        assert exc_info.value.code == 400
+        _assert_class_name_only(caplog, exc, logging.ERROR)
+
 
 class TestSecurityHardening:
-    """Regression tests for the P2-2 security review findings."""
+    """Security headers and hardening on the wizard's responses."""
 
     def test_response_has_full_security_headers(self, wizard: Any) -> None:
         resp = _fetch(wizard, "/google-ads")
@@ -829,6 +1073,56 @@ class TestSecurityHardening:
         assert _fetch(wizard, "/google-ads").status == 200
 
 
+class TestHostRejectionDrainsBody:
+    """#766 — a host-rejected POST must consume the request body first.
+
+    Answering 403 while the client is still writing its body makes
+    Windows abort the connection (``WinError 10053``) instead of
+    delivering the 4xx, which flaked ``test-windows``. Driven socketless
+    so the assertion is on the read position, not on platform timing.
+    """
+
+    BODY = b"csrf_token=T&client_id=CID&client_secret=SEC"
+
+    @staticmethod
+    def _handler(body: bytes) -> tuple[_WizardHandler, io.BytesIO, io.BytesIO]:
+        """Build a _WizardHandler over in-memory files, no socket."""
+        port = 8765
+        raw_headers = (
+            b"Host: attacker.example.com\r\n"
+            b"Content-Type: application/x-www-form-urlencoded\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n"
+        )
+        handler = _WizardHandler.__new__(_WizardHandler)
+        rfile = io.BytesIO(body)
+        wfile = io.BytesIO()
+        handler.rfile = rfile
+        handler.wfile = wfile
+        handler.headers = http.client.parse_headers(io.BytesIO(raw_headers))
+        handler.server = SimpleNamespace(  # type: ignore[assignment]
+            server_address=("127.0.0.1", port)
+        )
+        handler.path = "/google-ads/submit"
+        handler.command = "POST"
+        handler.requestline = "POST /google-ads/submit HTTP/1.1"
+        handler.request_version = "HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 54321)
+        return handler, rfile, wfile
+
+    def test_body_is_drained_before_the_403_is_written(self) -> None:
+        handler, rfile, wfile = self._handler(self.BODY)
+
+        handler.do_POST()
+
+        assert rfile.tell() == len(
+            self.BODY
+        ), "the request body was still unread when the 403 was written"
+        assert rfile.read() == b""
+        status_line = wfile.getvalue().split(b"\r\n", 1)[0]
+        assert status_line.startswith(b"HTTP/1.0 403 ")
+        assert b"Host header not allowed" in status_line
+
+
 class TestDoneRoute:
     def test_done_page_marks_completion(self, wizard: Any) -> None:
         """`/done` renders the terminal page and flips wizard.completed,
@@ -866,6 +1160,28 @@ class TestRenderGoogleAccountPicker:
         assert "Direct account" in html
         assert "Child of MCC" in html
 
+    def test_unnamed_account_renders_id_once(self) -> None:
+        """An account with ``name: None`` shows its id, not "None" (#746).
+
+        The lister stopped copying the id into ``name``, so the picker owns
+        the fallback: no dangling em dash, no literal ``None``, and the id
+        printed once rather than twice.
+        """
+        session = WizardSession()
+        accounts = [
+            {
+                "id": "1234567890",
+                "name": None,
+                "is_manager": False,
+                "parent_id": None,
+                "level": 0,
+                "status": "ENABLED",
+            }
+        ]
+        html = render_google_account_picker(session, accounts)
+        assert "None" not in html
+        assert "<code>1234567890</code></span>" in html
+
     def test_escapes_account_names(self) -> None:
         session = WizardSession()
         accounts = [
@@ -893,6 +1209,14 @@ class TestRenderMetaAccountPicker:
         assert 'action="/meta-ads/select-account"' in html
         assert "act_111" in html
         assert "Primary" in html
+
+    def test_unnamed_account_renders_id_once(self) -> None:
+        """Same fallback on the Meta picker: id alone, never "None" (#746)."""
+        session = WizardSession()
+        accounts = [{"id": "act_111", "name": None, "account_status": 1}]
+        html = render_meta_account_picker(session, accounts)
+        assert "None" not in html
+        assert "<code>act_111</code></span>" in html
 
 
 class TestGoogleAccountPickerRoute:
@@ -1158,6 +1482,68 @@ class TestUnknownRoute:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             _fetch(wizard, "/unknown-path")
         assert exc_info.value.code == 404
+
+
+# ---------------------------------------------------------------------------
+# #773 — socket-read timeout
+# ---------------------------------------------------------------------------
+
+#: How long the server may take to hang up on a stalled body. Generous
+#: next to the 0.5 s timeout the test patches in, but far below the 5 s
+#: the client itself waits — so an untimed-out server fails loudly.
+_STALL_CLOSE_DEADLINE = 2.0
+
+
+def _stalled_post(port: int, path: str) -> float:
+    """Announce a form body, never send it; return seconds until the close.
+
+    Fails rather than hangs if the server keeps the connection (and the
+    worker thread behind it) alive: the client's own 5 s timeout is the
+    backstop.
+    """
+    request = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Content-Type: application/x-www-form-urlencoded\r\n"
+        "Content-Length: 10\r\n"
+        "\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", port), timeout=5.0) as conn:
+        conn.sendall(request)
+        started = time.monotonic()
+        try:
+            leftover = conn.recv(1)
+        except TimeoutError as exc:
+            raise AssertionError(
+                "the server never closed the connection on a stalled body"
+            ) from exc
+        elapsed = time.monotonic() - started
+    assert leftover == b"", f"expected a closed connection, read {leftover!r}"
+    return elapsed
+
+
+class TestSocketReadTimeout:
+    """A POST whose body never arrives must not pin a worker thread."""
+
+    def test_handler_uses_the_shared_timeout(self) -> None:
+        assert _WizardHandler.timeout == SOCKET_READ_TIMEOUT_SECONDS
+
+    def test_stalled_body_is_closed_and_server_keeps_serving(
+        self, wizard: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Shorten the handler's OWN deadline. A class that sets none is
+        # the #773 regression itself, so the test refuses to supply the
+        # attribute under test — it asserts on it instead.
+        assert (
+            _WizardHandler.__dict__.get("timeout") is not None
+        ), "_WizardHandler sets no socket read timeout"
+        # ``/google-ads/submit`` rather than a 404 route: only the submit
+        # routes read a body, and the read is what stalls.
+        monkeypatch.setattr(_WizardHandler, "timeout", 0.5)
+        elapsed = _stalled_post(wizard.port, "/google-ads/submit")
+        assert elapsed < _STALL_CLOSE_DEADLINE
+        # The timeout costs one connection, not the server.
+        assert _fetch(wizard, "/google-ads").status == 200
 
 
 # ---------------------------------------------------------------------------

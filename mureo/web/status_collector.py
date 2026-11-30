@@ -20,8 +20,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from mureo.amazon_ads.manifest import is_stale, manifest_age_days, manifest_path_for
+from mureo.auth import _coerce_never_expires
+from mureo.cli.skill_status import detect_workflow_skills
 from mureo.core import clock
+from mureo.core.ga4_adc import ga4_section_usable
+from mureo.credential_guard import is_guard_entry
 from mureo.web._helpers import read_json_safe
+from mureo.web.codex_mcp import installed_codex_server_ids, read_codex_server_env
 from mureo.web.env_var_writer import allowed_env_var_names, get_env_var_target
 from mureo.web.host_paths import HostPaths, get_host_paths
 from mureo.web.setup_state import SetupParts
@@ -30,6 +36,7 @@ _HOST_DESKTOP = "claude-desktop"
 _HOST_CODEX = "codex"
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
     from pathlib import Path
 
 OFFICIAL_PROVIDER_IDS: tuple[str, ...] = (
@@ -71,6 +78,14 @@ AMAZON_REFRESH_TOKEN_WARN_DAYS = 335
 # module is a pure filesystem read and must not pull in the auth stack.
 META_ACCESS_TOKEN_WARN_DAYS = 53
 
+# Warn once a token with a KNOWN expiry has fewer than this many days left
+# (#726). Two weeks is deliberately more headroom than the 7-day automatic
+# exchange (``auth._TOKEN_EXPIRY_REFRESH_LEAD_DAYS``): the warning also has
+# to serve the install that CANNOT auto-extend — no app_id/app_secret stored
+# — where the fix is a human generating a new system-user token in Business
+# settings, and a week's notice for that is not a week's notice at all.
+META_ACCESS_TOKEN_EXPIRY_WARN_DAYS = 14
+
 
 @dataclass(frozen=True)
 class StatusSnapshot:
@@ -82,7 +97,6 @@ class StatusSnapshot:
     credentials_present: dict[str, bool]
     credentials_oauth: dict[str, bool]
     env_vars: dict[str, dict[str, Any]]
-    legacy_commands_present: bool
     # Per-platform: True ⇔ mcpServers.mureo.env.MUREO_DISABLE_<P> == "1"
     # (mureo-native tools for that platform are stepped aside so the
     # official MCP is the single source). Drives the dashboard toggle.
@@ -94,6 +108,16 @@ class StatusSnapshot:
     # ``home is None`` gate and relayed through here; defaults False so
     # standalone OSS and direct callers are unchanged.
     multi_account_auth: bool = False
+    # Built-in platforms a plugin credential provider stands in for, keyed
+    # by platform: ``{"provider_name", "display_name", "configured"}``.
+    # Computed by the handler from the plugin descriptors (it needs the
+    # session locale and the field scope); empty for direct callers.
+    plugin_platforms: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Names of the plugin credential providers the server has a descriptor
+    # for, sorted. The configure wizard offers a platform that a provider
+    # serves by itself only when that provider is listed. Computed by the
+    # handler from the plugin descriptors; empty for direct callers.
+    plugin_providers: list[str] = field(default_factory=list)
     # Audit #47: the Amazon tool manifest's freshness —
     # ``{"present": bool, "stale": bool, "age_days": float | None}``. The
     # manifest is a snapshot of a tool surface mureo does not own, so an old
@@ -111,12 +135,15 @@ class StatusSnapshot:
     # is never reported as expiring — older tokens have no fixed expiry.
     # Defaults to an empty dict so direct constructions keep working.
     amazon_token: dict[str, Any] = field(default_factory=dict)
-    # #579: the Meta access token's re-authentication clock —
-    # ``{"access_token_age_days": int | None, "access_token_expiring":
-    # bool}``. Only a token stored WITH ``app_id``/``app_secret`` can
-    # expire (see :func:`_detect_meta_token`), so the flag is False for a
-    # never-expiring system-user token however old it is. Defaults to an
-    # empty dict so direct constructions keep working.
+    # #579/#726: the Meta access token's two clocks —
+    # ``{"access_token_age_days", "access_token_expiring",
+    # "access_token_expires_at", "access_token_expires_in_days",
+    # "access_token_expiry_warning"}``. The first pair is the
+    # re-authentication nudge (only a token stored WITH
+    # ``app_id``/``app_secret`` can be exchanged, so the flag is False
+    # without them); the rest is the token's own expiry as Meta reported
+    # it, which needs no app pair. See :func:`_detect_meta_token`.
+    # Defaults to an empty dict so direct constructions keep working.
     meta_token: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -127,9 +154,10 @@ class StatusSnapshot:
             "credentials_present": dict(self.credentials_present),
             "credentials_oauth": dict(self.credentials_oauth),
             "env_vars": {k: dict(v) for k, v in self.env_vars.items()},
-            "legacy_commands_present": self.legacy_commands_present,
             "mureo_disable": dict(self.mureo_disable),
             "multi_account_auth": self.multi_account_auth,
+            "plugin_platforms": {k: dict(v) for k, v in self.plugin_platforms.items()},
+            "plugin_providers": list(self.plugin_providers),
             "amazon_manifest": dict(self.amazon_manifest),
             "amazon_token": dict(self.amazon_token),
             "meta_token": dict(self.meta_token),
@@ -146,8 +174,6 @@ def _detect_installed_providers(mcp_registry_path: Path) -> dict[str, bool]:
     A read-only parse is deterministic and race-safe for status display.
     """
     if mcp_registry_path.suffix == ".toml":
-        from mureo.web.codex_mcp import installed_codex_server_ids
-
         ids = installed_codex_server_ids(mcp_registry_path)
         installed = {pid: pid in ids for pid in OFFICIAL_PROVIDER_IDS}
         installed[MUREO_NATIVE_ID] = MUREO_NATIVE_ID in ids
@@ -174,8 +200,6 @@ def _detect_mureo_disable(mcp_registry_path: Path) -> dict[str, bool]:
     disabled (all ``False``) — never raises.
     """
     if mcp_registry_path.suffix == ".toml":
-        from mureo.web.codex_mcp import read_codex_server_env
-
         codex_env = read_codex_server_env(mcp_registry_path, MUREO_NATIVE_ID)
         return {
             p: codex_env.get("MUREO_DISABLE_" + p.upper()) == "1"
@@ -192,11 +216,14 @@ def _detect_mureo_disable(mcp_registry_path: Path) -> dict[str, bool]:
 def _detect_credentials_present(credentials_path: Path) -> dict[str, bool]:
     """Inspect credentials.json for presence of platform sections."""
     payload = read_json_safe(credentials_path)
-    sections = ("google_ads", "meta_ads", "ga4")
+    sections = ("google_ads", "meta_ads")
     out: dict[str, bool] = {}
     for section in sections:
         value = payload.get(section)
         out[section] = isinstance(value, dict) and bool(value)
+    # A half-written ga4 section reported as present would make the wizard
+    # skip the GA4 inputs and claim both values are saved.
+    out["ga4"] = ga4_section_usable(payload.get("ga4"))
     out["amazon_ads"] = _amazon_credentials_usable(payload.get("amazon_ads"))
     return out
 
@@ -234,12 +261,6 @@ def _detect_amazon_manifest(credentials_path: Path) -> dict[str, Any]:
     or timestamp-less manifest reports ``present`` with an unknown age, and an
     unknown age is never called stale.
     """
-    from mureo.amazon_ads.manifest import (
-        is_stale,
-        manifest_age_days,
-        manifest_path_for,
-    )
-
     path = manifest_path_for(credentials_path)
     present = path.exists()
     age = manifest_age_days(path) if present else None
@@ -291,16 +312,42 @@ def _detect_meta_token(credentials_path: Path) -> dict[str, Any]:
       than that on disk means the refresh is not happening — a browser
       OAuth that has not run in months, or an exchange Graph keeps
       rejecting. That is the state worth a nudge;
-    - a **Business Manager system-user token** never expires, and the
-      paste card deliberately stores it WITHOUT the app pair to keep it
-      off the refresh clock. It is still stamped with an obtained-at
-      date, so age alone would grow into a warning about a credential
-      that cannot go stale. The app pair — the same condition
-      ``_should_refresh`` short-circuits on — is what separates the two.
+    - a **Business Manager system-user token** may be stored without the
+      app pair, in which case mureo cannot exchange it at all. It is still
+      stamped with an obtained-at date, so age alone would grow into a
+      warning about a token no exchange is going to renew. The app pair —
+      the same condition ``_should_refresh`` short-circuits on — is what
+      separates the two.
 
     An absent or unparseable stamp reports an unknown age and never
     warns: a hand-entered token clears the stamp on purpose (#578), so
     "no stamp" means "off the clock", not "infinitely old".
+
+    **The second, independent signal (#726): the token's own expiry.** A
+    system-user token does not live forever — Business Manager mints it
+    with a 60-day life — so the paste route asks Graph ``debug_token``
+    when it dies and stores the answer as ``token_expires_at``. When that
+    date is present it yields ``access_token_expires_in_days`` (negative
+    once the token is dead) and, inside
+    :data:`META_ACCESS_TOKEN_EXPIRY_WARN_DAYS`,
+    ``access_token_expiry_warning``.
+
+    That warning deliberately does NOT require the app pair. The age
+    warning above means "an exchange that should have happened did not",
+    which is meaningless without an exchange to make; this one means "this
+    credential dies on Tuesday", which is worth saying loudest to exactly
+    the operator mureo cannot help automatically.
+
+    **And the third signal, which silences both (#740):
+    ``token_never_expires``.** Graph reports a permanent token as
+    ``expires_at: 0``, and the paste route records that verdict. A token
+    with no end date cannot be expiring, so ``access_token_expiring`` and
+    ``access_token_expiry_warning`` are both False whatever the age stamp
+    and the app pair say — the age clock is measuring a life that does not
+    run out, and ``mureo.auth._should_refresh`` is not going to exchange it
+    either. ``access_token_never_expires`` is reported instead, so the row
+    can state the fact once rather than nag about a countdown that does not
+    exist.
 
     Read-only and never raises, like every other detector here.
     """
@@ -309,11 +356,26 @@ def _detect_meta_token(credentials_path: Path) -> dict[str, Any]:
     section = section if isinstance(section, dict) else {}
     age = _refresh_token_age_days(section.get("token_obtained_at"))
     refreshable = bool(section.get("app_id")) and bool(section.get("app_secret"))
+    raw_expiry = section.get("token_expires_at")
+    days_left = _days_until(raw_expiry)
+    # Same boundary check the loader applies, from the same helper, so the
+    # dashboard and the refresh path cannot disagree about what counts as
+    # "permanent" (#740).
+    never_expires = _coerce_never_expires(section.get("token_never_expires"))
     return {
         "access_token_age_days": age,
-        "access_token_expiring": refreshable
+        "access_token_never_expires": never_expires,
+        "access_token_expiring": not never_expires
+        and refreshable
         and age is not None
         and age > META_ACCESS_TOKEN_WARN_DAYS,
+        # Echoed only when it parsed, so the UI never renders a date it
+        # could not interpret.
+        "access_token_expires_at": str(raw_expiry) if days_left is not None else None,
+        "access_token_expires_in_days": days_left,
+        "access_token_expiry_warning": not never_expires
+        and days_left is not None
+        and days_left < META_ACCESS_TOKEN_EXPIRY_WARN_DAYS,
     }
 
 
@@ -342,6 +404,32 @@ def _refresh_token_age_days(raw: Any) -> int | None:
     return max(0, int(delta.total_seconds() // 86_400))
 
 
+def _days_until(raw: Any) -> int | None:
+    """Whole days from now until ``raw`` (ISO 8601), or ``None``.
+
+    Same parsing tolerance as :func:`_refresh_token_age_days` — and the
+    same helper would do, but for the sign: an age clamps at zero because a
+    stamp in the future is clock skew, while a countdown that has run out is
+    a real and important state. A token that died a week ago reports ``-7``,
+    not ``0``; "expires in 0 days" would read as "today", which is the one
+    thing it is not.
+    """
+
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        expires = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if expires.tzinfo is None:
+        expires = expires.astimezone()
+    delta = expires - clock.server_now()
+    return int(delta.total_seconds() // 86_400)
+
+
 def _detect_credentials_oauth(credentials_path: Path) -> dict[str, bool]:
     """Report whether an OAuth refresh/access token has been saved.
 
@@ -360,46 +448,6 @@ def _detect_credentials_oauth(credentials_path: Path) -> dict[str, bool]:
     }
 
 
-def _detect_legacy_commands(commands_dir: Path) -> bool:
-    """Return True iff any known-legacy slash command file exists."""
-    from mureo.web.legacy_commands import detect_legacy_commands
-
-    return bool(detect_legacy_commands(commands_dir))
-
-
-def _shipped_skill_names() -> frozenset[str]:
-    """The skills this mureo would install (``mureo/_data/skills``)."""
-    from mureo.cli.setup_cmd import _get_data_path
-
-    try:
-        src = _get_data_path("skills")
-        return frozenset(
-            d.name for d in src.iterdir() if d.is_dir() and (d / "SKILL.md").exists()
-        )
-    except OSError:  # unreadable package data — cannot claim anything is installed
-        return frozenset()
-
-
-def _detect_workflow_skills(skills_dir: Path) -> bool:
-    """Return True iff every skill mureo ships is present in ``skills_dir``.
-
-    Detected, never recalled (#423). The old status came from a flag file that
-    only the configure UI's own actions wrote, so a ``mureo setup`` install read
-    ✗ while present, and a hand-deleted skill read ✓ while absent — the UI
-    asserting a component is there when it is not.
-
-    A *missing* skill reads as not-installed rather than partially-installed:
-    the remedy is the same either way (re-run the install, which overwrites),
-    and a half-installed set reported as ✓ is how an operator ends up without
-    the workflow they think they have. Staleness (installed, but from an older
-    mureo) is version drift and belongs to the upgrade action, not here.
-    """
-    expected = _shipped_skill_names()
-    if not expected:
-        return False
-    return all((skills_dir / name / "SKILL.md").exists() for name in expected)
-
-
 def _detect_auth_hook(host: str, settings_path: Path) -> bool:
     """Return True iff mureo's credential-guard PreToolUse hook is installed.
 
@@ -416,14 +464,12 @@ def _detect_auth_hook(host: str, settings_path: Path) -> bool:
     does — silently read the operator's real ``~/.codex`` instead.)
 
     Claude Desktop has no ``PreToolUse`` surface, so the installer no-ops there
-    and this is always False. A guard stranded in the *legacy* top-level
-    ``PreToolUse`` list by a much older mureo reads as absent; re-running the
-    install rewrites it into the nested shape, which is the safe direction.
+    and this is always False. A guard stranded in a top-level ``PreToolUse``
+    list by a much older mureo reads as absent (Codex never loads it);
+    re-running the install writes a guard into the nested shape.
     """
     if host == _HOST_DESKTOP:
         return False
-    from mureo.credential_guard import is_guard_entry
-
     path = settings_path.parent / "hooks.json" if host == _HOST_CODEX else settings_path
     hooks = read_json_safe(path).get("hooks")
     if not isinstance(hooks, dict):
@@ -483,31 +529,35 @@ def collect_status(
     home: Path | None = None,
     paths: HostPaths | None = None,
     multi_account_auth: bool = False,
+    plugin_platforms: Mapping[str, Mapping[str, Any]] | None = None,
+    plugin_providers: Iterable[str] | None = None,
 ) -> StatusSnapshot:
     """Build a status snapshot for ``host``.
 
-    ``multi_account_auth`` (#222) is relayed verbatim onto the snapshot —
-    the caller (the handler) computes it behind the ``home is None`` gate,
-    so this stays a pure filesystem read with no runtime-context coupling.
+    ``multi_account_auth`` (#222, ``home is None`` gate), ``plugin_platforms``
+    and ``plugin_providers`` are computed by the handler and relayed, so this
+    stays a pure filesystem read with no runtime context.
     """
     resolved = paths if paths is not None else get_host_paths(host, home)
     providers = _detect_installed_providers(resolved.mcp_registry_path)
     # Detected from disk, like every other row here — never recalled from a
     # flag file (#423). ``mureo_mcp`` reuses the provider detection above
     # rather than keeping a second source of truth for the same fact.
+    skills = detect_workflow_skills(resolved.skills_dir)
     setup_parts = SetupParts(
         mureo_mcp=providers[MUREO_NATIVE_ID],
         auth_hook=_detect_auth_hook(resolved.host, resolved.settings_path),
-        skills=_detect_workflow_skills(resolved.skills_dir),
+        # ``skills`` answers "is this a working set", which a set left behind
+        # by an older mureo is not (#728) — the three fields below say which
+        # way it fails, so a surface can tell "never installed" from "old".
+        skills=skills.is_current,
+        skills_state=skills.state,
+        skills_expected_version=skills.expected_version,
+        skills_installed_version=skills.installed_version,
     )
     creds = _detect_credentials_present(resolved.credentials_path)
     creds_oauth = _detect_credentials_oauth(resolved.credentials_path)
     env_vars = _collect_env_vars(resolved.credentials_path)
-    legacy = _detect_legacy_commands(resolved.commands_dir)
-    mureo_disable = _detect_mureo_disable(resolved.mcp_registry_path)
-    amazon_manifest = _detect_amazon_manifest(resolved.credentials_path)
-    amazon_token = _detect_amazon_token(resolved.credentials_path)
-    meta_token = _detect_meta_token(resolved.credentials_path)
     return StatusSnapshot(
         host=resolved.host,
         setup_parts=setup_parts,
@@ -515,10 +565,11 @@ def collect_status(
         credentials_present=creds,
         credentials_oauth=creds_oauth,
         env_vars=env_vars,
-        legacy_commands_present=legacy,
-        mureo_disable=mureo_disable,
+        mureo_disable=_detect_mureo_disable(resolved.mcp_registry_path),
         multi_account_auth=multi_account_auth,
-        amazon_manifest=amazon_manifest,
-        amazon_token=amazon_token,
-        meta_token=meta_token,
+        plugin_platforms={k: dict(v) for k, v in (plugin_platforms or {}).items()},
+        plugin_providers=list(plugin_providers or ()),
+        amazon_manifest=_detect_amazon_manifest(resolved.credentials_path),
+        amazon_token=_detect_amazon_token(resolved.credentials_path),
+        meta_token=_detect_meta_token(resolved.credentials_path),
     )

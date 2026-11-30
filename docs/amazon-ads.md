@@ -47,9 +47,9 @@ mureo configure
 That opens the local configuration UI in your browser (bound to
 `127.0.0.1`). Then:
 
-1. Open the **dashboard** and scroll to the **Plugin credentials**
+1. Open the **dashboard** and scroll to the **Connection credentials**
    section.
-2. Find the **Amazon Ads** card.
+2. Select the **Amazon Ads** tab.
 3. Fill in **Client ID** and **Client Secret**.
 4. Optionally set **Region** (`na` / `eu` / `fe`, default `na`) and
    **Account Mode** (`dynamic` / `fixed`, default `dynamic`). In
@@ -122,6 +122,12 @@ as Google and Meta).
 `AMAZON_ADS_ACCESS_TOKEN` **or both** of `AMAZON_ADS_REFRESH_TOKEN` and
 `AMAZON_ADS_CLIENT_SECRET`. Anything less and mureo reports Amazon as
 not configured.
+
+A multi-account backend (a credential store declaring
+`multi_account_auth`) never reads these variables: they name one
+account, and every account that backend serves shares one process
+environment, so an account without its own `amazon_ads` section is
+not configured rather than using another account's credentials.
 
 ## 4. Fallback: edit `~/.mureo/credentials.json` by hand
 
@@ -220,7 +226,13 @@ so:
   (`API error: Amazon returned no error message; raw body: ...`) instead
   of handing over an opaque `{"code":"***"}`. Very long bodies are
   truncated with a `…<truncated>` marker so a runaway response cannot
-  flood the agent's context.
+  flood the agent's context. Past 16000 characters the body is cut
+  *before* the redactor reads it, because redaction costs time linear in
+  its input and this runs on the dispatch path. A cut body usually stops
+  parsing, so rather than pass the fragment off as Amazon's own wording
+  it arrives as `API error: Amazon returned an oversized error body;
+  scrubbed prefix: …`. Anything that flattened into `<code>: <message>`
+  before still does.
 - **The signal is the MCP protocol's own `isError` flag**, not a guess
   about what the response body looks like. Amazon's hosted endpoint sets
   `isError` on a failed call — verified live against a real account
@@ -355,7 +367,10 @@ tokens/secrets never appear in error messages or logs.
 - If `~/.mureo/credentials.json` cannot be written (most often because
   it is malformed — mureo refuses to overwrite a corrupt file and lose
   your other providers' credentials), the call fails with that reason
-  rather than a silent retry loop.
+  rather than a silent retry loop. The reason is redacted and cut to
+  512 characters before it is shown — the same budget the configure
+  wizard applies to the same failures — so a runaway error body never
+  floods a terminal line.
 - `mureo amazon refresh-manifest` mints a token the same way: if no
   `access_token` is stored and `refresh_token` + `client_secret` are,
   it performs one LwA exchange, saves the token, and then generates the
@@ -367,7 +382,7 @@ tokens/secrets never appear in error messages or logs.
   fresh mint.)
 
 Without `refresh_token` + `client_secret`, update `access_token` (in
-the configure UI's Amazon Ads card, via `AMAZON_ADS_ACCESS_TOKEN`, or
+the configure UI's Amazon Ads tab, via `AMAZON_ADS_ACCESS_TOKEN`, or
 in `~/.mureo/credentials.json`) by hand when it expires.
 
 ## Refresh tokens expire too (365 days)
@@ -382,7 +397,7 @@ Amazon's LwA refresh tokens are long-lived but **not permanent**:
 Amazon does not tell a client when a token was issued, so mureo records
 it itself: the authorization wizard writes
 `amazon_ads.refresh_token_obtained_at` (ISO 8601, UTC) at the moment of
-the exchange. The dashboard's Amazon card then shows a **re-authorize
+the exchange. The dashboard's Amazon Ads tab then shows a **re-authorize
 hint** once that token passes **335 days** — 30 days of headroom before
 Amazon revokes it mid-operation.
 
@@ -397,7 +412,7 @@ do automatically at that point.
 
 To re-authorize (before or after it dies):
 
-1. Open the **Amazon Ads** card in `mureo configure` and run the
+1. Open the **Amazon Ads** tab under Connection credentials in `mureo configure` and run the
    **Authorize with Amazon** flow again (step 2 above). The new tokens
    and a fresh `refresh_token_obtained_at` replace the old ones.
 2. Or, without the UI: obtain a **new** `refresh_token` (see the
@@ -477,6 +492,6 @@ regional hosts:
 - **No deep mureo analytics:** the per-platform analysis keyed to
   mureo's native tool names does not exist for Amazon (tracked in
   #120). Amazon read findings are advisory.
-- **Credentials exposure class** is identical to the Google developer
-  token / Meta access token already stored in
+- **Credentials exposure class** is identical to the Google OAuth
+  refresh token / Meta access token already stored in
   `~/.mureo/credentials.json`.

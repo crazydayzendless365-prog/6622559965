@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 from google.protobuf.field_mask_pb2 import FieldMask as PbFieldMask
 
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
 from mureo.google_ads._rsa_validator import (
     RSAValidationResult,
     predict_ad_strength,
     validate_rsa_texts,
 )
-from mureo.google_ads.client import _wrap_mutate_error
 from mureo.google_ads.mappers import (
     map_ad_strength,
     map_ad_type,
@@ -492,7 +492,7 @@ class _AdsMixin:
                             " Please pause existing ads before enabling."
                         ),
                     }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — advisory; Google enforces it
                 # Advisory guard only — Google still enforces the RSA limit
                 # server-side. But do not silently bypass it: log at WARNING and
                 # thread a caveat into the result so the caller knows the

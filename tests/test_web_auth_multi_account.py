@@ -31,12 +31,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from mureo.cli.web_auth import WebAuthWizard
+from mureo.core.ga4_adc import managed_adc_path
 from mureo.core.runtime_context import (
     default_runtime_context,
     reset_runtime_context,
+    runtime_account_env_fallback_allowed,
     runtime_multi_account_auth,
 )
+from mureo.web.auth_wizard import WebAuthWizard
+from tests._runtime_context_fakes import MultiAccountStore, install_runtime_store
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -144,6 +147,37 @@ def test_runtime_multi_account_auth_non_true_value_is_false(
 
 
 # ---------------------------------------------------------------------------
+# runtime_account_env_fallback_allowed helper (#1057)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_account_env_fallback_allowed_when_no_factory() -> None:
+    """The root conftest hides installed factories: a single-account install."""
+    assert runtime_account_env_fallback_allowed() is True
+
+
+@pytest.mark.unit
+def test_account_env_fallback_refused_for_a_multi_account_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One process environment serves every account of a multi-account
+    backend, so account-bound variables must not be read."""
+    install_runtime_store(monkeypatch, MultiAccountStore())
+    assert runtime_account_env_fallback_allowed() is False
+
+
+@pytest.mark.unit
+def test_account_env_fallback_allowed_for_a_non_true_declaration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same strictness as ``runtime_multi_account_auth``: only exactly
+    ``True`` marks a multi-account backend."""
+    install_runtime_store(monkeypatch, MultiAccountStore(multi_account_auth="yes"))
+    assert runtime_account_env_fallback_allowed() is True
+
+
+# ---------------------------------------------------------------------------
 # WebAuthWizard threading
 # ---------------------------------------------------------------------------
 
@@ -193,7 +227,7 @@ def test_oauth_bridge_threads_multi_account_flag(
         def shutdown(self) -> None:
             return None
 
-    monkeypatch.setattr("mureo.cli.web_auth.WebAuthWizard", _FakeWizard)
+    monkeypatch.setattr("mureo.web.oauth_bridge.WebAuthWizard", _FakeWizard)
     bridge = OAuthBridge()
     try:
         bridge.start(
@@ -248,13 +282,14 @@ def test_google_callback_skips_picker_when_multi_account(multi_wizard: Any) -> N
 
     with (
         patch(
-            "mureo.cli.web_auth.exchange_google_code",
+            "mureo.web.auth_wizard.exchange_google_code",
             return_value=OAuthResult(
                 refresh_token="REFRESH_TOKEN", access_token="ACCESS_TOKEN"
             ),
         ),
         patch(
-            "mureo.cli.web_auth.list_accessible_accounts", side_effect=_must_not_probe
+            "mureo.web.auth_wizard.list_accessible_accounts",
+            side_effect=_must_not_probe,
         ),
     ):
         opener = urllib.request.build_opener(_NoRedirect())
@@ -277,6 +312,46 @@ def test_google_callback_skips_picker_when_multi_account(multi_wizard: Any) -> N
 
 
 @pytest.mark.unit
+def test_google_callback_derives_ga4_next_to_the_backend_store(
+    multi_wizard: Any,
+) -> None:
+    """The shared-client path saves with the granted scopes too, so the
+    GA4 credential file lands beside the backend-resolved store."""
+    from mureo.auth_setup import OAuthResult
+
+    sess = multi_wizard.session
+    sess.google_flow = MagicMock()
+    sess.google_client_id = "123456789012-abc.apps.googleusercontent.com"
+    sess.google_client_secret = "SECRET-xyz"
+    sess.google_oauth_state = "state-xyz"
+    granted = (
+        "https://www.googleapis.com/auth/adwords",
+        "https://www.googleapis.com/auth/analytics.readonly",
+    )
+
+    with patch(
+        "mureo.web.auth_wizard.exchange_google_code",
+        return_value=OAuthResult(
+            refresh_token="REFRESH_TOKEN",
+            access_token="ACCESS_TOKEN",
+            granted_scopes=granted,
+        ),
+    ):
+        opener = urllib.request.build_opener(_NoRedirect())
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            opener.open(
+                _url(multi_wizard, "/google-ads/callback?code=AC&state=state-xyz"),
+                timeout=2.0,
+            )
+        assert exc.value.code == 302
+
+    adc = managed_adc_path(multi_wizard.credentials_path)
+    saved = json.loads(multi_wizard.credentials_path.read_text())
+    assert saved["ga4"]["service_account_path"] == str(adc)
+    assert json.loads(adc.read_text())["refresh_token"] == "REFRESH_TOKEN"
+
+
+@pytest.mark.unit
 def test_meta_callback_skips_picker_when_multi_account(multi_wizard: Any) -> None:
     """With ``multi_account_auth``, the Meta callback persists the shared
     app credentials/token (no ``account_id``) and redirects to /done."""
@@ -292,10 +367,12 @@ def test_meta_callback_skips_picker_when_multi_account(multi_wizard: Any) -> Non
 
     with (
         patch(
-            "mureo.cli.web_auth.exchange_meta_code",
+            "mureo.web.auth_wizard.exchange_meta_code",
             return_value=MetaOAuthResult(access_token="META_TOKEN", expires_in=0),
         ),
-        patch("mureo.cli.web_auth.list_meta_ad_accounts", side_effect=_must_not_probe),
+        patch(
+            "mureo.web.auth_wizard.list_meta_ad_accounts", side_effect=_must_not_probe
+        ),
     ):
         opener = urllib.request.build_opener(_NoRedirect())
         with pytest.raises(urllib.error.HTTPError) as exc:

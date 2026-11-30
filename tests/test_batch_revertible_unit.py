@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 
+from mureo.context.approval import ApprovalRef
 from mureo.context.batch import (
     STALE_AFTER_HOURS,
     BatchError,
@@ -278,9 +279,32 @@ _ENTRY_FIELD_VALUES: dict[str, Any] = {
     "origin": EXTERNAL_ORIGIN,
     "external_id": "google_ads|customers/1/changeEvents/abc",
     "occurred_at": "2026-08-05T09:14:00+09:00",
+    # #706 — the operator-facing line. Bounded on write, so the values here
+    # are inside the bounds a real append would be held to.
+    "display_title": "Excluded 12 placements",
+    "display_summary": "All 12 spent with no conversions in the last 30 days.",
+    # #758 phase 2 — WHY and WHO. Explicit here for the same reason as the
+    # display line: ``append_action_log`` stamps these only when they are
+    # missing, so an explicit value must survive the round trip untouched.
+    "reason": "All 12 spent with no conversions for 30 days.",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "client": "Claude Code/1.4.2",
+    # #848 — ops history. ``evaluation_of`` is set above, so the linkage
+    # keeps an explicit ``decision_id`` as it is rather than resolving it.
+    "decision_id": "dec-20260807T100000-a1b2c3d4",
+    "evaluation": {"overall": "improved", "basis": "default", "metrics": []},
+    "applied_params": {"campaign_id": "c1", "status": "PAUSED"},
+    # #854 — an external approval, recorded and never verified.
+    "approval": ApprovalRef(
+        reference="REQ-2026-0807",
+        approved_by="Batch Approver",
+        approved_at="2026-08-07T09:00:00+09:00",
+    ),
     # The one field the round-trip is ALLOWED to change: it arrives unset and
     # comes back carrying the open batch.
     "batch_id": None,
+    # #859 — an unknown on-disk key the entry carries back verbatim.
+    "raw": {"raw_marker": "raw-value"},
 }
 
 
@@ -367,8 +391,13 @@ class TestJoiningABatchPreservesTheEntry:
 
         stored = read_state_file(state_file).action_log[0]
         assert stored.batch_id == batch.batch_id
+        # ``raw`` comes back as the WHOLE on-disk dict (#859): the parser keeps
+        # it because of the unknown key, so it also holds the stamped batch and
+        # every other field. What must survive is the unknown key itself.
+        assert stored.raw is not None
+        assert stored.raw["raw_marker"] == "raw-value"
         for field in fields(ActionLogEntry):
-            if field.name == "batch_id":
+            if field.name in ("batch_id", "raw"):
                 continue
             expected = (
                 None
@@ -879,7 +908,9 @@ class TestRollbackPlanGetBatchMode:
                 await handle_rollback_tool("rollback_plan_get", arguments)
             )
             assert payload["plan"] is None
-            assert "exactly one" in payload["reason"]
+            assert payload["status"] == "refused"
+            assert payload["error"] == "invalid_arguments"
+            assert "exactly one" in payload["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -961,3 +992,22 @@ class TestBatchToolRegistration:
         status = _payload(await handle_batch_tool("mureo_batch_status", {}))
         assert status["active_batch"]["batch_id"] == begin["batch_id"]
         assert status["member_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_batch_refusals_use_the_failure_envelope(
+        self, workspace: Path
+    ) -> None:
+        """A second begin and an end with nothing open are refusals (#862)."""
+        await handle_batch_tool("mureo_batch_begin", {"label": "pass"})
+        again = _payload(
+            await handle_batch_tool("mureo_batch_begin", {"label": "again"})
+        )
+        assert again["status"] == "refused"
+        assert again["error"] == "batch_refused"
+        assert again["detail"]
+
+        await handle_batch_tool("mureo_batch_end", {})
+        idle_end = _payload(await handle_batch_tool("mureo_batch_end", {}))
+        assert idle_end["status"] == "refused"
+        assert idle_end["error"] == "batch_refused"
+        assert idle_end["detail"]

@@ -50,22 +50,25 @@ import logging
 import warnings
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+# Read through the module (not bound to a name here) so a monkeypatched
+# registry — and module reloads — are honoured at call time.
+from mureo.core.providers import registry as _registry
+
+# Re-exported, defined in a leaf module. A deployment that promotes this
+# category to an error has to name it before the warnings are emitted, and
+# importing anything under ``mureo.mcp`` runs ``mureo/mcp/__init__.py``, which
+# imports the server — so importing the category from here was already too
+# late to filter on (#807 review). Kept in ``__all__`` for compatibility.
+from mureo.plugin_warnings import PluginToolWarning
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from mcp.types import Tool
 
     from mureo.core.providers.registry import ProviderEntry
-
-
-class PluginToolWarning(UserWarning):
-    """Emitted when a plugin's MCP tools are skipped.
-
-    A distinct subclass so strict deployments can opt into
-    ``warnings.filterwarnings("error", category=PluginToolWarning)``.
-    """
 
 
 @runtime_checkable
@@ -110,10 +113,14 @@ class MCPReversibleToolProvider(Protocol):
     A provider opts in by *also* implementing this method. mureo calls it
     **before** a mutating tool runs; the returned reversal (if any) is what
     gets recorded into the ``action_log`` instead of the static ``meta``
-    reversal. The reversal's ``operation`` must name a registered,
-    non-destructive tool of the same plugin for ``rollback_apply`` to
-    execute it (the rollback planner enforces this — see
-    :mod:`mureo.rollback.planner`).
+    reversal. For ``rollback_apply`` to execute it, the reversal's
+    ``operation`` must name a registered, non-destructive tool (a built-in
+    from mureo's rollback allow-list, or a registered plugin tool), and its
+    ``params`` may carry only the top-level property names that tool
+    declares; a plugin tool whose ``inputSchema`` declares none has no
+    plan-time key bound and is checked when the reversal runs.
+    :mod:`mureo.rollback.planner` checks that a plugin tool is registered,
+    not which provider registered it.
     """
 
     async def capture_reversal(
@@ -167,10 +174,7 @@ def collect_plugin_tools(
     dispatch: dict[str, MCPToolProvider] = {}
 
     if discover is None:
-        # Resolve live (not via default-arg binding) so a monkeypatched
-        # registry — and module reloads — are honoured at call time.
-        from mureo.core.providers import registry as _registry
-
+        # Resolved here, not as a default argument, for the reason above.
         discover = _registry.discover_providers
 
     try:
@@ -348,6 +352,41 @@ def plugin_provider_name(provider: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def served_tool_owners(
+    tools: Iterable[Tool], dispatch: Mapping[str, object]
+) -> dict[str, str]:
+    """Which provider contributed each plugin tool this server exposes (#648).
+
+    The ownership map ``platform_model_instructions`` and
+    ``tool_guidance_instructions`` decide scope from. Only plugin tools
+    appear: mureo's own built-in tools are deliberately absent, so a
+    third-party model claiming ``google_ads_`` or ``meta_ads_`` matches
+    nothing and renders nothing. Core registers no models, so leaving its tools
+    unowned costs nothing and removes a whole class of impersonation.
+
+    The owner is the breadcrumb ``collect_plugin_tools`` stamps from
+    ``ProviderEntry.name`` — the registry key, which is itself first-wins
+    protected — rather than an attribute the instance could restyle later. The
+    fallback to ``name`` covers the ``__slots__`` provider whose stamp the
+    collector had to skip.
+
+    Intersected with the exposed ``tools``: a ``dispatch`` entry with no
+    exposed tool is not a served tool, and only a served tool puts a platform
+    in scope.
+    """
+    exposed = frozenset(tool.name for tool in tools)
+    owners: dict[str, str] = {}
+    for name, provider in dispatch.items():
+        if name not in exposed:
+            continue
+        owner = getattr(provider, "_mureo_provider_name", None) or getattr(
+            provider, "name", None
+        )
+        if isinstance(owner, str) and owner:
+            owners[name] = owner
+    return owners
+
+
 __all__ = [
     "MCPReversibleToolProvider",
     "MCPToolProvider",
@@ -355,4 +394,5 @@ __all__ = [
     "collect_plugin_tools",
     "plugin_provider_name",
     "plugin_source",
+    "served_tool_owners",
 ]

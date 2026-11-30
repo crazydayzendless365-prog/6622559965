@@ -2,10 +2,10 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-|---------|--------------------|
-| 0.10.x  | :white_check_mark: |
-| < 0.10  | :x:                |
+| Version              | Supported          |
+|----------------------|--------------------|
+| Latest minor release | :white_check_mark: |
+| Older releases       | :x:                |
 
 We support the latest minor release line. Upgrade to the current version to
 receive security fixes before reporting an issue.
@@ -59,8 +59,8 @@ wild against AI-assisted ad management.
 ### Credential guard (PreToolUse hook)
 
 `mureo setup claude-code` writes a PreToolUse hook into
-`~/.claude/settings.json` that blocks AI agents from reading
-`~/.mureo/credentials.json`, `.env`, and similar secret files. This
+`~/.claude/settings.json` that blocks AI agents from reading files
+under `~/.mureo` (including `~/.mureo/credentials.json`). This
 prevents a prompt-injection payload from tricking the agent into
 exfiltrating OAuth tokens or developer tokens via the file-system
 tools.
@@ -128,9 +128,15 @@ executor; without hardening, a prompt-injected agent could log a
 The planner enforces:
 
 - An explicit allow-list of operations (budget update + status
-  toggles across Google / Meta Ads). Anything outside it is refused.
-- Destructive verbs (`.delete`, `.remove`, `.destroy`, `.purge`,
-  `.transfer`) are refused even if they lexically match.
+  toggles across Google / Meta Ads, plus placement-exclusion
+  reversals), extended by reversals a registered plugin tool declares
+  (bounded by that tool's input schema). Anything outside it is
+  refused.
+- Destructive verbs (`_delete`, `_remove`, `_destroy`, `_purge`,
+  `_transfer`) are refused even if they lexically match. The one
+  exception is `google_ads_negative_placements_remove`, the exact
+  inverse of adding a placement exclusion, which removes only
+  negative placement criteria at the named level.
 - `params` keys must be a subset of the per-operation allowed key
   set, so a budget-update reversal cannot smuggle keys like
   `login_customer_id`.
@@ -161,7 +167,7 @@ Additional hardening on the executor:
   call with a coerced affirmative.
 - The planner is re-invoked at execution time rather than cached, so
   a stale allow-list decision can never be smuggled in via the log.
-- `plan.operation` starting with `rollback.` is refused as
+- `plan.operation` starting with `rollback_` is refused as
   defense-in-depth, preventing recursion into the rollback surface
   even if a future allow-list entry accidentally names a rollback
   tool.
@@ -222,7 +228,8 @@ leg, the wizard is hardened layer-by-layer:
 - **Defensive HTTP headers.** Responses carry
   `Content-Security-Policy: default-src 'none'; style-src
   'unsafe-inline'; base-uri 'none'; frame-ancestors 'none';
-  object-src 'none'; form-action 'self' https://accounts.google.com`,
+  object-src 'none'; form-action 'self' https://accounts.google.com
+  https://www.facebook.com`,
   plus `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`,
   and `X-Content-Type-Options: nosniff`.
 - **Stdlib only.** The wizard uses `http.server` + `urllib` — no
@@ -241,9 +248,18 @@ decided.
 
 Credentials are loaded from `~/.mureo/credentials.json` or
 environment variables and never transmitted anywhere except the
-official Google Ads, Meta Ads, and Search Console APIs, the Login with
-Amazon token endpoint, and the official Amazon Ads MCP endpoint. mureo
-itself has no telemetry or phone-home behavior.
+official Google Ads, Meta Ads, and Search Console APIs, the Google
+OAuth token endpoint, the Login with Amazon token endpoint, the
+official Amazon Ads MCP endpoint, the OpenAI Advertiser API (ChatGPT
+Ads), the image-generation APIs you configure for Creative Studio
+(OpenAI, Google Gemini, fal.ai), and the OAuth token and revocation
+endpoints an installed plugin provider declares for its own
+credentials. mureo itself has no telemetry or
+phone-home behavior. The one outbound check is the configure UI's
+update check: when the UI is opened (and periodically while
+`mureo configure` runs as an always-on service), it runs a pip dry-run
+against your configured package index for mureo and installed
+`mureo-*` packages only; no credentials or usage data are sent.
 
 Each successful save keeps a single rolling backup of the previous
 file at `~/.mureo/credentials.json.bak` (owner-only `0o600`, covered
@@ -278,6 +294,96 @@ and `Atzr|…` (refresh tokens) are replaced with `***` in the plugin
 audit log (`mureo/mcp/plugin_audit.py`) and in the `mureo amazon` CLI's
 error output, which reuses the same scrubber. Tokens and secrets do not
 appear in tool error messages.
+
+**Tool-call journal.** Every MCP tool call is recorded as one line in
+`JOURNAL.jsonl` (`mureo/mcp/journal.py`). It is created `0600`
+(owner-only), its arguments are masked and its failure reasons scrubbed
+with the **same** masker and scrubber as the plugin audit log above, and
+it never stores result bodies or credentials.
+
+Masking happens in two stages, and the first is the stronger one. An
+argument whose **key name contains** `token`, `secret`, `password`,
+`passwd`, `pwd`, `credential`, `api_key`, `private_key`, `signature`,
+`authorization`, `bearer` or `cookie` becomes `***` with its value never
+read at all — contains, not equals, so `client_secret`, `app_secret`,
+`appsecret_proof` and `privateKey` are all covered without listing any
+prefix. Every string value that survives that first stage is then run
+through the scrubber.
+
+**The scrubber recognises shapes; it does not detect secrets.** It redacts
+a value when the text takes a form it knows:
+
+- a `Bearer …` authorization header, or a `Basic <base64>` one whose
+  base64 value is at least **16 characters** — `Basic` is also an ordinary
+  English word ("Basic plan"), so a short value is left alone;
+- an Amazon LwA `Atza|…` (access) or `Atzr|…` (refresh) token;
+- a `key=value` / `key: value` pair whose key **ends in** one of
+  `secret`, `password`, `passwd`, `pwd`, `credential(s)`, `authorization`,
+  `bearer`, `cookie`, `signature`, `api_key`, `client_secret`,
+  `secret_key`, `private_key`, `access_key`, `access_token`,
+  `refresh_token`, `developer_token`, or
+  `token` — the last only when the value is at least 8 characters, so
+  `token limit: 128000` still reads. Ending in, not equal to: `app_secret`
+  and `appSecret` both match, in snake_case, camelCase and hyphenated
+  spellings alike;
+- an authorization `code=…`, in error prose only — see below.
+
+**The rules differ between an error message and a tool argument.** They
+have to: `"The secret: better ROAS"` is a headline an agent writes into a
+`name` or a `primary_text`, and a journal that rewrites the ad copy an
+agent submitted cannot answer the question it exists for. So free text
+(an error, a `reason`, a `rationale`, a decision record) gets the wider
+reading, and an argument VALUE gets two narrower ones:
+
+- **`code=` is not applied to arguments.** In error prose, `code=` with no
+  space before the `=` is the query-string shape an Amazon authorization
+  code leaks in, and a value of 8+ characters is redacted (a bare
+  `status code = 400` never was). In an argument that same shape is
+  overwhelmingly an ordinary URL parameter — `…?promo_code=SUMMER2026` in
+  a `final_url` — so it is left as submitted.
+- **A one-word key needs machine punctuation in an argument.** `secret`,
+  `password`, `passwd`, `pwd`, `credential(s)`, `authorization`, `bearer`,
+  `cookie`, `signature` and bare `token` redact after an `=` or a quoted
+  dict key (`"password": "…"`), but not after a space-padded colon, which
+  is English punctuation. Compound keys (`client_secret`, `api_key`,
+  `developer-token`, …) are redacted after either, in both modes: nobody
+  writes `client_secret:` in a headline.
+
+An argument whose KEY NAME is credential-shaped is redacted regardless of
+either rule — that first stage never looks at the value at all.
+
+**Free text is deliberately over-masked, and it looks like a bug.** In an
+error message, a `reason` or a `rationale`, a one-word key followed by a
+space-padded colon redacts the next word whatever it is:
+
+```
+The secret: better ROAS in 30 days   ->  The secret: *** ROAS in 30 days
+Cookie: the new flavour drop         ->  Cookie: *** new flavour drop
+ValueError: credentials: None        ->  ValueError: credentials: ***
+```
+
+That is the intended trade, not an oversight: over-masking costs
+legibility and under-masking costs a credential, and requiring machine
+punctuation in free text would let `password: hunter2` through. **Do not
+"fix" it by tightening the prose rules** — narrow them and the same edit
+that restores the sentence opens the leak. The narrow rules already exist
+for tool arguments, which is where ad copy actually travels.
+
+A credential carrying none of those keys and no recognisable prefix — one
+sitting in ordinary prose, such as *"the api key is …"* — is **not**
+detected and will be written as typed. Treat the scrubber as a backstop
+against accidental echo, not as a guarantee: do not paste credentials into
+tool arguments or rationales. A caught exception is
+curated before it is scrubbed and written — for Google Ads that is the
+server-side error message only, never the gRPC call repr that carries the
+request metadata. Unlike the audit log it
+lives in the **workspace directory**, next to `STATE.json` /
+`STRATEGY.md` (falling back to `~/.mureo/journal.jsonl` when the server
+is not bound to a workspace). If you commit your workspace to git, add
+`JOURNAL.jsonl` to `.gitignore` — masked arguments are still an
+operational record of which accounts and campaigns you touched, and it
+does not belong in a shared repository. Set `MUREO_DISABLE_JOURNAL=1` to
+switch it off entirely.
 
 **Rotation.** LwA refresh tokens are long-lived but **not permanent** —
 plan on re-authorizing roughly annually. Amazon signals a dead refresh

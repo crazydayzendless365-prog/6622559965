@@ -8,7 +8,7 @@
 <p align="center">
   <a href="https://mureo.io">Website</a> ·
   <a href="https://mureo.jp">Commercial edition</a> ·
-  <a href="README.ja.md">日本語</a>
+  <a href="README.ja.md">日本語</a> <!-- ja-literal -->
 </p>
 
 <p align="center">
@@ -22,6 +22,12 @@
 
 _Local-first. Strategy-grounded. Safety-gated._
 
+<p align="center">
+  <img src="docs/img/daily-check-demo.gif" width="800" alt="A /daily-check run in Claude Code: the command is typed, a 7-day campaign table fills in, Prospecting B is flagged as approaching its CPA target, a bid-cap change from 520 to 470 is proposed with rollback ready, and the action is written to action_log with a 7-day observation window">
+</p>
+
+<p align="center"><em>One <code>/daily-check</code> turn, illustrated. Real anonymized output is further down.</em></p>
+
 Works with Claude Code, Cursor, Codex & Gemini. mureo sits on top of the official ad-platform [MCPs](https://modelcontextprotocol.io/) and gives your AI a strategy to follow, an outcome to be measured against, and an audit trail you can show to anyone — **credentials never leave your machine**.
 
 > Commercial editions are also available — including a cloud-hosted service and a local Agency edition for teams and agencies. See **[mureo.jp](https://mureo.jp)**.
@@ -34,14 +40,14 @@ Works with Claude Code, Cursor, Codex & Gemini. mureo sits on top of the officia
 
 ## What is mureo?
 
-mureo is a **local-first control plane for AI ad ops**. Once installed, AI agents (Claude Code, Cursor, Codex, Gemini, etc.) operate Google Ads, Meta Ads, Amazon Ads, TikTok Ads, Search Console, and GA4 *through mureo* — which keeps every action grounded in your business strategy, tied to real outcomes, and recorded in an audit log you can replay.
+mureo is a **local-first control plane for AI ad ops**. Once installed, AI agents (Claude Code, Cursor, Codex, Gemini, etc.) operate Google Ads, Meta Ads, Amazon Ads, TikTok Ads, ChatGPT Ads, Search Console, and GA4 *through mureo* — which keeps every action grounded in your business strategy, tied to real outcomes, and recorded in an audit log you can replay.
 
-mureo ships its own connectors for Google Ads, Meta Ads, and Search Console today, and plugs in official ad-platform MCPs as platforms release them (TikTok's is already supported, and **Amazon Ads (official MCP bridge)** is bridged through mureo so your credentials never enter the host's MCP config — see [docs/amazon-ads.md](docs/amazon-ads.md)). mureo's value is not the API connection — it is **what happens around it**:
+mureo ships its own connectors for Google Ads, Meta Ads, and Search Console today, plus a bundled ChatGPT Ads provider (see [docs/chatgpt-ads.md](docs/chatgpt-ads.md)), and plugs in official ad-platform MCPs as platforms release them (TikTok's is already supported, and **Amazon Ads (official MCP bridge)** is bridged through mureo so your credentials never enter the host's MCP config — see [docs/amazon-ads.md](docs/amazon-ads.md)). mureo's value is not the API connection — it is **what happens around it**:
 
 - **Strategy-grounded** — every decision reads `STRATEGY.md` (persona, USP, brand voice, goals)
 - **Safety-gated** — rollback allow-list, GAQL guards, BYOD read-only by default, credential guard, per-platform throttle
-- **Cross-platform** — Google Ads / Meta Ads / Amazon Ads / TikTok Ads / Search Console / GA4 in one workflow
-- **Auditable** — append-only action log with rollback
+- **Cross-platform** — Google Ads / Meta Ads / Amazon Ads / TikTok Ads / ChatGPT Ads / Search Console / GA4 in one workflow
+- **Auditable** — append-only action log with rollback, plus a journal of *every* tool call and its outcome (`mureo journal`)
 - **Local-first** — credentials never leave your machine
 - **Learnable** — `/learn` builds account-specific knowledge over time
 
@@ -68,7 +74,7 @@ When you're ready to point mureo at *your* data, pick one of the two paths below
 
 ### Path A: Bring your own data (BYOD) — 5–10 min, no OAuth
 
-**Export your real account data as an XLSX, drop it into mureo, and get a strategy-grounded multi-platform diagnosis** — no OAuth flow, no developer-token approval. Import the bundle from the `mureo configure` dashboard (the same Demo / BYOD section), or from the terminal:
+**Export your real account data as an XLSX, drop it into mureo, and get a strategy-grounded multi-platform diagnosis** — no OAuth flow, no API-access approval. Import the bundle from the `mureo configure` dashboard (the same Demo / BYOD section), or from the terminal:
 
 ```bash
 mureo byod import ~/Downloads/mureo-google-ads.xlsx
@@ -88,11 +94,11 @@ Connect mureo directly to the Google Ads / Meta Ads APIs. Required to actually e
 
 In the same `mureo configure` UI, open **Connect platforms**: interactive Google / Meta OAuth in the browser, with each field deep-linking to the right console page, plus official-MCP provider registration. (Terminal equivalent: `mureo auth setup`.) **[Authentication guide →](docs/authentication.md)**
 
-Prerequisites: a Google Ads Developer Token + OAuth Client, and/or a Meta App ID + Secret (development mode is fine). Both wizards walk you through obtaining them.
+Prerequisites: a Google Cloud project with Google Ads API access + an OAuth Client, and/or a Meta App ID + Secret (development mode is fine). Both wizards walk you through obtaining them.
 
 Once connected, open your working directory in Claude Code and run `/onboard` once — it generates `STRATEGY.md` and `STATE.json`, and commands become strategy-grounded only after those exist.
 
-> **Not familiar with Google Cloud Console or Meta for Developers?** OAuth flows and developer-token registration can feel intimidating. **Start with the demo or BYOD** — see what mureo can do in minutes, then decide whether the Live API path is worth setting up.
+> **Not familiar with Google Cloud Console or Meta for Developers?** OAuth flows and API-access registration can feel intimidating. **Start with the demo or BYOD** — see what mureo can do in minutes, then decide whether the Live API path is worth setting up.
 
 ### Which mode fits?
 
@@ -139,13 +145,13 @@ Every operation starts from `STRATEGY.md` -- your persona, USP, brand voice, goa
 
 ### Cross-platform analysis
 
-mureo orchestrates across Google Ads, Meta Ads, Amazon Ads, TikTok Ads, Search Console, and GA4 in a single workflow:
+mureo orchestrates across Google Ads, Meta Ads, Amazon Ads, TikTok Ads, ChatGPT Ads, Search Console, and GA4 in a single workflow:
 
 - `/daily-check` -- pulls delivery status, ad performance, organic search trends, and site behavior across all platforms, then correlates them into one health report.
 - `/search-term-cleanup` -- compares paid keywords against organic rankings to eliminate wasteful overlap.
 - `/competitive-scan` -- combines auction insights with organic position data for a complete competitive picture.
 
-The agent auto-discovers your configured platforms. Add Meta Ads, Amazon Ads, or TikTok Ads later? Every command adapts automatically.
+The agent auto-discovers your configured platforms. Add Meta Ads, Amazon Ads, TikTok Ads, or ChatGPT Ads later? Every command adapts automatically.
 
 ### Built-in marketing expertise
 
@@ -157,7 +163,7 @@ Campaign diagnostics that pinpoint *why* ads aren't delivering -- budget constra
 
 ### Learnable operational know-how
 
-When you correct the agent or share an operational insight, `/learn` saves it to a persistent knowledge base. That knowledge is loaded at the start of every future session, so the agent doesn't repeat the same mistakes and applies what it learned to similar situations across your account.
+When you correct the agent or share an operational insight, `/learn` saves it to a persistent knowledge base. In every future session the MCP server tells the agent to load that knowledge before it diagnoses or changes an account, so the agent doesn't repeat the same mistakes and applies what it learned to similar situations across your account.
 
 ```
 You: /learn That's not a real CPA spike -- this industry always dips in Golden Week.
@@ -178,7 +184,7 @@ Marketing accounts are a high-value target. mureo is built with defense-in-depth
 - **Anomaly detection** — `mureo/analysis/anomaly_detector.py` compares current campaign metrics against a median-based baseline from the action log and emits prioritized alerts for zero spend, CPA spikes, and CTR drops, with sample-size gates that suppress single-day noise. Exposed to agents via the `analysis_anomalies_check` MCP tool; `state_file` is sandboxed inside the MCP server's CWD so a prompt-injected agent cannot redirect it at an attacker-crafted `STATE.json`.
 - **Rollback with allow-list gating** — `mureo/rollback/` turns agent-authored `reversible_params` hints into concrete `RollbackPlan` records. Only operations on an explicit allow-list are planned; destructive verbs (`.delete`, `.remove`, `.transfer`) and unexpected parameter keys are refused, so a compromised agent cannot smuggle a privileged call through the rollback path. `mureo rollback list` / `show` let operators preview plans, and the `rollback_apply` MCP tool executes them by re-dispatching through the same handler used for forward actions so the reversal re-enters the full policy gate (auth, rate limit, validation). Apply requires `confirm=true` (literal boolean), refuses `rollback.*` self-recursion, records the reversal as an append-only `action_log` entry tagged with `rollback_of=<index>`, and refuses a second apply of the same index.
 - **Immutable data models** — every state object (`StateDocument`, `ActionLogEntry`, `CampaignSnapshot`, `Anomaly`, `RollbackPlan`) is a `frozen=True` dataclass; an agent cannot silently mutate its own record of what happened.
-- **Local-only credentials** — tokens are loaded from `~/.mureo/credentials.json` or environment variables and transmitted only to the official ad-platform APIs. mureo itself has no telemetry.
+- **Local-only credentials** — tokens are loaded from `~/.mureo/credentials.json` or environment variables and each credential is transmitted only to the service it belongs to (the official ad-platform APIs, and the image-generation API you configure for Creative Studio). mureo itself has no telemetry.
 
 See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting process.
 
@@ -279,7 +285,7 @@ Why this matters: `link_click` vs `pixel_lead` optimization is a tracking distin
 | Performance Max asset-group copy | Read an asset group's headlines / long headlines / descriptions and swap one. Text only — the image, video and logo assets of an asset group are neither readable per asset group nor writable, so mureo drafts those for you to paste in and says so before you accept |
 | Landing page analysis | HTML parsing with SSRF protection, CTA/feature/price detection, industry estimation |
 | Creative research | Aggregates LP + existing ads + search terms + keyword suggestions into a unified research package |
-| Message match evaluation | Ad copy <-> landing page alignment scoring (screenshot capture via Playwright) |
+| Message match evaluation | Captures a landing-page screenshot (Playwright, SSRF-guarded) for the agent to compare against the ad copy; mureo does no scoring itself |
 
 **Monitoring & Goals**
 
@@ -305,7 +311,7 @@ Why this matters: `link_click` vs `pixel_lead` optimization is a tracking distin
 
 ### MCP server & tool list
 
-mureo exposes **223 MCP tools** over stdio: Google Ads (92), Meta Ads (90), Search Console (10), plus rollback, batch (group a bulk change into one revertible unit), change import (record changes made outside mureo), anomaly detection, delivery-collapse detection and diagnosis, exclusion delivery-impact preview, tracking-parameter consistency, strategy/state context, analytics registry, learning, learning-period reset pre-flight, and Creative Studio. When Amazon Ads is configured, the bridged Amazon tools are added on top from the local manifest (their names and count are Amazon's, not mureo's — see [docs/amazon-ads.md](docs/amazon-ads.md)). Any MCP-compatible client can connect:
+mureo exposes **270 MCP tools** over stdio: Google Ads (92), Meta Ads (90), Search Console (10), ChatGPT Ads (41), plus rollback, batch (group a bulk change into one revertible unit), change import (record changes made outside mureo), anomaly detection, delivery-collapse detection and diagnosis, exclusion delivery-impact preview, tracking-parameter consistency, strategy/state context, analytics registry, learning, learning-period reset pre-flight, and Creative Studio. When Amazon Ads is configured, the bridged Amazon tools are added on top from the local manifest (their names and count are Amazon's, not mureo's — see [docs/amazon-ads.md](docs/amazon-ads.md)). Any MCP-compatible client can connect:
 
 ```json
 {
@@ -322,7 +328,7 @@ Full tool list and client configuration: **[MCP Server Guide →](docs/mcp-serve
 
 ### Authentication
 
-`mureo configure` (browser) or `mureo auth setup` (terminal) walk you through Google Ads and Meta Ads credentials; both write `~/.mureo/credentials.json`. Environment variables work as a fallback for CI. Search Console reuses the Google OAuth credentials. Amazon Ads credentials go in the **Amazon Ads** card of the configure dashboard's *Plugin credentials* section — enter the Login with Amazon client id/secret, then run the card's **Authorize with Amazon** flow (Amazon has no loopback callback, so it is a guided paste-code flow: mureo opens Amazon's consent page and you paste the redirected address back) — or via the `AMAZON_ADS_*` environment variables. Verify any time:
+`mureo configure` (browser) or `mureo auth setup` (terminal) walk you through Google Ads and Meta Ads credentials; both write `~/.mureo/credentials.json`. Environment variables work as a fallback for CI. Search Console reuses the Google OAuth credentials. Amazon Ads credentials go in the **Amazon Ads** tab of the configure dashboard's *Connection credentials* section — enter the Login with Amazon client id/secret, then run the tab's **Authorize with Amazon** flow (Amazon has no loopback callback, so it is a guided paste-code flow: mureo opens Amazon's consent page and you paste the redirected address back) — or via the `AMAZON_ADS_*` environment variables. The ChatGPT Ads API key goes on the **ChatGPT Ads** card of `mureo configure`, or in `CHATGPT_ADS_API_KEY`. Verify any time:
 
 ```bash
 mureo auth status
@@ -338,12 +344,15 @@ Two local files drive strategy-aware operations. Run `/onboard` to generate them
 
 - **STRATEGY.md** -- Persona, USP, Brand Voice, Goals, Operation Mode. See [docs/strategy-context.md](docs/strategy-context.md).
 - **STATE.json** -- Campaign snapshots, action log. Updated automatically by workflow commands.
+- **Ops history** -- Each change links to the decision behind it, with the effect it was expected to have and an evaluation scored against that expectation. Opt in to require a reason and an expected effect on every change. See [docs/ops-history.md](docs/ops-history.md).
 
-### Connecting Amazon Ads, TikTok Ads, GA4, and other MCP servers
+### Connecting Amazon Ads, ChatGPT Ads, TikTok Ads, GA4, and other MCP servers
 
-**Amazon Ads** is supported through the official Amazon Ads MCP, **bridged by mureo** rather than registered with your AI host: `Claude → local mureo MCP → Amazon's hosted MCP endpoint`. Your Login with Amazon credentials live in the `amazon_ads` section of `~/.mureo/credentials.json` (entered in the **Amazon Ads** card of `mureo configure`, or via `AMAZON_ADS_*` env vars) and never enter the host's MCP config; mureo mints and auto-refreshes the short-lived access token for you. Run `mureo amazon refresh-manifest` once to build the local tool manifest, then restart the MCP server — Amazon's own tools (`campaign_management-*`, `account_management-*`) appear and are audited, throttled, and strategy-gated like the built-in platforms, with mutations recorded in `action_log` under `platform=plugin:mureo-amazon-ads-bridge`. mureo's deep per-platform analytics (anomaly baselines, RSA audit) are not available for Amazon yet, so treat Amazon findings as advisory. **[Amazon Ads guide →](docs/amazon-ads.md)**
+**Amazon Ads** is supported through the official Amazon Ads MCP, **bridged by mureo** rather than registered with your AI host: `Claude → local mureo MCP → Amazon's hosted MCP endpoint`. Your Login with Amazon credentials live in the `amazon_ads` section of `~/.mureo/credentials.json` (entered in the **Amazon Ads** tab under Connection credentials in `mureo configure`, or via `AMAZON_ADS_*` env vars) and never enter the host's MCP config; mureo mints and auto-refreshes the short-lived access token for you. Run `mureo amazon refresh-manifest` once to build the local tool manifest, then restart the MCP server — Amazon's own tools (`campaign_management-*`, `account_management-*`) appear and are audited, throttled, and strategy-gated like the built-in platforms, with mutations recorded in `action_log` under `platform=plugin:mureo-amazon-ads-bridge`. mureo's deep per-platform analytics (anomaly baselines, RSA audit) are not available for Amazon yet, so treat Amazon findings as advisory. **[Amazon Ads guide →](docs/amazon-ads.md)**
 
-**TikTok Ads** is supported through TikTok's official hosted MCP (the "TikTok for Business MCP Server"). mureo ships it as the `tiktok-ads-official` provider — add it from the `mureo configure` dashboard or with `mureo providers add`, then authenticate in the browser with your TikTok for Business account on first connect (no developer token required). Once connected, workflow commands treat `tiktok_ads` as a first-class platform: `/daily-check` and the reports include it, and confirmed changes are recorded in the action log. mureo-native analytics (anomaly baselines, RSA audit) remain Google / Meta specific.
+**ChatGPT Ads** is read and changed through OpenAI's Advertiser API by a provider that ships with mureo: ten read tools for the ad account, its spending limits, campaigns, ad groups, ads, insights and the change history, and eleven change tools (pause / activate, rename, schedule, budget, bids, the account daily spending limit), each recorded in `action_log` with a reversal. Further tools create campaigns, ad groups and ads (always paused) and archive them, upload images, preview ads and search locations; creates, archives and uploads are recorded without a reversal. Further tools create custom audiences and add or remove their members from a local file (emails and phone numbers are hashed on the machine), set up pixels and conversion events, and report conversions; audience, pixel and event creates and membership changes are recorded without a reversal. Create an Ads API key on the Settings page in Ads Manager for your own ad account (one key reads one ad account) and paste it on the **ChatGPT Ads** card of `mureo configure`, or set `CHATGPT_ADS_API_KEY`. Set `MUREO_DISABLE_CHATGPT_ADS=1` to switch the provider off. **[ChatGPT Ads guide →](docs/chatgpt-ads.md)**
+
+**TikTok Ads** is supported through TikTok's official hosted MCP (the "TikTok for Business MCP Server"). mureo ships it as the `tiktok-ads-official` provider — mureo does not register it locally: the `mureo configure` dashboard and `mureo providers add tiktok-ads-official` print the steps to add it as a Claude.ai custom connector (requires a paid Claude plan), and you then sign in with your TikTok for Business account in the browser (no developer token required). Once connected, workflow commands treat `tiktok_ads` as a first-class platform: `/daily-check` and the reports include it, and confirmed changes are recorded in the action log. mureo-native analytics (anomaly baselines, RSA audit) remain Google / Meta specific.
 
 mureo's workflow commands leverage GA4 data (conversion rates, user behavior, landing page performance) when a GA4 MCP server — e.g. [Google Analytics MCP](https://github.com/googleanalytics/google-analytics-mcp) — is configured alongside mureo. GA4 is optional; all commands work without it. mureo also works alongside any other MCP server in the same session, and workflow commands incorporate their data when available. Setup walkthroughs: **[Integrations Guide →](docs/integrations.md)**
 
@@ -359,8 +368,8 @@ Any pip-installable package can add a new ad-platform provider (Microsoft/Bing A
 - **No database** -- all state is either in the ad platform APIs or in local files (`STRATEGY.md`, `STATE.json`).
 - **No LLM dependency** -- mureo does not embed an LLM. Inference, planning, and decision-making are the agent's responsibility.
 - **No web framework** -- CLI (Typer) and MCP (stdio) only; the `mureo configure` UI is stdlib `http.server` on `127.0.0.1`.
-- **Immutable data models** -- all dataclasses use `frozen=True` to prevent accidental mutation.
-- **Credentials stay local** -- loaded from `~/.mureo/credentials.json` or environment variables. Never sent anywhere except the official ad platform APIs.
+- **Immutable data models** -- state and record models (`StateDocument`, `ActionLogEntry`, `RollbackPlan`, ...) use `frozen=True` to prevent accidental mutation.
+- **Credentials stay local** -- loaded from `~/.mureo/credentials.json` or environment variables. Never sent anywhere except the service each credential belongs to (the official ad platform APIs, and the image-generation API you configure for Creative Studio).
 
 Module layout and system diagrams: **[Architecture Guide →](docs/architecture.md)**
 

@@ -16,24 +16,21 @@ from __future__ import annotations
 
 import logging
 import shutil
-from datetime import datetime, timezone
 
 from mureo.byod.runtime import (
     SUPPORTED_PLATFORMS,
     byod_data_dir,
+    manifest_path,
     read_manifest,
     write_manifest,
 )
+from mureo.core.clock import server_now_iso
 
 logger = logging.getLogger(__name__)
 
 
 class BYODImportError(RuntimeError):
     """Raised when a BYOD operation fails for any reason."""
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def remove_platform(platform: str) -> bool:
@@ -69,7 +66,7 @@ def remove_platform(platform: str) -> bool:
         shutil.rmtree(dst_dir)
 
     if manifest["platforms"]:
-        manifest["imported_on"] = _now_iso()
+        manifest["imported_on"] = server_now_iso()
         write_manifest(manifest)
     else:
         # Last platform removed. Drop the manifest file (so byod_has
@@ -77,8 +74,6 @@ def remove_platform(platform: str) -> bool:
         # user dropped under ~/.mureo/byod/ in place. The previous
         # `clear_all()` here also wiped those — silently surprising for
         # users who staged backup CSVs or notes alongside the manifest.
-        from mureo.byod.runtime import manifest_path
-
         mp = manifest_path()
         if mp.exists():
             mp.unlink()

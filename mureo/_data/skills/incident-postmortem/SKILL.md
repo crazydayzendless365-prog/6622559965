@@ -2,7 +2,7 @@
 name: incident-postmortem
 description: "Close the learning loop after a rescue or incident — reconstruct the timeline from action_log, run root-cause analysis (platform / site / measurement / external), produce a structured postmortem document, distill reusable insights via /learn, and propose preventive guardrails. Use after a /rescue, a CPA spike, a conversion drop, or a runaway-spend event has been handled, or when the user asks for a postmortem, retrospective, root-cause writeup, or requests インシデント振り返り / ポストモーテム / 事後分析 / なぜ起きたのか / 再発防止策. Read-and-document only — makes no ad-platform writes."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
 ---
 
 # Incident Postmortem
@@ -27,7 +27,7 @@ After the fire is out, learn from it. A rescue that is never reflected on repeat
 2. **Reconstruct the timeline** from `action_log` (`mureo_state_get`) plus STRATEGY.md/STATE.json notes (`mureo_strategy_get`). Lay out, in order:
    - **Detection** — when and how the problem surfaced (a daily-check flag, an operator report, an anomaly). Note the detection *lag* — how long the account was off before anyone noticed; a long lag is itself a finding.
    - **Actions taken** — each rescue action with its `metrics_at_action` baseline and timestamp.
-   - **Outcomes** — for each action whose `observation_due` window has now closed (its date is on or before `server_now`'s date), call `mureo_outcome_evaluate` (`before` = that entry's `metrics_at_action`, `after` = current numbers) for a deterministic improved / regressed / inconclusive verdict per action. For actions still inside their window, mark them **still observing** — do not score them (respect `../_mureo-learning/SKILL.md`).
+   - **Outcomes** — for each action whose `observation_due` window has now closed (its date is on or before `server_now`'s date), call `mureo_outcome_evaluate` (`evaluation_of` = that entry's index, `after` = the campaign's `metrics` object from `mureo_state_get`, unchanged (including `period` and `fetched_at`); pass `before` only when the entry recorded no `metrics_at_action` (beside one it is refused: `evaluation_of_conflicts_with_before`)) for a deterministic improved / regressed / inconclusive verdict per action, read off one primary metric. For an action whose observation is still open (no later `evaluation_of` record), then append the evaluation record via `mureo_state_action_log_append`: `evaluation_of` = the same index, `evaluation` = the `evaluation` object the tool returned, **exactly as returned**, and `action` = `"Outcome evaluated"` (a neutral label — the table carries the verdict, so do not restate it in `action`; do not pass `summary` — mureo builds it from the table). For actions still inside their window, mark them **still observing** — do not score them (respect `../_mureo-learning/SKILL.md`).
 
 3. **Root-cause analysis**: Classify the cause into one (or a ranked combination) of four buckets, with the **evidence** for each:
    - **Platform-side** — a budget/CBO change, a disapproval, and on the platforms that price delivery by auction (Google Ads, Meta) a bid-strategy misfire or an auction shift. Evidence: change history, the platform's own unit-cost trend (CPC / CPM where it reports one), delivery diagnostics.

@@ -1,4 +1,4 @@
-"""Static-content guards for the reports period toggle (前日 / 30日, PR-C).
+"""Static-content guards for the reports period toggle (Yesterday / 30 days, PR-C).
 
 The configure UI's reporting dashboard renders a per-window toggle
 (YESTERDAY / LAST_30_DAYS) sourced from the summary's ``periods`` union.
@@ -28,6 +28,23 @@ def _read(name: str) -> str:
     return (_WEB / name).read_text(encoding="utf-8")
 
 
+#: The Reports rendering layer, split three ways by #687. A test that asserts
+#: about symbols on both sides of that split reads the whole layer rather than
+#: guessing which file a given renderer ended up in.
+_REPORTS_LAYER = (
+    "dashboard_reports.js",
+    "dashboard_reports_report.js",
+    "dashboard_reports_overview.js",
+    "dashboard_reports_cards.js",
+    "dashboard_reports_triage.js",
+    "dashboard_reports_state.js",
+)
+
+
+def _read_layer() -> str:
+    return "\n".join(_read(name) for name in _REPORTS_LAYER)
+
+
 @pytest.mark.unit
 def test_app_html_has_period_toggle_container() -> None:
     """The reports head carries the toggle mount point, hidden by default
@@ -40,7 +57,7 @@ def test_app_html_has_period_toggle_container() -> None:
 
 @pytest.mark.unit
 def test_dashboard_js_renders_and_wires_period_toggle() -> None:
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports.js")
     assert "function renderReportsPeriodToggle(" in js
     assert "reports-period-btn" in js
     # The toggle and the active window state must exist.
@@ -52,8 +69,8 @@ def test_summary_request_sends_period_param() -> None:
     """The summary fetch must forward the selected window as ``?period=``
     (encoded), or the backend returns the default passthrough and the
     toggle is inert."""
-    js = _read("dashboard.js")
-    assert "encodeURIComponent(reportsPeriod)" in js
+    js = _read("dashboard_reports.js")
+    assert "encodeURIComponent(REPORTS_VIEW_STATE.reportsPeriod)" in js
     assert '"period="' in js
 
 
@@ -61,15 +78,15 @@ def test_summary_request_sends_period_param() -> None:
 def test_default_window_is_yesterday() -> None:
     """Default view is the prior day — daily-check runs daily, so YESTERDAY
     is what an operator checks first."""
-    js = _read("dashboard.js")
-    assert 'let reportsPeriod = "YESTERDAY"' in js
+    js = _read("dashboard_reports_state.js")
+    assert 'reportsPeriod: "YESTERDAY"' in js
 
 
 @pytest.mark.unit
 def test_toggle_hidden_without_a_real_choice() -> None:
     """A single-window account has nothing to switch — the toggle stays
     hidden rather than showing one lone button."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports.js")
     assert "list.length < 2" in js
 
 
@@ -80,7 +97,7 @@ def test_period_label_keys_referenced() -> None:
     assert "dashboard.reports_period_yesterday" in js
     assert "dashboard.reports_period_last_30_days" in js
     # …and the button still gets its text from the labeller (#556).
-    assert "reportsPeriodLabel(token)" in _read("dashboard.js")
+    assert "reportsPeriodLabel(token)" in _read("dashboard_reports.js")
 
 
 @pytest.mark.unit
@@ -107,7 +124,7 @@ def test_a_window_mureo_does_not_define_is_marked_not_hidden() -> None:
     tab would hide figures mureo really collected; leaving them
     indistinguishable leaves an operator unable to tell which window their
     reports are keyed to. So the button renders, marked, with the reason."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports.js")
     assert "isCanonicalReportsPeriod(token)" in js
     assert '" is-adhoc"' in js
     assert "dashboard.reports_period_adhoc" in js
@@ -154,7 +171,7 @@ def test_report_flags_are_humanized_not_raw() -> None:
     """Free-form snake_case report flags (reports.daily.flags) must be mapped
     to friendly labels, not rendered raw. The dashboard humanizes them via a
     base→i18n-label map with a generic fallback, so a raw tag like
-    `cpa_over_target_logly` never reaches the operator.
+    `cpa_over_target_acme` never reaches the operator.
 
     That the LONGEST base wins and that an unknown code degrades to a
     humanized token rather than a raw i18n key is *executed* by
@@ -164,7 +181,7 @@ def test_report_flags_are_humanized_not_raw() -> None:
     assert "function humanizeReportFlag(" in js
     assert "REPORTS_FLAG_BASES" in js
     # The chip text must go through the humanizer for bare-string flags.
-    assert "humanizeReportFlag(flag)" in _read("dashboard.js")
+    assert "humanizeReportFlag(flag)" in _read("dashboard_reports_report.js")
 
 
 @pytest.mark.unit
@@ -196,7 +213,7 @@ def test_report_flags_get_severity_colored_chips() -> None:
     assert "function reportFlagKind(" in js
     assert '"is-warn"' in js
     assert '"is-danger"' in js
-    assert "reportFlagKind(flag)" in _read("dashboard.js")
+    assert "reportFlagKind(flag)" in _read("dashboard_reports_report.js")
 
 
 @pytest.mark.unit
@@ -205,7 +222,7 @@ def test_reports_index_detail_navigation() -> None:
     client) navigation — not a single-select dropdown. Clicking a card opens
     its detail; a back bar returns to the index. The old <select> is gone."""
     html = _read("app.html")
-    js = _read("dashboard.js")
+    js = _read_layer()
     css = _read("app.css")
     # Index grid + detail container present; old dropdown removed.
     assert "data-reports-clients" in html  # index grid
@@ -231,9 +248,19 @@ def test_reports_index_detail_navigation() -> None:
 @pytest.mark.unit
 def test_reports_single_client_skips_index() -> None:
     """A single-client (OSS) install opens the detail directly — no index page,
-    no back bar — while >1 client (Agency) defaults to the index."""
-    js = _read("dashboard.js")
-    assert "reportsClients.length <= 1" in js
+    no back bar — while >1 client (Agency) defaults to the index.
+
+    "Is there an index at all" moved into ``hasIndex``, which the routing
+    module is handed (see ``tests/js/reports_overview.test.js``): with no
+    index, no entry point — not even the left menu — can route to one.
+    """
+    js = _read("dashboard_reports.js")
+    assert (
+        "REPORTS_VIEW_STATE.reportsClients.length > 1 ||\n"
+        "      archivedReportsClients().length > 0" in js
+    )
+    assert "hasIndex: hasIndex" in js
+    assert "if (!hasIndex) {" in js
     # The back bar only appears when there is an index to return to.
     assert "reportsClients.length > 1" in js
 
@@ -242,7 +269,7 @@ def test_reports_single_client_skips_index() -> None:
 def test_reports_client_card_flags_are_severity_capped() -> None:
     """Client cards reuse the humanized + severity-coloured flag chips, sorted
     most-urgent-first and capped with a +N overflow."""
-    js = _read("dashboard.js")
+    js = _read("dashboard_reports_cards.js")
     assert "REPORTS_CLIENT_FLAG_CAP" in js
     assert "flagSeverityRank" in js
     assert "humanizeReportFlag(flag)" in js

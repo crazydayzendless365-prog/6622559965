@@ -1,6 +1,6 @@
 # BYOD: 自分のアカウントのデータで mureo を試す
 
-OAuth クライアントの登録も、Google Ads Developer Token の申請も、SaaS への
+OAuth クライアントの登録も、Google Ads API のアクセス申請も、SaaS への
 サインアップも要りません。**Google Ads Script でスプレッドシートに書き出す
 （または Meta 広告マネージャからエクスポートする）→ XLSX を mureo に渡す**
 だけで、5分後には Claude Code から `/daily-check` が走ります。
@@ -12,7 +12,7 @@ mureo がこの XLSX を **ローカルのファイルとして読むだけ** �
 > **対応状況 (Phase 2)** Google Ads（mureo の Google Ads Script 経由）と
 > Meta Ads（広告マネージャの Excel エクスポート経由）の 2 プラットフォーム
 > を Sheet bundle で取り込めます。GA4 / Search Console は引き続き Live API
-> 認証で接続するパスを使ってください（`docs/authentication.md` 参照）。
+> 認証で接続するパスを使ってください（`docs/authentication.ja.md` 参照）。
 
 > **対応範囲 — BYOD/デモは mureo-native 専用。** BYOD（および `mureo
 > demo`。デモは合成 BYOD 束にすぎません）は、mureo 自身の CSV ベース
@@ -32,7 +32,7 @@ mureo がこの XLSX を **ローカルのファイルとして読むだけ** �
 ## なぜ BYOD なのか
 
 ローカル完結で広告分析をやるときの最大のハードルは、OAuth の登録と
-Developer Token の審査（数日〜数週間）です。BYOD はそこを丸ごとスキップ
+Google Ads API のアクセス審査（数日〜数週間）です。BYOD はそこを丸ごとスキップ
 できます。
 
 - デモデータではなく、**実アカウントのデータ**で mureo の挙動を試せる
@@ -156,7 +156,7 @@ Next: ask Claude Code: 'Run /daily-check'
 ### Step 4 — Claude Code に診断を依頼
 
 `STRATEGY.md` がある任意のディレクトリで Claude Code を開き
-（なければ `mureo onboard` で生成）、こう打つだけです:
+（なければ Claude Code で `/onboard` を実行して生成）、こう打つだけです:
 
 > Run /daily-check
 
@@ -245,7 +245,7 @@ mureo BYOD は **設計レベルで read-only** です。エージェントは�
 `create_`, `update_`, `delete_`, `remove_`, `add_`, `send_`, `upload_`,
 `pause_`, `resume_`, `enable_`, `disable_`, `apply_`, `publish_`,
 `submit_`, `attach_`, `detach_`, `approve_`, `reject_`, `cancel_`,
-`set_`, `patch_`, `boost_`, `end_`, `duplicate_`, `export_`
+`set_`, `patch_`, `replace_`, `boost_`, `end_`, `duplicate_`, `export_`
 
 末尾の 4 つ（`boost_` / `end_` / `duplicate_` / `export_`）は、上記の
 汎用動詞に一致しない Meta 固有のミューテーション（`boost_post` /
@@ -305,8 +305,8 @@ manifest の不在を検知し、自動的に credentials.json ベースに切�
 | Google Ads Script | `search_terms` | `search_terms.csv` |
 | Meta Ads エクスポート | ヘッダに日付列 + `Campaign name` + `Impressions` を含むシート | `meta_ads/{campaigns,ad_sets,ads,metrics_daily}.csv` |
 
-Google Ads アダプタは上記タブのうち最低 1 つが含まれていれば dispatch
-されます。Meta アダプタは Meta 広告マネージャ式のヘッダを検出した
+Google Ads アダプタは `campaigns` タブがあれば dispatch されます
+（ほかのタブは任意）。Meta アダプタは Meta 広告マネージャ式のヘッダを検出した
 ときだけ dispatch されます。両者は混ざらないように作られていて
 （Google Ads Script は短形の `campaign`、Meta は長形の `Campaign name`
 を使う）、1 つの workbook に両方のデータが入ることはありません。
@@ -315,8 +315,11 @@ Meta エクスポートに配信内訳や属性内訳（Step 2b の *配置 /
 プラットフォーム / デバイスプラットフォーム* や 年齢・性別の行）が
 含まれる場合、アダプタは上記のコア 4 本に加えて
 `ad_set_metrics_daily.csv` / `ad_metrics_daily.csv` /
-`demographics_daily.csv` / `creatives.csv` を書き出します（広告セット別
-/ 広告別 / 属性別のドリルダウンとクリエイティブのメタデータ用）。
+`demographics_daily.csv` / `creatives.csv` を書き出します。
+`demographics_daily.csv` は属性別の内訳レポートに、`creatives.csv` は
+`/creative-refresh` スキルが参照するクリエイティブのメタデータに使われます。
+`ad_set_metrics_daily.csv` と `ad_metrics_daily.csv` は網羅のために
+書き出しているだけで、現在これらを読む mureo のツールはありません。
 
 ---
 
@@ -360,7 +363,7 @@ Sheet bundle の `search_terms` タブは、既存の Google Ads MCP ツール�
 
 ### `Error: <file>: no recognized tabs found`
 
-bundle importer は前述のタブのうち少なくとも 1 つを期待します。
+bundle importer は Google Ads Script の `campaigns` タブ（または Meta 広告マネージャのエクスポート）を期待します。
 Google Ads Script が実際にデータを書き出せているか、スプレッドシートを
 開いてタブを確認してみてください。
 
@@ -374,7 +377,7 @@ Google Ads Script が実際にデータを書き出せているか、スプレ�
 `mureo byod status` を見て、MCP サーバーログに「manifest references X
 but X is missing on disk」という警告が出ていないか確認してください。
 プラットフォームのディレクトリだけ手動で削除してしまった場合は、
-`mureo byod import --replace` で再取り込みするか
+`mureo byod import <file.xlsx> --replace` で再取り込みするか
 `mureo byod remove --<platform>` で manifest を整合させてください。
 
 ---
@@ -384,4 +387,4 @@ but X is missing on disk」という警告が出ていないか確認してく�
 - スクリプトテンプレート: `scripts/sheet-template/README.md`
 - CLI リファレンス: `docs/cli.md`
 - アーキテクチャ: `docs/architecture.md`
-- Live API 認証: `docs/authentication.md`
+- Live API 認証: `docs/authentication.ja.md`

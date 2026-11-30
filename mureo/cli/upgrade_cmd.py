@@ -25,6 +25,11 @@ Design contract
   mode "No module named pip" triggers an ``ensurepip --upgrade``
   bootstrap; every other pip failure is surfaced verbatim so we do not
   silently bypass permission / network errors.
+- pip itself is upgraded (``python -m pip install --upgrade pip``) before
+  the package targets are resolved: pip < 26.2.2 always reads its own
+  vendored certifi, so an outdated pip resolves the upgrade over a trust
+  store that may still carry a compromised root. A failed self-upgrade is
+  reported on stderr and the package upgrade still runs.
 - pip's stdout / stderr is streamed straight through to the terminal
   (no capture) so progress and error context reach the operator.
 - pip's exit code is propagated as the CLI exit code, enabling
@@ -38,7 +43,6 @@ import re
 import shlex
 import subprocess
 import sys
-from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,7 +52,24 @@ if TYPE_CHECKING:
 
 import typer
 
-from mureo.pip_env import pip_subprocess_env
+from mureo.auth_setup import install_credential_guard
+from mureo.cli.native_skills import install_native_skills
+from mureo.cli.service_cmd import _resolve_backend
+from mureo.cli.setup_cmd import install_skills
+from mureo.cli.setup_codex import install_codex_credential_guard
+from mureo.cli.skill_status import (
+    SKILLS_CURRENT,
+    SKILLS_STALE,
+    detect_workflow_skills,
+)
+from mureo.credential_guard import is_guard_entry
+from mureo.installed_packages import canonicalise, discover_all_mureo_packages
+from mureo.pip_env import (
+    pip_install_cmd,
+    pip_self_upgrade_cmd,
+    pip_subprocess_env,
+)
+from mureo.web.service import SERVICE_PORT
 
 upgrade_app = typer.Typer(
     name="upgrade",
@@ -58,9 +79,6 @@ upgrade_app = typer.Typer(
     ),
     invoke_without_command=True,
 )
-
-# PEP 503: lowercase, separators normalised to '-'.
-_NORMALIZE_RE = re.compile(r"[-_.]+")
 
 # Accept either ``name`` or ``name==version``. Names are PEP 503 canonical
 # form only (lowercase letters, digits, ``-``), and version uses the
@@ -72,19 +90,6 @@ _PACKAGE_SPEC_RE = re.compile(
 )
 
 
-def _canonicalise(name: str) -> str:
-    """Return the PEP 503 canonical form of ``name``."""
-
-    return _NORMALIZE_RE.sub("-", name).lower()
-
-
-def _is_mureo_package(name: str) -> bool:
-    """Return True iff ``name`` is ``mureo`` or ``mureo-<rest>``."""
-
-    canonical = _canonicalise(name)
-    return canonical == "mureo" or canonical.startswith("mureo-")
-
-
 def _validate_spec(spec: str) -> str:
     """Return the canonicalised spec, or raise ``typer.BadParameter``."""
 
@@ -92,9 +97,9 @@ def _validate_spec(spec: str) -> str:
     # Lowercase only the name portion; preserve version exactly.
     if "==" in spec:
         name_part, _, version_part = spec.partition("==")
-        canonical = f"{_canonicalise(name_part)}=={version_part}"
+        canonical = f"{canonicalise(name_part)}=={version_part}"
     else:
-        canonical = _canonicalise(spec)
+        canonical = canonicalise(spec)
     if not _PACKAGE_SPEC_RE.match(canonical):
         msg = (
             f"Refusing to upgrade {spec!r}: package spec must match "
@@ -103,35 +108,6 @@ def _validate_spec(spec: str) -> str:
         )
         raise typer.BadParameter(msg)
     return canonical
-
-
-def _discover_all_mureo_packages() -> list[str]:
-    """Return canonical names of every ``mureo`` / ``mureo-*`` dist found.
-
-    Walks ``importlib.metadata.distributions()`` and dedupes after PEP 503
-    canonicalisation. The result is deterministic: ``mureo`` first (if
-    present), then the rest sorted alphabetically.
-    """
-
-    seen: set[str] = set()
-    for dist in metadata.distributions():
-        try:
-            # ``Distribution.name`` (3.10+) routes through ``metadata`` but
-            # tolerates a few of the more common dist-info quirks. We still
-            # wrap it because a single broken dist-info in the venv must
-            # not crash ``mureo upgrade --all``.
-            name = dist.name
-        except Exception:
-            continue
-        if not name or not _is_mureo_package(name):
-            continue
-        seen.add(_canonicalise(name))
-    ordered: list[str] = []
-    if "mureo" in seen:
-        ordered.append("mureo")
-        seen.discard("mureo")
-    ordered.extend(sorted(seen))
-    return ordered
 
 
 def _pip_is_available() -> tuple[bool, str]:
@@ -166,18 +142,79 @@ def _bootstrap_pip() -> int:
     return proc.returncode
 
 
+def _ensure_pip_available() -> None:
+    """Make sure ``python -m pip`` works; raise ``typer.Exit`` otherwise.
+
+    Only "No module named pip" triggers an ``ensurepip`` bootstrap; every
+    other failure is surfaced verbatim.
+    """
+
+    ok, stderr = _pip_is_available()
+    if ok:
+        return
+    if "No module named pip" not in stderr:
+        typer.echo(f"`python -m pip --version` failed:\n{stderr}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(
+        "pip is not available in this venv — bootstrapping with ensurepip...",
+        err=True,
+    )
+    rc = _bootstrap_pip()
+    if rc != 0:
+        typer.echo(
+            f"ensurepip failed with exit code {rc}; aborting upgrade.",
+            err=True,
+        )
+        raise typer.Exit(code=rc)
+    # Verify the bootstrap actually wired pip in — broken site-packages /
+    # stale ``__pycache__`` can leave the venv in a state where ensurepip
+    # succeeds but ``import pip`` still fails.
+    ok_after, stderr_after = _pip_is_available()
+    if not ok_after:
+        typer.echo(
+            "ensurepip succeeded but `python -m pip --version` is "
+            f"still failing:\n{stderr_after}",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+
+def _run_pip_self_upgrade() -> int:
+    """Invoke ``pip install --upgrade pip``; return exit code.
+
+    pip < 26.2.2 always loads its vendored certifi, ignoring the OS trust
+    store, so the pip that resolves the upgrade must itself be current
+    before the mureo packages are resolved. In a pipx venv without pip,
+    ``_ensure_pip_available`` has already installed it via ensurepip, and
+    ``sys.executable -m pip`` resolves to that copy, so it is the one to
+    upgrade. A failure (non-zero exit or ``OSError``) is reported on stderr
+    and returns non-zero; the caller still runs the package upgrade.
+    """
+
+    try:
+        # UTF-8 child stdio for the same reason as _run_pip_install.
+        rc = subprocess.run(
+            pip_self_upgrade_cmd(), env=pip_subprocess_env(), check=False
+        ).returncode
+        failure = f"exit code {rc}"
+    except OSError as exc:
+        rc = 1
+        failure = type(exc).__name__
+    if rc != 0:
+        # Not fatal: the package upgrade still runs with the pip that is
+        # already installed, so the operator is no worse off than before.
+        typer.echo(
+            f"pip self-upgrade failed with {failure}; "
+            "continuing with the installed pip.",
+            err=True,
+        )
+    return rc
+
+
 def _run_pip_install(targets: list[str]) -> int:
     """Invoke ``pip install --upgrade -- <targets>``; return exit code."""
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--upgrade",
-        "--",
-        *targets,
-    ]
+    cmd = pip_install_cmd(targets)
     # UTF-8 child stdio so streaming pip output to a cp932 console never crashes
     # pip on a non-cp932 char (e.g. U+00B7 in a package's metadata). See pip_env.
     proc = subprocess.run(cmd, env=pip_subprocess_env(), check=False)
@@ -191,7 +228,7 @@ def _resolve_targets(packages: list[str], upgrade_all: bool) -> list[str]:
         msg = "`--all` cannot be combined with explicit package names."
         raise typer.BadParameter(msg)
     if upgrade_all:
-        targets = _discover_all_mureo_packages()
+        targets = discover_all_mureo_packages()
         if "mureo" not in targets:
             # mureo itself must always be upgraded under --all even if its
             # dist metadata is hidden for some reason (e.g. editable installs
@@ -218,8 +255,6 @@ def _refresh_deployed_skills() -> None:
     if not dest.exists():
         return
     try:
-        from mureo.cli.setup_cmd import install_skills
-
         count, where = install_skills()
         typer.echo(f"Refreshed {count} skills at {where}.")
     except Exception as exc:  # noqa: BLE001 — refresh is best-effort
@@ -241,8 +276,6 @@ def _refresh_native_skills() -> None:
     bundle refresh, which only targets Claude today). Best-effort: a failure is
     reported but never fails the upgrade.
     """
-    from mureo.cli.native_skills import install_native_skills
-
     for dest in (
         Path.home() / ".claude" / "skills",
         Path.home() / ".codex" / "skills",
@@ -261,6 +294,52 @@ def _refresh_native_skills() -> None:
             )
 
 
+def _report_skill_freshness() -> None:
+    """Say which mureo the deployed workflow skills are actually from (#728).
+
+    The refresh above only rewrites ``~/.claude/skills``, and only when it
+    already exists — a Codex install, or an upgrade done with plain
+    ``pip install -U mureo`` instead of this command, leaves the deployed
+    copies exactly where they were. Nothing then said so: the copies keep
+    working, wrongly, against tools that moved on, and the dashboard's basic
+    setup row read ✓ for a 0.10.39 skill on a 0.17 install.
+
+    So every host skills directory that exists gets one line naming its state.
+    The fix is the ordinary install, minus the OAuth it does not need:
+    ``mureo setup <host> --skip-auth``. Best-effort like its neighbours —
+    a report can never fail an upgrade that already landed.
+    """
+    hosts: tuple[tuple[str, Path], ...] = (
+        ("claude-code", Path.home() / ".claude" / "skills"),
+        ("codex", Path.home() / ".codex" / "skills"),
+    )
+    for host, dest in hosts:
+        if not dest.exists():
+            continue
+        try:
+            status = detect_workflow_skills(dest)
+        except Exception as exc:  # noqa: BLE001 — never fails the upgrade
+            # Named, not swallowed: a silent skip here is indistinguishable
+            # from an up-to-date set, which is the very confusion this report
+            # exists to end.
+            typer.echo(
+                f"Workflow skills: could not check {host} ({type(exc).__name__}).",
+                err=True,
+            )
+            continue
+        fix = f"run: mureo setup {host} --skip-auth"
+        if status.state == SKILLS_CURRENT:
+            typer.echo(f"Workflow skills: up to date ({status.expected_version}).")
+        elif status.state == SKILLS_STALE:
+            installed = status.installed_version or "an unknown version"
+            typer.echo(
+                f"Workflow skills: stale ({installed} installed, "
+                f"{status.expected_version} shipped) — {fix}"
+            )
+        else:
+            typer.echo(f"Workflow skills: incomplete — {fix}")
+
+
 def _restart_managed_service() -> None:
     """Restart the always-on configure daemon so it loads the new code.
 
@@ -270,9 +349,6 @@ def _restart_managed_service() -> None:
     otherwise. Best-effort: never fails the upgrade.
     """
     try:
-        from mureo.cli.service_cmd import _resolve_backend
-        from mureo.web.service import SERVICE_PORT
-
         backend = _resolve_backend()
     except Exception:  # noqa: BLE001 — unsupported platform / no backend; nothing to do
         return
@@ -309,13 +385,15 @@ def _has_installed_guard(config: Path) -> bool:
     must not count as "installed", because the refresh below would then
     re-append a guard the user deliberately removed. Checks the nested
     ``hooks.PreToolUse`` list (Claude settings.json / current Codex
-    hooks.json) and the legacy Codex top-level ``PreToolUse`` list.
+    hooks.json). The top-level ``PreToolUse`` list a pre-#393 mureo wrote
+    to Codex hooks.json counts only while the nested key has never been
+    written: that is how such an install gets a working nested guard on
+    upgrade, and once the nested list exists (even emptied by a remove)
+    the stranded list no longer brings the guard back.
     Unreadable or malformed files count as "not installed" — the refresh
     then skips them instead of poking an installer at a file it would
     refuse anyway.
     """
-    from mureo.credential_guard import is_guard_entry
-
     try:
         data = json.loads(config.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
@@ -326,7 +404,8 @@ def _has_installed_guard(config: Path) -> bool:
     hooks = data.get("hooks")
     if isinstance(hooks, dict) and isinstance(hooks.get("PreToolUse"), list):
         candidates.extend(hooks["PreToolUse"])
-    if isinstance(data.get("PreToolUse"), list):
+    nested_written = isinstance(hooks, dict) and "PreToolUse" in hooks
+    if isinstance(data.get("PreToolUse"), list) and not nested_written:
         candidates.extend(data["PreToolUse"])
     return any(is_guard_entry(entry) for entry in candidates)
 
@@ -342,9 +421,6 @@ def _refresh_credential_guard() -> None:
     (re)installs the guard someone deliberately removed. Best-effort: a
     failure is reported but never fails the upgrade.
     """
-    from mureo.auth_setup import install_credential_guard
-    from mureo.cli.setup_codex import install_codex_credential_guard
-
     surfaces: list[tuple[Path, Callable[[], Path | None]]] = [
         (Path.home() / ".claude" / "settings.json", install_credential_guard),
         (Path.home() / ".codex" / "hooks.json", install_codex_credential_guard),
@@ -370,12 +446,15 @@ def _post_upgrade_refresh() -> None:
     credential-guard hooks, and any always-on daemon otherwise keep the
     pre-upgrade version: skills are not re-copied, stale hooks stay in the host
     configs, and the daemon holds old code in memory. Refresh all of them so
-    ``mureo upgrade`` is a single, reliable step.
+    ``mureo upgrade`` is a single, reliable step, then report on the one the
+    refresh cannot always finish — the deployed skills of a host it does not
+    write to (#728).
     """
     _refresh_deployed_skills()
     _refresh_native_skills()
     _refresh_credential_guard()
     _restart_managed_service()
+    _report_skill_freshness()
 
 
 @upgrade_app.callback(invoke_without_command=True)
@@ -401,7 +480,7 @@ def upgrade(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Print the pip command that would run; do not invoke pip.",
+        help="Print the pip commands that would run; do not invoke pip.",
     ),
     no_refresh: bool = typer.Option(
         False,
@@ -418,51 +497,18 @@ def upgrade(
 
     targets = _resolve_targets(packages or [], all_)
 
-    cmd_preview = [
-        sys.executable,
-        "-m",
-        "pip",
-        "install",
-        "--upgrade",
-        "--",
-        *targets,
-    ]
     if dry_run:
         # shlex.join keeps the preview shell-safe and copy-pasteable —
         # ``sys.executable`` on macOS pipx installs typically contains
         # spaces (e.g. ``Library/Application Support/pipx/...``).
-        typer.echo(shlex.join(cmd_preview))
+        typer.echo(shlex.join(pip_self_upgrade_cmd()))
+        typer.echo(shlex.join(pip_install_cmd(targets)))
         return
 
-    ok, stderr = _pip_is_available()
-    if not ok:
-        if "No module named pip" in stderr:
-            typer.echo(
-                "pip is not available in this venv — bootstrapping with "
-                "ensurepip...",
-                err=True,
-            )
-            rc = _bootstrap_pip()
-            if rc != 0:
-                typer.echo(
-                    f"ensurepip failed with exit code {rc}; aborting upgrade.",
-                    err=True,
-                )
-                raise typer.Exit(code=rc)
-            # Verify the bootstrap actually wired pip in — broken
-            # site-packages / stale ``__pycache__`` can leave the venv in a
-            # state where ensurepip succeeds but ``import pip`` still fails.
-            ok_after, stderr_after = _pip_is_available()
-            if not ok_after:
-                typer.echo(
-                    "ensurepip succeeded but `python -m pip --version` is "
-                    f"still failing:\n{stderr_after}",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-        else:
-            typer.echo(f"`python -m pip --version` failed:\n{stderr}", err=True)
-            raise typer.Exit(code=1)
+    _ensure_pip_available()
+
+    # A failed self-upgrade is reported inside and never stops the upgrade.
+    _run_pip_self_upgrade()
 
     rc = _run_pip_install(targets)
     if rc != 0:

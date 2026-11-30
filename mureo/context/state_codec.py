@@ -3,7 +3,8 @@
 Both directions of one contract. :func:`parse_state` and :func:`render_state`
 are inverses, and every field of the schema appears exactly twice — once in
 each — so the optionality rules that keep a round-trip byte-stable (emit
-``metrics`` / ``ads`` / ``periods`` / ``conversion_action_types`` only when
+``metrics`` / ``ads`` / ``periods`` / ``daily`` / ``conversion_action_types``
+only when
 they are actually present) can only be checked with both halves in front of
 you. Keeping them apart would let the two sides drift, and drift here silently
 rewrites an operator's STATE.json.
@@ -12,23 +13,68 @@ Extracted verbatim from :mod:`mureo.context.state`, which keeps the file /
 lock / merge layer its name promises. Every public name here is re-exported
 from that module, so no caller had to move.
 
-The read side has two modes and the distinction is load-bearing:
+The read side has two modes:
 
-- ``strict=True`` is the **writer contract** — a nonconforming entry raises,
-  exactly as it always has.
-- ``strict=False`` is the **read-only Reports view** — a nonconforming entry
-  is skipped and logged at DEBUG (never WARNING: the dashboard re-parses on
+- ``strict=True`` is the **writer contract** — what is left of
+  "nonconforming raises" (below) raises: an ``action_log`` entry or a
+  ``decisions`` record that is not an object.
+- ``strict=False`` is the **read-only Reports view** — such an entry is
+  skipped and logged at DEBUG (never WARNING: the dashboard re-parses on
   every poll, so a per-entry warning would flood the daemon log), so one
-  hand-authored campaign cannot blank out a whole document.
+  hand-authored entry cannot blank out a whole document.
 
 Each tolerant branch documents its own reasoning below.
 
-Dependency-free beyond stdlib and the frozen ``mureo.context.models``
-dataclasses — the same discipline :mod:`mureo.context.platform_accounts`
-keeps, and for the same reason: ``mureo.core.__init__`` ->
-``runtime_context`` -> ``state_store`` -> ``mureo.context.state`` is a real
-import chain, so a module inside it that reached back into ``mureo.core``
-would close the cycle.
+``action_log`` was the first exception to "nonconforming raises" (#859). The log is
+the operator's append-only history and its indices are positional
+(``rollback_of`` / ``evaluation_of``), so no object entry can block a write.
+Both modes build every object entry the same way (see
+:mod:`mureo.context._action_log_codec`): an entry missing a required key
+(``timestamp`` / ``action`` / ``platform``), holding a non-string one, or
+carrying keys the codec does not know is kept IN PLACE — those required
+fields read as ``""`` — and its unknown and required keys are written back as
+found (known keys are normalised by the model exactly as before). An entry
+the model refuses (a malformed ``approval`` included) is kept OPAQUE: only its
+required keys and linking fields are read, and it is written back verbatim
+in full. Strict mode refuses only an entry that is not an object and
+tolerant mode skips only that (invalid JSON is refused before any of this,
+in both).
+
+``platforms`` / ``campaigns`` / ``ads`` entries follow the same rule (#881):
+both modes build every object entry the same way, keep a hand-authored one
+with its on-disk dict and write it back in that shape, and keep a
+``campaigns`` / ``ads`` value the model cannot represent inside the
+enclosing entry, written back verbatim until a mureo writer replaces it —
+see :mod:`mureo.context._platform_codec`.
+
+``decisions`` records follow it too (#882): both modes keep a record the
+model refuses OPAQUE, in place, written back verbatim, and no reader matches
+it; a record the model takes keeps keys the codec does not know and writes
+them back — see :mod:`mureo.context._decision_codec`. Strict mode refuses
+only a record that is not an object and tolerant mode skips only that.
+
+A section with no enclosing entry to be kept in (#882) — a top-level
+``campaigns`` that is not a list of objects, a ``platforms`` that is not an
+object or holding a value that is not one, a ``decisions`` that is not a
+list — is kept on the document itself, :attr:`StateDocument.raw` (its shape
+is defined there), in both modes. :func:`render_state` writes it back
+verbatim while the model's section is still what the parser left, and lets
+the model's value win once a writer has filled ``campaigns`` / ``platforms``;
+a kept ``decisions`` / ``action_log`` is never replaced (the writers refuse
+to record into it, and :func:`_refuse_rewrite_of_kept` is the last line).
+The one difference
+between the modes: the read-only view still reads the object entries of a
+top-level ``campaigns`` list that also holds non-objects (it is never
+written back). Every kept item — a section, a platform value, a refused
+decision record — is logged once at DEBUG, by type, never by value: the
+read-only Reports view reads strictly on every poll, so a WARNING would
+flood the log. Only a top-level value that is not an object is still
+refused.
+
+Dependency-free beyond stdlib, the frozen ``mureo.context.models``
+dataclasses and the private codec modules beside it — the same discipline
+:mod:`mureo.context.platform_accounts` keeps, and for the same reason: every
+consumer can import it without an import cycle.
 """
 
 from __future__ import annotations
@@ -37,17 +83,53 @@ import copy
 import json
 import logging
 from dataclasses import fields as dataclass_fields
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from mureo.context._action_log_codec import (
+    ACTION_LOG_KNOWN_KEYS,
+    action_log_entry_to_dict,
+    parse_action_log_entry,
+)
+from mureo.context._decision_codec import (
+    DECISION_KNOWN_KEYS,
+    decision_to_dict,
+    parse_decisions,
+)
+from mureo.context._platform_codec import (
+    AD_KNOWN_KEYS,
+    CAMPAIGN_KNOWN_KEYS,
+    PLATFORM_KNOWN_KEYS,
+    is_object_list,
+    parse_campaigns,
+    parse_not_collected,
+    parse_platform,
+    platform_state_to_dict,
+    snapshot_to_dict,
+)
+from mureo.context._preserve import KEPT_REWRITE_MESSAGE
+from mureo.context.decisions import DecisionRecord
+from mureo.context.display_codec import (
+    display_contract_to_dict,
+    parse_display_contract,
+)
 from mureo.context.models import (
-    NOT_COLLECTED_REASON_MAX_CHARS,
     ActionLogEntry,
     AdState,
     BatchRecord,
     CampaignSnapshot,
+    DisplayBreakdown,
+    DisplayBreakdownRow,
+    DisplayContract,
+    DisplayHighlight,
+    DisplayProposal,
+    DisplayStatedValue,
     PlatformState,
     StateDocument,
 )
+from mureo.context.settings import SETTINGS_COVERAGE, parse_settings, settings_to_dict
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -86,82 +168,96 @@ _CODEC_COVERAGE: tuple[tuple[type, frozenset[str], str], ...] = (
                 "platforms",
                 "action_log",
                 "reports",
+                "workspace_not_collected",
                 "batches",
+                "display",
+                "decisions",
+                "settings",
+                # Not an on-disk key: the on-disk values of the sections the
+                # model cannot hold, keyed by section name (#882).
+                "raw",
             }
         ),
         "parse_state / render_state",
     ),
     (
         PlatformState,
-        frozenset(
-            {
-                "account_id",
-                "campaigns",
-                "totals",
-                "metrics_period",
-                "periods",
-                "conversion_action_types",
-                "not_collected",
-            }
-        ),
-        "parse_state / _platform_state_to_dict",
+        # ``raw`` is not an on-disk key: it IS the on-disk dict (#881).
+        PLATFORM_KNOWN_KEYS | {"raw"},
+        "_platform_codec.parse_platform / .platform_state_to_dict",
     ),
     (
         ActionLogEntry,
-        frozenset(
-            {
-                "timestamp",
-                "action",
-                "platform",
-                "campaign_id",
-                "ad_id",
-                "entity_type",
-                "entity_id",
-                "summary",
-                "command",
-                "metrics_at_action",
-                "observation_due",
-                "reversible_params",
-                "rollback_of",
-                "evaluation_of",
-                "batch_id",
-                "origin",
-                "external_id",
-                "occurred_at",
-            }
-        ),
-        "_parse_action_log_entry / _action_log_entry_to_dict",
+        # ``raw`` is not an on-disk key: it IS the on-disk dict (#859).
+        ACTION_LOG_KNOWN_KEYS | {"raw"},
+        "_action_log_codec.parse_action_log_entry / .action_log_entry_to_dict",
+    ),
+    (
+        DecisionRecord,
+        # ``raw`` is not an on-disk key: it IS the on-disk dict (#882).
+        DECISION_KNOWN_KEYS | {"raw"},
+        "_decision_codec.parse_decisions / .decision_to_dict",
     ),
     (
         CampaignSnapshot,
-        frozenset(
-            {
-                "campaign_id",
-                "campaign_name",
-                "status",
-                "bidding_strategy_type",
-                "bidding_details",
-                "daily_budget",
-                "monthly_budget",
-                "device_targeting",
-                "campaign_goal",
-                "notes",
-                "metrics",
-                "ads",
-            }
-        ),
-        "_parse_campaign / _snapshot_to_dict",
+        CAMPAIGN_KNOWN_KEYS | {"raw"},
+        "_platform_codec.parse_campaign / .snapshot_to_dict",
     ),
     (
         AdState,
-        frozenset({"ad_id", "name", "status", "effective_status", "as_of"}),
-        "_parse_ad / _ad_state_to_dict",
+        AD_KNOWN_KEYS | {"raw"},
+        "_platform_codec.parse_ad / .ad_state_to_dict",
     ),
     (
         BatchRecord,
         frozenset({"batch_id", "label", "started_at", "ended_at"}),
         "_parse_batches / _batch_record_to_dict",
     ),
+    # The display contract (#706). Its two halves live in
+    # ``mureo.context.display_codec`` — this file is at the repo's size limit
+    # — but the coverage check stays here, so the omission is still loud from
+    # a bare ``import mureo``.
+    (
+        DisplayContract,
+        frozenset(
+            {
+                "nav_message",
+                "highlights",
+                "proposals",
+                "breakdown",
+                "stated_values",
+                "source",
+                "generated_at",
+            }
+        ),
+        "display_codec.parse_display_contract / .display_contract_to_dict",
+    ),
+    (
+        DisplayHighlight,
+        frozenset({"tone", "text"}),
+        "display_codec._parse_highlights / ._highlight_to_dict",
+    ),
+    (
+        DisplayProposal,
+        frozenset({"title", "body", "status", "date"}),
+        "display_codec._parse_proposals / ._proposal_to_dict",
+    ),
+    (
+        DisplayBreakdown,
+        frozenset({"campaigns", "adgroups"}),
+        "display_codec._parse_breakdown / ._breakdown_to_dict",
+    ),
+    (
+        DisplayBreakdownRow,
+        frozenset({"name", "spend", "mcpa", "target_cpa", "state", "note"}),
+        "display_codec._parse_breakdown_rows / ._breakdown_row_to_dict",
+    ),
+    (
+        DisplayStatedValue,
+        frozenset({"label", "value"}),
+        "display_codec._parse_stated_values / ._stated_value_to_dict",
+    ),
+    SETTINGS_COVERAGE,
 )
 
 
@@ -189,181 +285,137 @@ def _assert_codec_coverage() -> None:
 _assert_codec_coverage()
 
 
-# Required campaign fields
-_CAMPAIGN_REQUIRED_FIELDS: tuple[str, ...] = (
-    "campaign_id",
-    "campaign_name",
-    "status",
-)
+def _kept_section(section: str, value: Any) -> dict[str, Any]:
+    """``{section: value}`` for :attr:`StateDocument.raw`, logged once (#882).
 
-
-def _parse_ad(a: dict[str, Any]) -> AdState:
-    """Create an :class:`AdState` from a dict (``ad_id`` required).
-
-    ``ad_id`` is type-checked, not merely present-checked: it is the key every
-    later run matches on to diff statuses, so a hand-edited numeric id would
-    silently never match the string ids the platforms return.
+    The log names the section and the value's type, never the value: it is
+    content an operator or an agent wrote by hand. DEBUG, not WARNING: the
+    read-only Reports view reads strictly on every poll.
     """
-    if not isinstance(a, dict) or "ad_id" not in a:
-        raise ValueError(f"Ad is missing required field 'ad_id': {a}")
-    if not isinstance(a["ad_id"], str) or not a["ad_id"]:
-        raise ValueError(f"Ad 'ad_id' must be a non-empty string: {a}")
-    return AdState(
-        ad_id=a["ad_id"],
-        name=a.get("name"),
-        status=a.get("status"),
-        effective_status=a.get("effective_status"),
-        as_of=a.get("as_of"),
+    logger.debug(
+        "keeping the %r section as found: the model cannot hold a %s there",
+        section,
+        type(value).__name__,
     )
+    return {section: value}
 
 
-def _parse_ads(raw: Any, *, strict: bool) -> tuple[AdState, ...] | None:
-    """Parse a campaign's ``ads`` list (#468).
+def _parse_top_level_campaigns(
+    raw: Any, *, strict: bool
+) -> tuple[tuple[CampaignSnapshot, ...], dict[str, Any]]:
+    """Parse the legacy v1 top-level ``campaigns`` list, and what is kept.
 
-    Returns ``None`` when the key is absent — "ad-level status was never
-    fetched", which must stay distinguishable from ``()`` ("fetched, no ads").
-    ``strict=True`` raises on a nonconforming entry (the writer contract);
-    ``strict=False`` skips it, so one hand-authored ad cannot blank out a
-    whole document for the read-only Reports view.
+    Every object entry is built the same way in both modes (#881, see
+    :func:`mureo.context._platform_codec.parse_campaign`). A value that is
+    not a list of objects has no enclosing entry to be kept in, so it is
+    kept on the document instead, in both modes (#882), and returned under
+    ``"campaigns"`` for :attr:`StateDocument.raw`. ``strict=True`` (the
+    writers) reads ``campaigns`` as ``()``, so the kept value is what is
+    written back; ``strict=False`` (the read-only view, never written back)
+    still reads the object entries of a list, skipping the others at DEBUG
+    by type.
+    """
+    if is_object_list(raw):
+        return parse_campaigns(raw), {}
+    kept = _kept_section("campaigns", raw)
+    if strict or not isinstance(raw, list):
+        return (), kept
+    for item in raw:
+        if not isinstance(item, dict):
+            logger.debug(
+                "skipping a non-object top-level 'campaigns' entry (%s)",
+                type(item).__name__,
+            )
+    return parse_campaigns(raw), kept
+
+
+def _parse_platforms(
+    raw: Any,
+) -> tuple[dict[str, PlatformState] | None, dict[str, Any]]:
+    """Parse the v2 ``platforms`` section, and what is kept (#882).
+
+    ``None`` when it is absent. Every object entry is built the same way in
+    both modes (#881, see :func:`mureo.context._platform_codec.
+    parse_platform`). ``platforms`` that is not an object reads as ``None``
+    and is kept whole; a platform value that is not an object is left out of
+    ``platforms``, and the whole object is kept so the value is written back
+    at its original position — the two shapes :attr:`StateDocument.raw`
+    defines for ``"platforms"``.
     """
     if raw is None:
-        return None
-    if not isinstance(raw, list):
-        if strict:
-            raise ValueError(f"Campaign 'ads' must be a list: {raw!r}")
-        logger.debug("skipping non-list campaign 'ads' value: %r", raw)
-        return None
-    if strict:
-        return tuple(_parse_ad(a) for a in raw)
-    parsed: list[AdState] = []
-    for a in raw:
-        try:
-            parsed.append(_parse_ad(a))
-        except (ValueError, KeyError, TypeError) as exc:
-            # DEBUG, not WARNING — see _parse_campaigns.
-            logger.debug("skipping unparseable ad entry: %s", exc)
-    return tuple(parsed)
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, _kept_section("platforms", raw)
+    platforms: dict[str, PlatformState] = {}
+    for platform_key, platform_data in raw.items():
+        if isinstance(platform_data, dict):
+            platforms[platform_key] = parse_platform(platform_key, platform_data)
+            continue
+        # DEBUG for the reason ``_kept_section`` gives.
+        logger.debug(
+            "keeping a 'platforms' value as found: the model cannot hold a %s there",
+            type(platform_data).__name__,
+        )
+    return platforms, ({} if len(platforms) == len(raw) else {"platforms": raw})
 
 
-def _parse_campaigns(
-    raw: list[dict[str, Any]], *, strict: bool
-) -> tuple[CampaignSnapshot, ...]:
-    """Parse a campaign list.
+def _parse_decisions_section(
+    raw: Any, *, strict: bool
+) -> tuple[tuple[DecisionRecord, ...], dict[str, Any]]:
+    """Parse the ``decisions`` section, and what is kept (#882).
 
-    ``strict=True`` (the canonical contract relied on by every writer) raises
-    on the first nonconforming entry. ``strict=False`` skips entries that fail
-    validation, logging each one — used only by the read-only Reports view so a
-    single variant/hand-authored campaign cannot blank out a whole document
-    (whose platforms/periods/reports the dashboard actually renders).
+    Absent reads as empty in both modes — every document written before this
+    section existed has no key, and that is not a defect to report. A value
+    that is not a list reads as ``()`` and is kept whole; a list is parsed by
+    :func:`mureo.context._decision_codec.parse_decisions`, which keeps every
+    object record in place.
     """
-    if strict:
-        return tuple(_parse_campaign(c, strict=True) for c in raw)
-    parsed: list[CampaignSnapshot] = []
-    for c in raw:
-        try:
-            parsed.append(_parse_campaign(c, strict=False))
-        except (ValueError, KeyError, TypeError) as exc:
-            # DEBUG, not WARNING: the read-only Reports view re-parses on every
-            # poll, so a per-entry WARNING would flood the log for a STATE.json
-            # with many nonconforming (e.g. legacy / hand-authored) campaigns.
-            logger.debug("skipping unparseable campaign entry: %s", exc)
-    return tuple(parsed)
+    if raw is None:
+        return (), {}
+    if not isinstance(raw, list):
+        return (), _kept_section("decisions", raw)
+    return parse_decisions(raw, strict=strict), {}
 
 
 def _parse_action_log(
-    raw: list[dict[str, Any]], *, strict: bool
-) -> tuple[ActionLogEntry, ...]:
-    """Parse the action_log list.
+    raw: Any, *, strict: bool
+) -> tuple[tuple[ActionLogEntry, ...], dict[str, Any]]:
+    """Parse the action_log list, and what is kept (#882).
 
-    ``strict=True`` (the writer contract) raises on the first entry missing a
-    required field (``timestamp`` / ``action`` / ``platform``). ``strict=False``
-    skips such entries, logging each — used only by the read-only Reports view
-    so a single old / hand-authored entry (e.g. one written before those fields
-    were required) cannot blank out a whole document.
+    ``null`` reads as empty, as for ``decisions``: writing ``[]`` over it
+    loses nothing. Any other value that is not a list reads as ``()`` in both
+    modes and is kept on :attr:`StateDocument.raw`, logged once at DEBUG by
+    type, so it cannot block a write to another section;
+    :func:`mureo.context.state.append_action_log` refuses to record an entry
+    over it.
+
+    Both modes keep every object entry IN PLACE (#859): the log is
+    append-only and ``rollback_of`` / ``evaluation_of`` are positional, so the
+    writer and the read-only view must see the same indices, and both build
+    each entry identically (see
+    :func:`mureo.context._action_log_codec.parse_action_log_entry`).
+
+    Within a list, ``strict=True`` (the writer contract) raises only on an
+    entry that is not an object. ``strict=False`` skips such an entry,
+    logging it, so one cannot blank out a whole document in the read-only
+    Reports view.
     """
+    if raw is None:
+        return (), {}
+    if not isinstance(raw, list):
+        return (), _kept_section("action_log", raw)
     if strict:
-        return tuple(_parse_action_log_entry(e) for e in raw)
+        return tuple(parse_action_log_entry(e) for e in raw), {}
     parsed: list[ActionLogEntry] = []
     for e in raw:
         try:
-            parsed.append(_parse_action_log_entry(e))
-        except (ValueError, KeyError, TypeError) as exc:
-            # DEBUG, not WARNING — see _parse_campaigns: avoid per-render log
-            # flood from a STATE.json with many nonconforming action_log entries.
+            parsed.append(parse_action_log_entry(e))
+        except ValueError as exc:
+            # DEBUG, not WARNING: the read-only Reports view re-parses on
+            # every poll, so a per-entry WARNING would flood the log for a
+            # STATE.json with many nonconforming action_log entries.
             logger.debug("skipping unparseable action_log entry: %s", exc)
-    return tuple(parsed)
-
-
-def _platform_account_id(
-    platform_key: str, platform_data: dict[str, Any], *, strict: bool
-) -> str:
-    """Resolve a platform's ``account_id``.
-
-    ``strict=True`` (the writer contract) requires the key — a missing
-    ``account_id`` raises ``KeyError`` exactly as before. ``strict=False``
-    (the read-only Reports view) defaults a missing ``account_id`` to ``""``
-    so an agent-/hand-authored STATE.json that omitted it still renders its
-    platforms/totals/periods instead of blanking the whole dashboard. Logged
-    at DEBUG (expected for non-canonical files; never per-poll WARNING noise).
-    """
-    if strict or "account_id" in platform_data:
-        # KeyError in strict if absent — unchanged writer contract. Annotated
-        # local so mypy treats the dict[str, Any] value as the declared str.
-        account_id: str = platform_data["account_id"]
-        return account_id
-    logger.debug(
-        "platform %r missing 'account_id'; defaulting to '' for the tolerant "
-        "read-only view",
-        platform_key,
-    )
-    return ""
-
-
-def _parse_conversion_action_types(raw: Any) -> tuple[str, ...] | None:
-    """Parse a platform's ``conversion_action_types`` override (#342).
-
-    Returns a tuple of non-empty string action_types, or ``None`` when the
-    field is absent / not a list / has no usable entries (so the counters
-    fall back to the built-in generic set). Tolerant by design — a malformed
-    value degrades to "no override" rather than raising.
-    """
-    if not isinstance(raw, list):
-        return None
-    cleaned = tuple(str(x).strip() for x in raw if isinstance(x, str) and x.strip())
-    return cleaned or None
-
-
-def _parse_not_collected(raw: Any) -> dict[str, Any] | None:
-    """Parse a platform's "why the figures did not move" note (#638).
-
-    Returns ``{"attempted_at": ..., "reason": ...}`` (``attempted_at`` only
-    when it is a usable string), or ``None`` when there is no usable note.
-
-    **No reason means no note.** The reason IS the payload: a note carrying
-    only a timestamp tells an operator that something happened and refuses to
-    say what, which is the exact non-answer this field exists to end.
-
-    Tolerant like the other optional platform fields — a hand-edited value
-    costs the note, never the document — and normalising to the two known keys
-    here keeps every reader (dashboard, CLI, a plugin) working from one shape.
-
-    ``reason`` is capped at
-    :data:`~mureo.context.models.NOT_COLLECTED_REASON_MAX_CHARS`, the same
-    bound the write helper and the dashboard apply. Doing it on READ too is
-    what stops a page of API JSON from a hand edit or an outside writer being
-    re-serialised in full on every subsequent write.
-    """
-    if not isinstance(raw, dict):
-        return None
-    reason = raw.get("reason")
-    if not isinstance(reason, str) or not reason.strip():
-        return None
-    note: dict[str, Any] = {}
-    attempted_at = raw.get("attempted_at")
-    if isinstance(attempted_at, str) and attempted_at.strip():
-        note["attempted_at"] = attempted_at.strip()
-    note["reason"] = reason.strip()[:NOT_COLLECTED_REASON_MAX_CHARS]
-    return note
+    return tuple(parsed), {}
 
 
 def _parse_batches(raw: Any) -> tuple[BatchRecord, ...]:
@@ -400,15 +452,42 @@ def _parse_batches(raw: Any) -> tuple[BatchRecord, ...]:
     return tuple(records)
 
 
+def _parse_kept_sections(data: dict[str, Any], *, strict: bool) -> tuple[
+    tuple[CampaignSnapshot, ...],
+    dict[str, PlatformState] | None,
+    tuple[ActionLogEntry, ...],
+    tuple[DecisionRecord, ...],
+    dict[str, Any],
+]:
+    """The four sections that can keep what they cannot hold (#882).
+
+    Returns the parsed campaigns, platforms, action_log and decisions, and
+    the merged map of what each kept for :attr:`StateDocument.raw`.
+    """
+    campaigns, kept_campaigns = _parse_top_level_campaigns(
+        data.get("campaigns", []), strict=strict
+    )
+
+    platforms, kept_platforms = _parse_platforms(data.get("platforms"))
+    action_log, kept_log = _parse_action_log(data.get("action_log", []), strict=strict)
+    decisions, kept_decisions = _parse_decisions_section(
+        data.get("decisions"), strict=strict
+    )
+    kept = {**kept_campaigns, **kept_platforms, **kept_log, **kept_decisions}
+    return campaigns, platforms, action_log, decisions, kept
+
+
 def parse_state(text: str, *, strict: bool = True) -> StateDocument:
     """Parse a JSON string and return a StateDocument.
 
-    ``strict`` controls campaign-list, action_log AND platform validation:
-    ``True`` (default) preserves the strict writer contract (raises on a missing
-    required field, including a platform ``account_id``); ``False`` tolerantly
-    skips nonconforming campaign / action_log entries and defaults a missing
-    platform ``account_id`` to ``""`` for the read-only Reports view. Invalid
-    JSON always raises regardless of ``strict``.
+    ``strict=True`` (default) is the writer contract: it raises on an
+    action_log entry or a ``decisions`` record that is not an object;
+    ``strict=False`` skips those for the read-only Reports view. Everything
+    else is built identically in BOTH modes and written back as found — an
+    object entry the model cannot fully read (#859 / #881 / #882) and a
+    section it cannot hold (:attr:`StateDocument.raw`, #882); see the module
+    docstring. Invalid JSON always raises regardless of ``strict``, and so
+    does a top-level value that is not an object.
 
     Unknown top-level keys are ignored (and :func:`render_state` emits only
     the known ones), which is what keeps the ``mureo_state_get`` response
@@ -417,35 +496,11 @@ def parse_state(text: str, *, strict: bool = True) -> StateDocument:
     fossilising a stale "today" (#460).
     """
     data = json.loads(text)
-    campaigns_raw = data.get("campaigns", [])
-    campaigns = _parse_campaigns(campaigns_raw, strict=strict)
-
-    # v2: platforms
-    platforms: dict[str, PlatformState] | None = None
-    platforms_raw = data.get("platforms")
-    if platforms_raw is not None:
-        platforms = {}
-        for platform_key, platform_data in platforms_raw.items():
-            platform_campaigns = _parse_campaigns(
-                platform_data.get("campaigns", []), strict=strict
-            )
-            platforms[platform_key] = PlatformState(
-                account_id=_platform_account_id(
-                    platform_key, platform_data, strict=strict
-                ),
-                campaigns=platform_campaigns,
-                totals=platform_data.get("totals"),
-                metrics_period=platform_data.get("metrics_period"),
-                periods=platform_data.get("periods"),
-                conversion_action_types=_parse_conversion_action_types(
-                    platform_data.get("conversion_action_types")
-                ),
-                not_collected=_parse_not_collected(platform_data.get("not_collected")),
-            )
-
-    # v2: action_log
-    action_log_raw = data.get("action_log", [])
-    action_log = _parse_action_log(action_log_raw, strict=strict)
+    if not isinstance(data, dict):
+        raise ValueError("STATE.json top level must be an object")
+    campaigns, platforms, action_log, decisions, kept = _parse_kept_sections(
+        data, strict=strict
+    )
 
     return StateDocument(
         version=data.get("version", "1"),
@@ -455,85 +510,52 @@ def parse_state(text: str, *, strict: bool = True) -> StateDocument:
         platforms=platforms,
         action_log=action_log,
         reports=data.get("reports"),
+        # #661 — the document-level counterpart of a platform's note, read
+        # through the SAME normaliser so the two shapes can never drift.
+        workspace_not_collected=parse_not_collected(
+            data.get("workspace_not_collected")
+        ),
         batches=_parse_batches(data.get("batches")),
-    )
-
-
-def _parse_action_log_entry(e: dict[str, Any]) -> ActionLogEntry:
-    """Create an ActionLogEntry from a dict."""
-    return ActionLogEntry(
-        timestamp=e["timestamp"],
-        action=e["action"],
-        platform=e["platform"],
-        campaign_id=e.get("campaign_id"),
-        ad_id=e.get("ad_id"),
-        entity_type=e.get("entity_type"),
-        entity_id=e.get("entity_id"),
-        batch_id=e.get("batch_id"),
-        summary=e.get("summary"),
-        command=e.get("command"),
-        metrics_at_action=e.get("metrics_at_action"),
-        observation_due=e.get("observation_due"),
-        reversible_params=e.get("reversible_params"),
-        rollback_of=e.get("rollback_of"),
-        evaluation_of=e.get("evaluation_of"),
-        # #545 provenance. Absent on every entry written before it existed,
-        # which is exactly what "mureo made this change" looks like.
-        origin=e.get("origin"),
-        external_id=e.get("external_id"),
-        occurred_at=e.get("occurred_at"),
-    )
-
-
-def _parse_campaign(c: dict[str, Any], *, strict: bool = True) -> CampaignSnapshot:
-    """Create a CampaignSnapshot from a dict (with required field validation)."""
-    for field_name in _CAMPAIGN_REQUIRED_FIELDS:
-        if field_name not in c:
-            raise ValueError(f"Campaign is missing required field '{field_name}': {c}")
-    device_targeting_raw = c.get("device_targeting")
-    device_targeting: tuple[dict[str, Any], ...] | None = None
-    if device_targeting_raw is not None:
-        device_targeting = tuple(device_targeting_raw)
-    return CampaignSnapshot(
-        campaign_id=c["campaign_id"],
-        campaign_name=c["campaign_name"],
-        status=c["status"],
-        bidding_strategy_type=c.get("bidding_strategy_type"),
-        bidding_details=c.get("bidding_details"),
-        daily_budget=c.get("daily_budget"),
-        monthly_budget=c.get("monthly_budget"),
-        device_targeting=device_targeting,
-        campaign_goal=c.get("campaign_goal"),
-        notes=c.get("notes"),
-        metrics=c.get("metrics"),
-        ads=_parse_ads(c.get("ads"), strict=strict),
+        # #706 — the dashboard's own surface. Tolerant in BOTH modes, like
+        # the batch records: every bound and vocabulary on it is a WRITE
+        # rule, so a value already on disk is content an operator has, and
+        # refusing to read it would only delete that.
+        display=parse_display_contract(data.get("display")),
+        decisions=decisions,
+        settings=parse_settings(data.get("settings")),
+        raw=kept or None,
     )
 
 
 def render_state(doc: StateDocument) -> str:
     """Generate a JSON string from a StateDocument."""
+    # Sections the parser kept (#882) and their rules: ``StateDocument.raw``.
+    kept = doc.raw or {}
+    _refuse_rewrite_of_kept(doc.decisions, doc.action_log, kept)
     data: dict[str, Any] = {
         "version": doc.version,
         "last_synced_at": doc.last_synced_at,
         "customer_id": doc.customer_id,
-        "campaigns": [_snapshot_to_dict(c) for c in doc.campaigns],
+        "campaigns": _render_campaigns(doc.campaigns, kept),
+        "platforms": _render_platforms(doc.platforms, kept),
     }
-
-    # v2: platforms
-    if doc.platforms is not None:
-        data["platforms"] = {
-            key: _platform_state_to_dict(ps) for key, ps in doc.platforms.items()
-        }
+    if "action_log" in kept:
+        data["action_log"] = copy.deepcopy(kept["action_log"])
     else:
-        data["platforms"] = None
-
-    # v2: action_log
-    data["action_log"] = [_action_log_entry_to_dict(e) for e in doc.action_log]
+        data["action_log"] = [action_log_entry_to_dict(e) for e in doc.action_log]
 
     # Optional reports section (stage-c forward-ready): emit only when present
     # so old STATE.json files don't gain a new key.
     if doc.reports is not None:
         data["reports"] = copy.deepcopy(doc.reports)
+
+    # Why the WORKSPACE could not be collected (#661): emit only when there is
+    # a note, so a document that has never had a workspace-level failure stays
+    # byte-stable, and a cleared note leaves no key behind to be read as a
+    # live one. Deliberately NOT inside ``reports`` — that section holds
+    # stage-c analysis summaries, and a failure record is not one.
+    if doc.workspace_not_collected:
+        data["workspace_not_collected"] = copy.deepcopy(doc.workspace_not_collected)
 
     # Declared batches (#549): emit only when the workspace has any, so a
     # document written before this field existed stays byte-stable on
@@ -541,76 +563,84 @@ def render_state(doc: StateDocument) -> str:
     if doc.batches:
         data["batches"] = [_batch_record_to_dict(b) for b in doc.batches]
 
+    # The display contract (#706): emitted only when it states something, so a
+    # document that has never had one stays byte-stable on round-trip and a
+    # cleared contract leaves no key behind for the dashboard to render as a
+    # live one.
+    if doc.display:
+        data["display"] = display_contract_to_dict(doc.display)
+    if "decisions" in kept:
+        data["decisions"] = copy.deepcopy(kept["decisions"])
+    elif doc.decisions:
+        data["decisions"] = [decision_to_dict(d) for d in doc.decisions]
+    if doc.settings is not None:
+        data["settings"] = settings_to_dict(doc.settings)
+
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
-def _platform_state_to_dict(ps: PlatformState) -> dict[str, Any]:
-    """Convert a PlatformState to a dictionary."""
-    result: dict[str, Any] = {
-        "account_id": ps.account_id,
-        "campaigns": [_snapshot_to_dict(c) for c in ps.campaigns],
-    }
-    # Optional platform-level rollup: emit only when present.
-    if ps.totals is not None:
-        result["totals"] = copy.deepcopy(ps.totals)
-    if ps.metrics_period is not None:
-        result["metrics_period"] = ps.metrics_period
-    # Per-period rollups: emit only when non-empty so legacy files (and
-    # entries with no per-period data) stay byte-stable on round-trip.
-    if ps.periods:
-        result["periods"] = copy.deepcopy(ps.periods)
-    # #342 — operator conversion override: emit only when set, as a JSON list,
-    # so legacy entries stay byte-stable.
-    if ps.conversion_action_types:
-        result["conversion_action_types"] = list(ps.conversion_action_types)
-    # #638 — why the figures did not move: emit only when there is a note, so
-    # a document that has never had a failed collection stays byte-stable, and
-    # a cleared note leaves no key behind to be read as a live one.
-    if ps.not_collected:
-        result["not_collected"] = copy.deepcopy(ps.not_collected)
-    return result
+def _refuse_rewrite_of_kept(
+    decisions: tuple[DecisionRecord, ...],
+    action_log: tuple[ActionLogEntry, ...],
+    kept: Mapping[str, Any],
+) -> None:
+    """Refuse to write a record over a kept ``decisions`` / ``action_log`` (#882).
+
+    The last-line guard behind the writers' own refusal
+    (:func:`mureo.context._preserve.refuse_if_kept`): those two sections are
+    history, so
+    a value kept as found is never replaced by a writer, and a document that
+    holds both a kept value and new records is refused before any byte is
+    written. Names the section only, never the value.
+    """
+    for section, records in (("decisions", decisions), ("action_log", action_log)):
+        if records and section in kept:
+            raise ValueError(KEPT_REWRITE_MESSAGE.format(section=section))
 
 
-def _action_log_entry_to_dict(e: ActionLogEntry) -> dict[str, Any]:
-    """Convert an ActionLogEntry to a dictionary."""
-    result: dict[str, Any] = {
-        "timestamp": e.timestamp,
-        "action": e.action,
-        "platform": e.platform,
+def _render_campaigns(
+    campaigns: tuple[CampaignSnapshot, ...], kept: Mapping[str, Any]
+) -> Any:
+    """The top-level ``campaigns`` value to write (#882).
+
+    The value the parser kept while ``campaigns`` is still ``()``; once a
+    writer has filled it, the model's list wins.
+    """
+    if not campaigns and "campaigns" in kept:
+        return copy.deepcopy(kept["campaigns"])
+    return [snapshot_to_dict(c) for c in campaigns]
+
+
+def _render_platforms(
+    platforms: dict[str, PlatformState] | None, kept: Mapping[str, Any]
+) -> Any:
+    """The ``platforms`` value to write, with what the parser kept (#882).
+
+    A whole ``platforms`` value the parser kept (anything but a dict, see
+    :attr:`StateDocument.raw`) is written back while ``platforms`` is still
+    ``None``; once a writer has filled it, the model's value wins. When the
+    parser kept the whole object (some values were not objects), each kept
+    value goes back at its original position unless ``platforms`` now holds
+    its key; an object value ``platforms`` no longer holds stays out, and
+    keys a writer added follow.
+    """
+    rendered = (
+        None
+        if platforms is None
+        else {key: platform_state_to_dict(ps) for key, ps in platforms.items()}
+    )
+    if "platforms" not in kept:
+        return rendered
+    stored = kept["platforms"]
+    if not isinstance(stored, dict):
+        return copy.deepcopy(stored) if rendered is None else rendered
+    current = rendered or {}
+    in_place = {
+        key: current[key] if key in current else copy.deepcopy(value)
+        for key, value in stored.items()
+        if key in current or not isinstance(value, dict)
     }
-    if e.campaign_id is not None:
-        result["campaign_id"] = e.campaign_id
-    if e.ad_id is not None:
-        result["ad_id"] = e.ad_id
-    if e.entity_type is not None:
-        result["entity_type"] = e.entity_type
-    if e.entity_id is not None:
-        result["entity_id"] = e.entity_id
-    if e.batch_id is not None:
-        result["batch_id"] = e.batch_id
-    if e.summary is not None:
-        result["summary"] = e.summary
-    if e.command is not None:
-        result["command"] = e.command
-    if e.metrics_at_action is not None:
-        result["metrics_at_action"] = copy.deepcopy(e.metrics_at_action)
-    if e.observation_due is not None:
-        result["observation_due"] = e.observation_due
-    if e.reversible_params is not None:
-        result["reversible_params"] = copy.deepcopy(e.reversible_params)
-    if e.rollback_of is not None:
-        result["rollback_of"] = e.rollback_of
-    if e.evaluation_of is not None:
-        result["evaluation_of"] = e.evaluation_of
-    # #545: emitted only when set, so a STATE.json written by a mureo-driven
-    # run round-trips byte-identically and gains no new key.
-    if e.origin is not None:
-        result["origin"] = e.origin
-    if e.external_id is not None:
-        result["external_id"] = e.external_id
-    if e.occurred_at is not None:
-        result["occurred_at"] = e.occurred_at
-    return result
+    return {**in_place, **current}
 
 
 def _batch_record_to_dict(b: BatchRecord) -> dict[str, Any]:
@@ -626,57 +656,6 @@ def _batch_record_to_dict(b: BatchRecord) -> dict[str, Any]:
     }
     if b.ended_at is not None:
         result["ended_at"] = b.ended_at
-    return result
-
-
-def _snapshot_to_dict(c: CampaignSnapshot) -> dict[str, Any]:
-    """Convert a CampaignSnapshot to a dictionary."""
-    device_targeting: list[dict[str, Any]] | None = None
-    if c.device_targeting is not None:
-        device_targeting = list(c.device_targeting)
-    result: dict[str, Any] = {
-        "campaign_id": c.campaign_id,
-        "campaign_name": c.campaign_name,
-        "status": c.status,
-        "bidding_strategy_type": c.bidding_strategy_type,
-        "bidding_details": c.bidding_details,
-        "daily_budget": c.daily_budget,
-        "device_targeting": device_targeting,
-        "campaign_goal": c.campaign_goal,
-        "notes": c.notes,
-    }
-    # The campaign's own monthly budget (#656): emit only where the platform
-    # has that concept and it was read, so a per-day campaign stays
-    # byte-stable and an absent figure is never written as a 0.
-    if c.monthly_budget is not None:
-        result["monthly_budget"] = c.monthly_budget
-    # Optional metrics: emit only when present so old STATE.json files don't
-    # gain a new key (no diff churn / bloat).
-    if c.metrics is not None:
-        result["metrics"] = copy.deepcopy(c.metrics)
-    # Ad-level state (#468): emit only when it was actually fetched, so a
-    # campaign that predates this field stays byte-stable on round-trip.
-    if c.ads is not None:
-        result["ads"] = [_ad_state_to_dict(a) for a in c.ads]
-    return result
-
-
-def _ad_state_to_dict(a: AdState) -> dict[str, Any]:
-    """Convert an :class:`AdState` to a dictionary.
-
-    Optional fields are emitted only when set: an absent ``effective_status``
-    must stay absent rather than becoming an empty string a later run could
-    read as an observed value.
-    """
-    result: dict[str, Any] = {"ad_id": a.ad_id}
-    for key, value in (
-        ("name", a.name),
-        ("status", a.status),
-        ("effective_status", a.effective_status),
-        ("as_of", a.as_of),
-    ):
-        if value is not None:
-            result[key] = value
     return result
 
 

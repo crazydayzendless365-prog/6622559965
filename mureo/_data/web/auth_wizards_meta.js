@@ -2,7 +2,8 @@
 // Split out of auth_wizards.js (house 800-line budget); pure move, no
 // behavior change. Loaded BEFORE auth_wizards.js and consumed through
 // window.MUREO_AUTH_META: the hosted-connector setup card, the
-// connection-method chooser, and the system-user token card.
+// connection-method chooser, and the system-user token card. The setup
+// card's endpoint row comes from window.MUREO_CONNECTOR_ROW.
 
 (function () {
   "use strict";
@@ -13,16 +14,16 @@
   // Server-side failure codes from /api/credentials/meta/token mapped to
   // mureo's own wording (#579). Graph answers an expired or revoked token
   // with an error 190 string carrying an fbtrace_id — the right thing to
-  // keep for a support thread, the wrong thing to be the only sentence an
-  // operator is shown. mureo names the platform, the cause and the single
-  // recovery action; Graph's text stays underneath, secondary.
+  // keep for a support thread, the wrong thing to show an operator. mureo
+  // names the platform, the cause and the single recovery action; Graph's
+  // text goes to the server log only (#864).
   const META_TOKEN_ERROR_KEYS = {
     token_invalid: "wizard.auth.meta_token_invalid",
     account_fetch_failed: "wizard.auth.meta_token_account_fetch_failed",
   };
 
   function metaTokenErrorKey(res) {
-    const err = res && res.body ? res.body.error : null;
+    const err = MUREO.postOutcome(res).code;
     return (err && META_TOKEN_ERROR_KEYS[err]) || "wizard.auth.oauth_failed";
   }
 
@@ -74,32 +75,7 @@
     step3.textContent = MUREO.t(kp + "step3");
     step3.setAttribute("data-i18n", kp + "step3");
     liUrl.appendChild(step3);
-    const urlRow = document.createElement("div");
-    urlRow.className = "connector-url-row";
-    const code = document.createElement("code");
-    code.textContent = META_HOSTED_URL;
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "btn btn-secondary connector-copy-btn";
-    copyBtn.textContent = MUREO.t("connector.copy");
-    copyBtn.setAttribute("data-i18n", "connector.copy");
-    copyBtn.addEventListener("click", function () {
-      const done = function () {
-        copyBtn.textContent = MUREO.t("connector.copied");
-        setTimeout(function () {
-          copyBtn.textContent = MUREO.t("connector.copy");
-        }, 1500);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(META_HOSTED_URL).then(done, function () {
-          MUREO.toast(META_HOSTED_URL);
-        });
-      } else {
-        MUREO.toast(META_HOSTED_URL);
-      }
-    });
-    urlRow.appendChild(code);
-    urlRow.appendChild(copyBtn);
+    const urlRow = window.MUREO_CONNECTOR_ROW.buildEndpointCopyRow(META_HOSTED_URL);
     liUrl.appendChild(urlRow);
     ol.appendChild(liUrl);
 
@@ -163,7 +139,7 @@
       }
       finalizeBtn.disabled = false;
       affirmBtn.disabled = false;
-      const st = res && res.body && res.body.status;
+      const st = MUREO.postOutcome(res).ok ? res.body.status : null;
       const key =
         st === "ok"
           ? "connector.finalize_ok"
@@ -377,6 +353,72 @@
     return frame.chooser;
   }
 
+  // The credential rows of the last status snapshot (the same payload the
+  // dashboard's Setup section reads), or {} before one has loaded.
+  function storedEnvVars() {
+    const status = MUREO.state && MUREO.state.status;
+    return (status && status.env_vars) || {};
+  }
+
+  // A stored NON-secret value to pre-fill, or "". status_collector previews
+  // non-secret names in full; anything masked (it contains a bullet) is not
+  // the value and must never be submitted back as one.
+  function storedPlainValue(entry) {
+    if (!entry || !entry.set || typeof entry.value_preview !== "string") {
+      return "";
+    }
+    return entry.value_preview.indexOf("•") === -1 ? entry.value_preview : "";
+  }
+
+  // Colored ✓ / ✗ status mark as its own element (kept separate from any
+  // data-i18n text node so a locale re-translation can't wipe it). Same
+  // mark as dashboard_setup.js's statusMark; MUREO exposes no shared DOM
+  // helpers, so this file keeps its own five-line copy.
+  function statusMark(ok) {
+    const m = document.createElement("span");
+    m.className = ok ? "mark-ok" : "mark-no";
+    m.textContent = ok ? "✓" : "✗";
+    return m;
+  }
+
+  // "Configured" / "Not set", as on the other credential forms.
+  function secretStatusText(configured) {
+    const key = configured
+      ? "dashboard.credential_secret_configured"
+      : "dashboard.credential_secret_unset";
+    const text = document.createElement("span");
+    text.className = "muted";
+    text.setAttribute("data-i18n", key);
+    text.textContent = MUREO.t(key);
+    return text;
+  }
+
+  // The optional App secret: "[✓|✗] App secret (optional)  status" over the
+  // masked input. A blank field keeps a stored secret (the token route
+  // falls back to it), so only a stored one gets the keep-current
+  // placeholder. data-i18n sits on the inner spans, never on the label —
+  // a re-translation would otherwise wipe the mark and the input with it.
+  function buildAppSecretLabel(input, entry) {
+    const configured = Boolean(entry && entry.set);
+    const label = document.createElement("label");
+    label.style.display = "block";
+    const head = document.createElement("span");
+    head.appendChild(statusMark(configured));
+    head.appendChild(document.createTextNode(" "));
+    const name = document.createElement("span");
+    name.textContent = MUREO.t("wizard.auth.meta_token_app_secret_label");
+    name.setAttribute("data-i18n", "wizard.auth.meta_token_app_secret_label");
+    head.appendChild(name);
+    head.appendChild(document.createTextNode(" "));
+    head.appendChild(secretStatusText(configured));
+    label.appendChild(head);
+    input.placeholder = configured
+      ? MUREO.t("dashboard.plugin_credentials_secret_placeholder")
+      : MUREO.t("dashboard.plugin_credentials_secret_unset_placeholder");
+    label.appendChild(input);
+    return label;
+  }
+
   function buildMetaTokenCard(onDone) {
     // Paste a Business Manager system-user token instead of running the
     // browser OAuth. Framework-free — a native <details> element, plain
@@ -414,8 +456,8 @@
     });
     details.appendChild(guide);
 
-    // Token entry — password-typed and opted out of autofill (a
-    // never-expiring secret must not be remembered by the browser).
+    // Token entry — password-typed and opted out of autofill (a long-lived
+    // secret must not be remembered by the browser).
     const tokenLabel = document.createElement("label");
     tokenLabel.style.display = "block";
     tokenLabel.textContent = MUREO.t("wizard.auth.meta_token_label");
@@ -425,6 +467,39 @@
     tokenInput.autocomplete = "new-password";
     tokenLabel.appendChild(tokenInput);
     details.appendChild(tokenLabel);
+
+    // OPTIONAL app credentials (#726). A Business Manager system-user token
+    // is minted with a 60-day life; with the app pair stored, mureo can
+    // exchange it for a fresh one before it dies. Without them the card
+    // still works exactly as before — the expiry is shown and warned about,
+    // and renewing is a manual re-paste.
+    // Both read the stored state off the status snapshot: the App ID is not
+    // a secret, so a stored one is pre-filled; the App secret never reaches
+    // the browser, so its label says whether one is stored instead.
+    const envVars = storedEnvVars();
+    const appIdLabel = document.createElement("label");
+    appIdLabel.style.display = "block";
+    appIdLabel.textContent = MUREO.t("wizard.auth.meta_token_app_id_label");
+    appIdLabel.setAttribute("data-i18n", "wizard.auth.meta_token_app_id_label");
+    const appIdInput = document.createElement("input");
+    appIdInput.type = "text";
+    appIdInput.autocomplete = "off";
+    appIdInput.value = storedPlainValue(envVars.META_ADS_APP_ID);
+    appIdLabel.appendChild(appIdInput);
+    details.appendChild(appIdLabel);
+
+    const appSecretInput = document.createElement("input");
+    appSecretInput.type = "password";
+    appSecretInput.autocomplete = "new-password";
+    details.appendChild(
+      buildAppSecretLabel(appSecretInput, envVars.META_ADS_APP_SECRET)
+    );
+
+    const appHint = document.createElement("small");
+    appHint.className = "field-hint";
+    appHint.textContent = MUREO.t("wizard.auth.meta_token_app_hint");
+    appHint.setAttribute("data-i18n", "wizard.auth.meta_token_app_hint");
+    details.appendChild(appHint);
 
     const validateBtn = document.createElement("button");
     validateBtn.type = "button";
@@ -438,6 +513,9 @@
     results.hidden = true;
     const grantedP = document.createElement("p");
     const missingP = document.createElement("p");
+    // When the token dies, straight from Graph's debug_token (#726).
+    const expiryP = document.createElement("p");
+    expiryP.className = "field-hint";
     const accountLabel = document.createElement("label");
     accountLabel.style.display = "block";
     accountLabel.textContent = MUREO.t("wizard.auth.meta_token_account_label");
@@ -453,6 +531,7 @@
     accountHint.setAttribute("data-i18n", "wizard.auth.meta_token_account_hint");
     results.appendChild(grantedP);
     results.appendChild(missingP);
+    results.appendChild(expiryP);
     results.appendChild(accountLabel);
     results.appendChild(accountHint);
     details.appendChild(results);
@@ -469,10 +548,10 @@
     status.className = "wizard-shared-with-sc-note";
     details.appendChild(status);
 
-    // Graph's own error body, demoted to a second line: the status above
-    // says what happened and what to do, this says what Meta replied.
-    // Hidden until there is something to show, so a clean card carries no
-    // empty row.
+    // The warnings line under the status (renderWarnings). A failure shows
+    // its localized message in the status only: Graph's reply is in the
+    // server log, not the response (#864). Hidden until there is something
+    // to show, so a clean card carries no empty row.
     const detail = document.createElement("small");
     detail.className = "field-hint";
     detail.hidden = true;
@@ -487,10 +566,84 @@
     function reportError(res) {
       const msg = MUREO.t(metaTokenErrorKey(res));
       status.textContent = msg;
-      const raw = (res && res.body && res.body.detail) || "";
-      detail.textContent = raw;
-      detail.hidden = !raw;
+      detail.textContent = "";
+      detail.hidden = true;
       MUREO.toast(msg, "error");
+    }
+
+    // Whole days from now to an ISO instant, or null when unparseable. The
+    // server owns the WARNING threshold (the status snapshot decides that);
+    // this is only the countdown shown next to the date it just echoed.
+    function daysUntil(iso) {
+      const at = Date.parse(iso);
+      if (!isFinite(at)) return null;
+      return Math.floor((at - Date.now()) / 86400000);
+    }
+
+    // #726: a system-user token issued with the 60-day expiry dies on a
+    // date. Saying so at paste time is the whole point — an operator who
+    // never learns the date finds out when a report fails.
+    //
+    // #740: and one issued without an expiry does not die at all. Meta
+    // reports that explicitly, so the card states it instead of the
+    // "no countdown" line, which read as a gap in what mureo knew.
+    function renderExpiry(body) {
+      if (body && body.token_never_expires === true) {
+        expiryP.textContent = MUREO.t("wizard.auth.meta_token_never_expires");
+        expiryP.setAttribute("data-i18n", "wizard.auth.meta_token_never_expires");
+        return;
+      }
+      // No app pair anywhere, so mureo never asked. "Meta did not report an
+      // expiry" would contradict the warning under the button, which says
+      // the opposite — and only one of the two can be true (#740).
+      const codes = (body && body.warnings) || [];
+      if (Array.isArray(codes) && codes.includes("token_expiry_untracked")) {
+        expiryP.textContent = MUREO.t("wizard.auth.meta_token_expiry_untracked");
+        expiryP.setAttribute(
+          "data-i18n", "wizard.auth.meta_token_expiry_untracked");
+        return;
+      }
+      const iso = body && body.token_expires_at;
+      const days = iso ? daysUntil(iso) : null;
+      if (days === null) {
+        // Meta answered and its answer carried no date — the inspection
+        // either failed or came back empty. The wording says exactly that.
+        expiryP.textContent = MUREO.t("wizard.auth.meta_token_expiry_unknown");
+        expiryP.setAttribute("data-i18n", "wizard.auth.meta_token_expiry_unknown");
+        return;
+      }
+      // Re-translating this line would drop the interpolated values, so it
+      // carries no data-i18n key (the locale switcher re-renders the card).
+      expiryP.removeAttribute("data-i18n");
+      expiryP.textContent = MUREO.t("wizard.auth.meta_token_expires_at", {
+        date: iso.slice(0, 10),
+        days: days,
+      });
+    }
+
+    // Machine codes from the save/validate response -> operator sentences.
+    // token_expiry_unknown is deliberately absent: renderExpiry already
+    // states it inline, and saying it twice reads as two problems.
+    // token_expiry_untracked is here and token_inspect_failed stays: "mureo
+    // did not ask" and "Meta refused" are different problems with different
+    // fixes, and the second one used to answer for both (#740).
+    const WARNING_KEYS = {
+      token_expiry_untracked: "wizard.auth.meta_token_warn_expiry_untracked",
+      token_inspect_failed: "wizard.auth.meta_token_warn_inspect_failed",
+      auto_refresh_unavailable:
+        "wizard.auth.meta_token_warn_auto_refresh_unavailable",
+    };
+
+    function renderWarnings(body) {
+      const codes = (body && body.warnings) || [];
+      const text = codes
+        .map(function (code) {
+          return WARNING_KEYS[code] ? MUREO.t(WARNING_KEYS[code]) : "";
+        })
+        .filter(Boolean)
+        .join(" ");
+      detail.textContent = text;
+      detail.hidden = !text;
     }
 
     function renderProbe(body) {
@@ -519,6 +672,8 @@
         opt.textContent = (acct.name || acct.id) + " (" + acct.id + ")";
         accountSelect.appendChild(opt);
       });
+      renderExpiry(body);
+      renderWarnings(body);
       const noAccounts = (body.accounts || []).length === 0;
       accountLabel.hidden = noAccounts;
       accountHint.hidden = noAccounts;
@@ -533,10 +688,12 @@
       clearError();
       const res = await MUREO.postJson("/api/credentials/meta/token", {
         access_token: token,
+        app_id: appIdInput.value.trim(),
+        app_secret: appSecretInput.value.trim(),
         validate_only: true,
       });
       validateBtn.disabled = false;
-      if (res.ok && res.body) {
+      if (MUREO.postOutcome(res).ok) {
         renderProbe(res.body);
       } else {
         reportError(res);
@@ -551,10 +708,16 @@
       const res = await MUREO.postJson("/api/credentials/meta/token", {
         access_token: token,
         account_id: accountSelect.value || null,
+        app_id: appIdInput.value.trim(),
+        app_secret: appSecretInput.value.trim(),
       });
-      if (res.ok && res.body && res.body.status === "ok") {
+      if (MUREO.postOutcome(res).ok && res.body.status === "ok") {
         const msg = MUREO.t("wizard.auth.meta_token_saved");
         status.textContent = msg;
+        // The expiry and any warning survive the save, so the operator
+        // leaves the card knowing the date rather than just "saved".
+        renderExpiry(res.body);
+        renderWarnings(res.body);
         MUREO.toast(msg, "success");
         onDone();
       } else {
@@ -609,17 +772,49 @@
   }
 
   // Re-authentication nudge, driven by the status snapshot's meta_token
-  // row. Only a token mureo can age is warned about: a Business Manager
-  // system-user token never expires and is stored without the app pair, so
-  // the collector reports it as not expiring however old it is, and a
-  // token with no obtained-at stamp has an unknown age that says nothing.
+  // row. Two independent signals, and the countdown wins when both fire —
+  // "expires in 3 days" is the actionable fact, "the refresh has not run"
+  // is the explanation:
+  //
+  // * #726 ``access_token_expiry_warning`` — Meta's own expiry for this
+  //   token is inside the collector's threshold. Needs no app pair; a
+  //   token already past its date gets the past-tense line, because
+  //   "expires in -3 days" is not a countdown;
+  // * #579 ``access_token_expiring`` — the token is older than the refresh
+  //   threshold and mureo's exchange has not replaced it. Only a token
+  //   stored WITH the app pair can be exchanged, so the collector reports
+  //   False without one however old it is, and a token with no obtained-at
+  //   stamp has an unknown age that says nothing.
+  //
+  // #740 ``access_token_never_expires`` outranks both: Meta itself said
+  // this token has no end date, so there is nothing to count down and
+  // nothing to re-authenticate for. The row states the fact and stops —
+  // neutral, not a warning.
   function buildMetaExpiringHint(status) {
     const row = status && status.meta_token ? status.meta_token : null;
-    if (!row || row.access_token_expiring !== true) return null;
+    if (!row) return null;
     const note = document.createElement("small");
     // meta-reauth-hint earns the note a full-width line inside the flex
     // credential row, the way dashboard-provider-hosted-note does.
     note.className = "field-hint mark-no meta-reauth-hint";
+    if (row.access_token_never_expires === true) {
+      note.textContent = MUREO.t("dashboard.meta_token_never_expires");
+      note.setAttribute("data-i18n", "dashboard.meta_token_never_expires");
+      return note;
+    }
+    if (row.access_token_expiry_warning === true) {
+      const days = row.access_token_expires_in_days;
+      const date = (row.access_token_expires_at || "").slice(0, 10);
+      note.textContent =
+        days < 0
+          ? MUREO.t("dashboard.meta_token_expired", { date: date })
+          : MUREO.t("dashboard.meta_token_expires_in", {
+              days: days,
+              date: date,
+            });
+      return note;
+    }
+    if (row.access_token_expiring !== true) return null;
     note.textContent = MUREO.t("dashboard.meta_access_token_expiring", {
       days: row.access_token_age_days,
     });

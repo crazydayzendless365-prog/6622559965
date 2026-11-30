@@ -10,13 +10,15 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import inspect
 import json
 import logging
 import secrets as _secrets
 import urllib.parse
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Mapping
     from http.server import BaseHTTPRequestHandler
     from pathlib import Path
 
@@ -42,9 +44,45 @@ def run_coroutine(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
+def run_best_effort_hook(
+    call: Callable[[], Any], *, log: logging.Logger, label: str, provider_name: str
+) -> None:
+    """Run an optional plugin OAuth hook; a failure is one WARNING, never raised.
+
+    ``call`` invokes the hook with its arguments. A coroutine result is
+    awaited with :func:`run_coroutine` under the same guard. The hooks this
+    serves run after their step is already done (a token saved, a section
+    removed), so a failing hook must not turn that step into an error. The
+    warning goes to ``log``, the caller's logger, and names ``label``, the
+    provider and the exception class only: the exception's ``str()`` may
+    carry a secret. The hook runs on the handler thread with no timeout, so
+    a hook must not block on the network indefinitely.
+    """
+    try:
+        result = call()
+        if inspect.isawaitable(result):
+            run_coroutine(result)
+    except Exception as exc:  # noqa: BLE001 — opaque plugin hook; its step is done.
+        log.warning(
+            "Plugin OAuth %s hook failed for provider %s: %s",
+            label,
+            provider_name,
+            type(exc).__name__,
+        )
+
+
 # Cap form bodies to a small size — the configure UI only ever POSTs
 # short JSON payloads (tens of bytes).
 MAX_BODY_BYTES = 16 * 1024
+
+# Deadline for SOCKET READS ONLY — the request line, the headers and the
+# body (#773). A browser on the same machine never needs more than this
+# to finish sending a request it has already started, and without a
+# deadline a POST that announces a within-cap Content-Length and then
+# sends nothing pins its worker thread forever. It does NOT bound the
+# time a handler spends calling platform APIs after the request is read:
+# those calls happen with the socket idle and carry their own timeouts.
+SOCKET_READ_TIMEOUT_SECONDS: Final = 30.0
 
 
 def fresh_csrf_token() -> str:
@@ -110,18 +148,6 @@ def parse_json_body(body: bytes) -> dict[str, Any] | None:
     return parsed
 
 
-def parse_form_body(body: bytes) -> dict[str, str] | None:
-    """Parse application/x-www-form-urlencoded body to flat dict."""
-    if not body:
-        return {}
-    try:
-        decoded = body.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    parsed = urllib.parse.parse_qs(decoded, keep_blank_values=True)
-    return {k: v[0] for k, v in parsed.items() if v}
-
-
 SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
         "Content-Security-Policy",
@@ -181,9 +207,67 @@ def send_bytes(
         handler.wfile.write(body)
 
 
-def send_error_json(handler: BaseHTTPRequestHandler, status: int, message: str) -> None:
-    """Emit a JSON error envelope rather than the default text body."""
-    send_json(handler, {"error": message}, status=status)
+def flatten_query(path: str) -> dict[str, str]:
+    """Parse a URL's query string into ``{key: first_value}``.
+
+    Multi-value handlers can still reach the raw query via
+    ``request.path`` — this helper is the lightweight default the
+    extension API contract documents.
+    """
+    if "?" not in path:
+        return {}
+    parsed = urllib.parse.parse_qs(path.split("?", 1)[1], keep_blank_values=True)
+    return {k: v[0] for k, v in parsed.items() if v}
+
+
+#: The keys of a failure body that ``extra`` context can never set.
+_FAILURE_BODY_KEYS: Final[frozenset[str]] = frozenset({"error", "detail"})
+
+
+def send_error_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    code: str,
+    *,
+    detail: str | None = None,
+    extra: Mapping[str, object] | None = None,
+) -> None:
+    """Emit the configure web API's failure body (#864).
+
+    ``{"error": code}``, plus ``detail`` when given, plus any ``extra``
+    context keys (``region``, ``field``, ``account_id``, ``steps``).
+    ``code`` is a snake_case code; ``detail`` is a short code or an
+    exception class name -- see "Failure contract" in
+    ``docs/plugin-authoring.md``. An ``extra`` key named ``error`` or
+    ``detail`` is dropped, whether or not ``detail`` was given. Every
+    ``extra`` value must be representable in JSON (strings, numbers,
+    booleans, ``None``, and lists / dicts of those).
+    """
+    body: dict[str, Any] = {"error": code}
+    if detail is not None:
+        body["detail"] = detail
+    for key, value in (extra or {}).items():
+        if key not in _FAILURE_BODY_KEYS:
+            body[key] = value
+    send_json(handler, body, status=status)
+
+
+def send_failure(
+    handler: BaseHTTPRequestHandler,
+    code: str,
+    caller_faults: Collection[str],
+    *,
+    field: str | None = None,
+) -> None:
+    """Send a refusal through :func:`send_error_json`.
+
+    A ``code`` in ``caller_faults`` (a refusal the caller can fix) is a 400;
+    any other code is a fault on our side, a 500. ``field`` names the input
+    the refusal is about and is sent only when given.
+    """
+    status = 400 if code in caller_faults else 500
+    extra = {"field": field} if field is not None else None
+    send_error_json(handler, status, code, extra=extra)
 
 
 def read_json_safe(path: Path) -> dict[str, Any]:

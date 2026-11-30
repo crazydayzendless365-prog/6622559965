@@ -46,7 +46,15 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from mureo.context.models import ActionLogEntry
+from mureo.context.state import append_action_log
 from mureo.core import clock
+
+# Read through the module (not bound to a name here) so a monkeypatched
+# ``_get_client`` is honoured at call time.
+from mureo.mcp import _handlers_google_ads, _handlers_meta_ads
+from mureo.mcp._helpers import _close_clients, is_error_result
+from mureo.mcp.plugin_semantics import extract_mutation_identity
 
 logger = logging.getLogger(__name__)
 
@@ -109,11 +117,6 @@ _META_EXCLUSION_KEYS: tuple[str, ...] = (
 #: write". Two words, so ``/daily-check`` can tell a delivery-surface change
 #: from a status flip without re-reading the tool name.
 _SUMMARY_KIND = {False: "status change", True: "delivery-surface exclusion"}
-
-
-def is_reversible_native_tool(name: str) -> bool:
-    """True if ``name`` is a native mutation this module can reverse."""
-    return name in _STATUS_TOOLS or name in _EXCLUSION_TOOLS
 
 
 def _platform_of(name: str) -> str | None:
@@ -274,13 +277,10 @@ async def capture_before_state(name: str, args: dict[str, Any]) -> Any:
 
 async def _read_meta_exclusions(args: dict[str, Any]) -> dict[str, Any] | None:
     """Read an ad set's current exclusion lists before they are replaced."""
-    from mureo.mcp._handlers_meta_ads import _get_client
-    from mureo.mcp._helpers import _close_clients
-
     ad_set_id = args.get("ad_set_id")
     if not ad_set_id:
         return None
-    client = await _get_client(args)
+    client = await _handlers_meta_ads._get_client(args)
     if client is None:
         return None
     # Runs outside any handler's cleanup scope, so close the httpx pool here.
@@ -296,10 +296,7 @@ async def _read_status(
 ) -> str | None:
     platform, entity, _ = spec
     if platform == "meta_ads":
-        from mureo.mcp._handlers_meta_ads import _get_client
-        from mureo.mcp._helpers import _close_clients
-
-        client = await _get_client(args)
+        client = await _handlers_meta_ads._get_client(args)
         if client is None:
             return None
         # before-state capture runs outside any handler's cleanup scope, so
@@ -315,9 +312,7 @@ async def _read_status(
         finally:
             await _close_clients([client])
 
-    from mureo.mcp._handlers_google_ads import _get_client as _get_google_client
-
-    client = _get_google_client(args)
+    client = await _handlers_google_ads._get_client(args)
     if client is None:
         return None
     if entity == "campaigns":
@@ -339,18 +334,6 @@ def _status_of(record: Any) -> str | None:
     return None
 
 
-def _is_error_result(result: list[Any] | None) -> bool:
-    """True if ``result`` is an ``api_error_handler`` error envelope.
-
-    Thin module-local alias for :func:`mureo.mcp._helpers.is_error_result`
-    (the one source of truth, kept next to the producer). Retained so the
-    in-module call site and its history stay stable.
-    """
-    from mureo.mcp._helpers import is_error_result
-
-    return is_error_result(result)
-
-
 def record_native_mutation(
     name: str,
     args: dict[str, Any],
@@ -362,24 +345,20 @@ def record_native_mutation(
     Records ``reversible_params`` when a reversal could be built (from the
     captured before-state, or from ``result`` for the Google exclusion add);
     otherwise records an audit-only entry (``reversible_params`` ``None``)
-    so the change is still visible. Skips recording when ``result`` is an
-    ``api_error_handler`` error envelope, so a failed mutation does not
-    pollute the log. (A missing-credentials failure is not that envelope, so
-    it still produces an audit-only entry — harmless, since its reversal is
-    ``None``.) Best-effort: never raises, and no-ops without a STATE.json in
-    cwd.
+    so the change is still visible. Skips recording when ``result`` is a
+    failure envelope (:func:`mureo.core.tool_failure.is_error_result`): the
+    ``API error:`` text, the ``auth_error`` JSON of a missing or rejected
+    credential, and the ``refused`` / ``error`` JSON failure envelope are
+    all skipped, so a mutation that did not happen does not pollute the
+    log. Best-effort: never raises, and no-ops without a STATE.json in cwd.
     """
     platform = _platform_of(name)
-    if platform is None or _is_error_result(result):
+    if platform is None or is_error_result(result):
         return
     try:
         state_path = Path.cwd() / "STATE.json"
         if not state_path.is_file():
             return
-        from mureo.context.models import ActionLogEntry
-        from mureo.context.state import append_action_log
-        from mureo.mcp.plugin_semantics import extract_mutation_identity
-
         # Server clock (#460): the same offset-bearing local timestamp
         # ``mureo_state_action_log_append`` stamps, so entries from both
         # promotion paths are directly comparable — and ``observation_due``

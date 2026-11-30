@@ -41,8 +41,29 @@
 
   var LOCALE_KEY = "mureo.locale";
 
+  // A toggle click: the page switches at once, then the backend session
+  // and the status snapshot follow before listeners re-render.
   function setLocale(locale) {
     if (locale !== "en" && locale !== "ja") return;
+    applyLocale(locale);
+    // The status snapshot carries names the server resolves in the session
+    // locale (a plugin provider's `plugin_platforms` entry), so listeners
+    // re-render only once the backend has the new locale and the snapshot
+    // has been re-read. Both requests are best-effort: the event fires even
+    // when either fails, so the page still re-renders.
+    postLocale(locale)
+      .catch(function () {})
+      .then(loadStatus)
+      .catch(function () {})
+      .then(function () {
+        document.dispatchEvent(
+          new CustomEvent("mureo:locale_changed", { detail: { locale: locale } })
+        );
+      });
+  }
+
+  // The synchronous half of a locale switch: state, storage and the DOM.
+  function applyLocale(locale) {
     STATE.locale = locale;
     // Persist so the choice survives a page reload — notably the
     // OAuth round-trip (Google/Meta consent navigates away and the
@@ -65,18 +86,29 @@
           btn.getAttribute("data-lang-toggle") === locale ? "true" : "false"
         );
       });
-    // Propagate to backend (best-effort).
-    fetch("/api/locale", {
+  }
+
+  // The persisted language (survives the OAuth reload); "en" when unset
+  // or storage is unavailable.
+  function readSavedLocale() {
+    try {
+      var stored = window.localStorage.getItem(LOCALE_KEY);
+      if (stored === "en" || stored === "ja") return stored;
+    } catch (_e) {
+      /* storage unavailable — default en */
+    }
+    return "en";
+  }
+
+  function postLocale(locale) {
+    return fetch("/api/locale", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-CSRF-Token": STATE.csrfToken,
       },
       body: JSON.stringify({ locale: locale }),
-    }).catch(function () {});
-    document.dispatchEvent(
-      new CustomEvent("mureo:locale_changed", { detail: { locale: locale } })
-    );
+    });
   }
 
   async function loadI18n() {
@@ -124,6 +156,65 @@
       return null;
     });
     return { ok: res.ok, status: res.status, body: body };
+  }
+
+  // #864: the one reading of a postJson result. The configure API answers a
+  // refused or failed request with an HTTP error and ``{"error": <code>,
+  // "detail"?}``; a success is 2xx with the route's own body. ``ok`` is true
+  // only for a 2xx JSON object — the caller then compares ``body.status``
+  // against the statuses it handles. Otherwise ``code`` is ``body.error``,
+  // then ``body.detail``, else null (no response, or not JSON).
+  function postOutcome(res) {
+    const body = res && res.body && typeof res.body === "object" ? res.body : null;
+    if (res && res.ok && body) return { ok: true, code: null, body: body };
+    return { ok: false, code: (body && (body.error || body.detail)) || null, body: body };
+  }
+
+  // #891: the multi-step routes (basic setup, clear-all) answer with one
+  // entry per step — the 200 body, or ``steps`` of the 500 they send when
+  // every step failed. An entry with a ``status`` is a step; an object
+  // without one (``providers``) holds one step per key. A basic step is
+  // named by its wizard label, a provider by its id; a code with no message
+  // here is shown as the code.
+  const STEP_NAME_KEYS = {
+    mureo_mcp: "wizard.basic.mureo_mcp",
+    auth_hook: "wizard.basic.auth_hook",
+    skills: "wizard.basic.skills",
+  };
+  const STEP_ERROR_KEYS = {
+    internal_error: "app.step_err_internal_error",
+    unknown_provider: "app.step_err_unknown_provider",
+  };
+
+  // The failed steps of ``steps``, as ``[{step, code}]``.
+  function stepFailures(steps) {
+    const isObject = function (value) {
+      return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+    };
+    if (!isObject(steps)) return [];
+    const failures = [];
+    const read = function (name, entry) {
+      if (isObject(entry) && entry.status === "error") {
+        failures.push({ step: name, code: entry.error || null });
+      }
+    };
+    Object.keys(steps).forEach(function (name) {
+      const entry = steps[name];
+      if (!isObject(entry) || "status" in entry) return read(name, entry);
+      Object.keys(entry).forEach(function (inner) {
+        read(inner, entry[inner]);
+      });
+    });
+    return failures;
+  }
+
+  // One failed step as "<step>: <message>", or "<step>" when it has no code.
+  function stepFailureText(failure) {
+    const nameKey = STEP_NAME_KEYS[failure.step];
+    const name = nameKey ? t(nameKey) : failure.step;
+    if (!failure.code) return name;
+    const codeKey = STEP_ERROR_KEYS[failure.code];
+    return name + ": " + (codeKey ? t(codeKey) : failure.code);
   }
 
   function toast(message, kind) {
@@ -216,20 +307,15 @@
 
   async function boot() {
     await Promise.all([loadI18n(), loadCsrf()]);
+    // The backend session gets the saved locale before the first status
+    // load, so the snapshot's server-resolved names already match the page.
+    // No mureo:locale_changed at boot: mureo:ready carries the first render.
+    var savedLocale = readSavedLocale();
+    await postLocale(savedLocale).catch(function () {});
     await loadStatus();
     wireLangToggles();
     wireDashboardLink();
-    // Restore the persisted language (survives the OAuth reload);
-    // default to "en" when unset or storage is unavailable.
-    var savedLocale = "en";
-    try {
-      var stored = window.localStorage.getItem(LOCALE_KEY);
-      if (stored === "en" || stored === "ja") savedLocale = stored;
-    } catch (_e) {
-      /* storage unavailable — default en */
-    }
-    setLocale(savedLocale);
-    applyTranslations(document);
+    applyLocale(savedLocale);
     document.dispatchEvent(
       new CustomEvent("mureo:ready", { detail: { state: STATE } })
     );
@@ -244,6 +330,9 @@
     applyTranslations: applyTranslations,
     setLocale: setLocale,
     postJson: postJson,
+    postOutcome: postOutcome,
+    stepFailures: stepFailures,
+    stepFailureText: stepFailureText,
     loadStatus: loadStatus,
     toast: toast,
     confirmAction: confirmAction,

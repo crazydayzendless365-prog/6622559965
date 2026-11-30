@@ -42,12 +42,18 @@ campaign died is actionable on its own, hours before anyone knows why.
 
 from __future__ import annotations
 
-import re
 import statistics
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any
+
+from mureo.context.strategy import parse_strategy
+from mureo.core import clock
+
+# ``mureo.policy.guardrails`` owns the canonical heading name and bullet
+# shape so the two cannot drift onto different sections or spellings.
+from mureo.policy.guardrails import GUARDRAILS_BULLET_RE, GUARDRAILS_HEADING
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -287,8 +293,6 @@ def _complete_days(
     a cliff every morning — so it never takes part in a comparison.
     """
     if as_of is None:
-        from mureo.core import clock
-
         as_of = clock.server_now().date()
     return tuple(sorted((d for d in daily if d.date < as_of), key=lambda d: d.date))
 
@@ -706,8 +710,6 @@ def _to_float(value: Any) -> float:
 # Thresholds from STRATEGY.md ## Guardrails
 # ---------------------------------------------------------------------------
 
-_BULLET_RE = re.compile(r"^\s*[-*]\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$")
-
 #: ``## Guardrails`` bullet key -> :class:`CollapseThresholds` field.
 GUARDRAIL_KEYS: dict[str, str] = {
     "delivery_collapse_drop_pct": "drop_pct",
@@ -731,7 +733,7 @@ def collapse_thresholds_from_guardrails_text(content: str) -> CollapseThresholds
     """
     thresholds = CollapseThresholds()
     for line in content.splitlines():
-        match = _BULLET_RE.match(line)
+        match = GUARDRAILS_BULLET_RE.match(line)
         if match is None:
             continue
         field = GUARDRAIL_KEYS.get(match.group(1).lower())
@@ -760,12 +762,6 @@ def _valid_threshold(field: str, raw: str) -> float | int | None:
 
 def collapse_thresholds_from_strategy_text(text: str) -> CollapseThresholds:
     """Extract thresholds from full STRATEGY.md text (defaults if absent)."""
-    # Local imports: this module stays import-light for the pure path, and
-    # ``strategy_gate`` owns the canonical heading name so the two cannot
-    # drift onto different sections.
-    from mureo.context.strategy import parse_strategy
-    from mureo.policy.strategy_gate import GUARDRAILS_HEADING
-
     for entry in parse_strategy(text):
         if entry.title.strip().lower() == GUARDRAILS_HEADING:
             return collapse_thresholds_from_guardrails_text(entry.content)

@@ -120,14 +120,9 @@ def google_ads_xlsx(tmp_path, fake_home):
 
 
 def test_runtime_handles_missing_manifest(fake_home):
-    from mureo.byod.runtime import (
-        byod_active_platforms,
-        byod_has,
-        read_manifest,
-    )
+    from mureo.byod.runtime import byod_has, read_manifest
 
     assert read_manifest() is None
-    assert byod_active_platforms() == []
     assert byod_has("google_ads") is False
 
 
@@ -487,7 +482,7 @@ def test_byod_clients_make_no_network_calls(google_ads_xlsx, fake_home, monkeypa
 def test_factory_routes_imported_platform_to_byod(google_ads_xlsx, fake_home):
     from mureo.byod.bundle import import_bundle
     from mureo.byod.clients import ByodGoogleAdsClient
-    from mureo.mcp._client_factory import get_google_ads_client
+    from mureo.client_factory import get_google_ads_client
 
     import_bundle(google_ads_xlsx)
     client = get_google_ads_client(creds=None, customer_id="byod")
@@ -496,8 +491,8 @@ def test_factory_routes_imported_platform_to_byod(google_ads_xlsx, fake_home):
 
 def test_factory_falls_back_to_real_when_not_imported(fake_home, monkeypatch):
     """When BYOD is not active, the factory must NOT return a Byod* client."""
+    from mureo import client_factory
     from mureo.byod.clients import ByodGoogleAdsClient
-    from mureo.mcp import _client_factory
 
     real_called = {}
 
@@ -509,7 +504,7 @@ def test_factory_falls_back_to_real_when_not_imported(fake_home, monkeypatch):
         "mureo.auth.create_google_ads_client", _fake_real, raising=False
     )
 
-    result = _client_factory.get_google_ads_client(creds=None, customer_id="byod")
+    result = client_factory.get_google_ads_client(creds=None, customer_id="byod")
     if result == "REAL_CLIENT_SENTINEL":
         assert real_called.get("yes") is True
     else:
@@ -683,11 +678,9 @@ def test_byod_meta_get_performance_report_exposes_result_indicator(tmp_path, fak
     assert by_id["camp_none"]["result_indicator"] == "", by_id["camp_none"]
 
 
-def test_byod_meta_client_phase3_readers(tmp_path, fake_home):
-    """ByodMetaAdsClient exposes the Phase 3 CSVs through async
-    readers that mirror the Live API method shapes daily-check expects:
-    get_metrics_daily / get_ad_set_insights_daily / get_ad_insights_daily
-    / get_breakdown_report (demographics) / get_creatives.
+def test_byod_meta_client_breakdown_report(tmp_path, fake_home):
+    """ByodMetaAdsClient exposes the imported demographics CSV through
+    get_breakdown_report, mirroring the Live API method shape.
     """
     import asyncio
     from datetime import date, timedelta
@@ -721,52 +714,19 @@ def test_byod_meta_client_phase3_readers(tmp_path, fake_home):
             "Clicks (all)",
             "Amount spent (JPY)",
             "Results",
-            "Image URL",
-            "Headline",
         ]
     )
-    sheet.append(
-        [
-            d1,
-            "Brand",
-            "Tokyo",
-            "Video A",
-            "All",
-            1000,
-            400,
-            50,
-            "1500",
-            5,
-            "https://ex.com/a.jpg",
-            "Try us",
-        ]
-    )
-    sheet.append(
-        [d2, "Brand", "Tokyo", "Video A", "All", 800, 320, 40, "1200", 3, "", ""]
-    )
-    sheet.append([d1, "Brand", "All", "All", "18-24", 600, 200, 30, "900", 2, "", ""])
+    sheet.append([d1, "Brand", "Tokyo", "Video A", "All", 1000, 400, 50, "1500", 5])
+    sheet.append([d2, "Brand", "Tokyo", "Video A", "All", 800, 320, 40, "1200", 3])
+    sheet.append([d1, "Brand", "All", "All", "18-24", 600, 200, 30, "900", 2])
     src = tmp_path / "test.xlsx"
     wb.save(src)
     import_bundle(src)
 
     client = ByodMetaAdsClient(byod_data_dir() / "meta_ads")
 
-    metrics = asyncio.run(client.get_metrics_daily())
-    assert any(r["impressions"] == 1000 and r["reach"] == 400 for r in metrics)
-
-    as_metrics = asyncio.run(client.get_ad_set_insights_daily())
-    assert as_metrics
-    assert all("ad_set_id" in r for r in as_metrics)
-
-    ad_metrics = asyncio.run(client.get_ad_insights_daily())
-    assert ad_metrics
-    assert all("ad_id" in r for r in ad_metrics)
-
     demo = asyncio.run(client.get_breakdown_report())
     assert any(r.get("dimension") == "age" and r.get("value") == "18-24" for r in demo)
-
-    creatives = asyncio.run(client.get_creatives())
-    assert any(c["image_url"] == "https://ex.com/a.jpg" for c in creatives)
 
 
 # ---------------------------------------------------------------------------
@@ -965,7 +925,6 @@ async def test_live_meta_ads_list_is_not_annotated(fake_home):
     import json
     from unittest.mock import AsyncMock, MagicMock, patch
 
-    from mureo.mcp import _handlers_meta_ads as handlers
     from mureo.mcp import tools_meta_ads
 
     client = MagicMock()
@@ -973,16 +932,19 @@ async def test_live_meta_ads_list_is_not_annotated(fake_home):
     creds = MagicMock(account_id="act_123")
 
     with (
-        patch.object(handlers, "byod_has", return_value=False),
-        patch.object(handlers, "load_meta_ads_credentials", return_value=creds),
-        patch.object(
-            handlers, "runtime_meta_account_ids", return_value=frozenset({"act_123"})
+        patch("mureo.client_factory.byod_has", return_value=False),
+        patch("mureo.mcp._meta_ads_client.byod_has", return_value=False),
+        patch("mureo.auth.load_meta_ads_credentials", return_value=creds),
+        patch(
+            "mureo.core.account_scope.runtime_meta_account_ids",
+            return_value=frozenset({"act_123"}),
         ),
-        patch.object(
-            handlers, "refresh_meta_token_if_needed", new=AsyncMock(return_value=creds)
+        patch(
+            "mureo.auth.refresh_meta_token_if_needed",
+            new=AsyncMock(return_value=creds),
         ),
-        patch.object(handlers, "register_client_for_cleanup"),
-        patch.object(handlers, "create_meta_ads_client", return_value=client),
+        patch("mureo.mcp._meta_ads_client.register_client_for_cleanup"),
+        patch("mureo.auth.create_meta_ads_client", return_value=client),
     ):
         result = await tools_meta_ads.handle_tool(
             "meta_ads_ads_list", {"account_id": "act_123"}

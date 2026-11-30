@@ -19,12 +19,6 @@ def _import_google_ads_tools():
     return tools_google_ads
 
 
-def _import_handlers():
-    from mureo.mcp import _handlers_google_ads
-
-    return _handlers_google_ads
-
-
 def _mock_google_ads_context():
     """Return mocks for Google Ads credentials and the API client."""
     mock_client = AsyncMock()
@@ -51,7 +45,7 @@ def _standalone_google_ads():
     """
     with (
         patch(
-            "mureo.mcp._handlers_google_ads.runtime_google_ads_customer_ids",
+            "mureo.core.account_scope.runtime_google_ads_customer_ids",
             return_value=None,
         ),
         patch(
@@ -71,10 +65,15 @@ class TestGoogleAdsBudgetCreateAndAccountsHandlers:
         creds, client = _mock_google_ads_context()
         client.create_budget.return_value = {"resource_name": "res"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_budget_create",
@@ -90,10 +89,15 @@ class TestGoogleAdsBudgetCreateAndAccountsHandlers:
         creds, client = _mock_google_ads_context()
         client.list_accounts.return_value = [{"id": "111", "name": "Account1"}]
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_accounts_list",
@@ -132,6 +136,40 @@ class TestGoogleAdsBudgetCreateAndAccountsHandlers:
         parsed = json.loads(result[0].text)
         assert [a["id"] for a in parsed] == ["111", "222"]
 
+    async def test_accounts_list_surfaces_listing_failure_not_empty_roster(
+        self,
+    ) -> None:
+        """A failed listing reaches the agent as an error, not as ``[]``.
+
+        The id-free discovery path used to receive ``[]`` when the listing
+        blew up (#746), so an agent recovering from an unset customer_id
+        was told there are no accounts — a dead end indistinguishable from
+        a real one. The lister now raises ``GoogleAdsAccountListError``,
+        the handler lets it out, and ``api_error_handler`` renders it as an
+        error envelope.
+        """
+        mod = _import_google_ads_tools()
+        from mureo.google_ads import GoogleAdsAccountListError
+        from mureo.mcp._helpers import API_ERROR_PREFIX
+
+        creds = MagicMock()
+        with (
+            patch("mureo.byod.runtime.byod_has", return_value=False),
+            patch("mureo.auth.load_google_ads_credentials", return_value=creds),
+            patch(
+                "mureo.google_ads.list_accessible_accounts",
+                side_effect=GoogleAdsAccountListError(
+                    "Failed to retrieve account list (GoogleAdsException)"
+                ),
+            ),
+        ):
+            result = await mod.handle_tool("google_ads_accounts_list", {})
+
+        assert result[0].text.startswith(API_ERROR_PREFIX)
+        assert "Failed to retrieve account list" in result[0].text
+        # The old behaviour: an empty roster the agent would have believed.
+        assert result[0].text != "[]"
+
     async def test_accounts_list_byod_keeps_scoped_client_path(self) -> None:
         """BYOD must keep using the customer-scoped client (CSV-backed
         `list_accounts`), NOT the id-free discovery primitive — even with no
@@ -153,15 +191,40 @@ class TestGoogleAdsBudgetCreateAndAccountsHandlers:
         m_list.assert_not_called()  # id-free path NOT taken in BYOD
         assert json.loads(result[0].text) == [{"customer_id": "byod"}]
 
+    async def test_byod_tool_call_accepts_the_byod_account_id(self) -> None:
+        """The id BYOD ``list_accounts`` returns (``"byod"``) can be passed
+        back as ``customer_id``: it opens the BYOD client, not a format error
+        from the numeric id check (#875)."""
+        mod = _import_google_ads_tools()
+        client = MagicMock()
+        client.list_campaigns = AsyncMock(return_value=[{"id": "1", "name": "c"}])
+        with (
+            patch("mureo.client_factory.byod_has", return_value=True),
+            patch(
+                "mureo.client_factory.ByodGoogleAdsClient", return_value=client
+            ) as byod_cls,
+        ):
+            result = await mod.handle_tool(
+                "google_ads_campaigns_list", {"customer_id": "byod"}
+            )
+
+        assert byod_cls.call_args.kwargs["customer_id"] == "byod"
+        assert json.loads(result[0].text) == [{"id": "1", "name": "c"}]
+
     async def test_network_performance_report(self) -> None:
         mod = _import_google_ads_tools()
         creds, client = _mock_google_ads_context()
         client.get_network_performance_report.return_value = [{"network": "SEARCH"}]
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_network_performance_report",
@@ -177,10 +240,15 @@ class TestGoogleAdsBudgetCreateAndAccountsHandlers:
         creds, client = _mock_google_ads_context()
         client.get_ad_performance_report.return_value = [{"ad_id": "1", "clicks": 50}]
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_ad_performance_report",
@@ -206,10 +274,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.pause_keyword.return_value = {"resource_name": "res"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_keywords_pause",
@@ -225,10 +298,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.remove_negative_keyword.return_value = {"resource_name": "res"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_negative_keywords_remove",
@@ -246,10 +324,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
             {"resource_name": "res"}
         ]
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_negative_keywords_add_to_ad_group",
@@ -269,10 +352,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.analyze_search_terms.return_value = {"categories": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_search_terms_analyze",
@@ -288,10 +376,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.suggest_negative_keywords.return_value = [{"keyword": "free"}]
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_negative_keywords_suggest",
@@ -307,10 +400,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.audit_keywords.return_value = {"issues": [], "score": 85}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_keywords_audit",
@@ -326,10 +424,15 @@ class TestGoogleAdsKeywordExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.find_cross_adgroup_duplicates.return_value = {"duplicates": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_keywords_cross_adgroup_duplicates",
@@ -355,10 +458,15 @@ class TestGoogleAdsAdExtendedHandlers:
         creds, client = _mock_google_ads_context()
         client.get_ad_policy_details.return_value = {"policy_topics": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_ads_policy_details",
@@ -384,10 +492,15 @@ class TestGoogleAdsPerformanceAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.analyze_performance.return_value = {"trend": "improving"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_performance_analyze",
@@ -403,10 +516,15 @@ class TestGoogleAdsPerformanceAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.investigate_cost_increase.return_value = {"cause": "CPC rise"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_cost_increase_investigate",
@@ -422,10 +540,15 @@ class TestGoogleAdsPerformanceAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.health_check_all_campaigns.return_value = {"status": "healthy"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_health_check_all",
@@ -441,10 +564,15 @@ class TestGoogleAdsPerformanceAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.compare_ad_performance.return_value = {"comparison": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_ad_performance_compare",
@@ -470,10 +598,15 @@ class TestGoogleAdsBudgetAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.analyze_budget_efficiency.return_value = {"efficiency": 0.85}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_budget_efficiency",
@@ -489,10 +622,15 @@ class TestGoogleAdsBudgetAnalysisHandlers:
         creds, client = _mock_google_ads_context()
         client.suggest_budget_reallocation.return_value = {"suggestions": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_budget_reallocation",
@@ -518,10 +656,15 @@ class TestGoogleAdsAuctionInsightsGetHandler:
         creds, client = _mock_google_ads_context()
         client.get_auction_insights.return_value = {"competitors": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_auction_insights_get",
@@ -547,10 +690,15 @@ class TestGoogleAdsRsaAssetsHandlers:
         creds, client = _mock_google_ads_context()
         client.analyze_rsa_assets.return_value = {"assets": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_rsa_assets_analyze",
@@ -566,10 +714,15 @@ class TestGoogleAdsRsaAssetsHandlers:
         creds, client = _mock_google_ads_context()
         client.audit_rsa_assets.return_value = {"score": 90, "issues": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_rsa_assets_audit",
@@ -595,10 +748,15 @@ class TestGoogleAdsBtoBHandlers:
         creds, client = _mock_google_ads_context()
         client.suggest_btob_optimizations.return_value = {"suggestions": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_btob_optimizations",
@@ -624,10 +782,15 @@ class TestGoogleAdsCreativeHandlers:
         creds, client = _mock_google_ads_context()
         client.analyze_landing_page.return_value = {"score": 75, "issues": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_landing_page_analyze",
@@ -643,10 +806,15 @@ class TestGoogleAdsCreativeHandlers:
         creds, client = _mock_google_ads_context()
         client.research_creative.return_value = {"suggestions": []}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_creative_research",
@@ -676,10 +844,15 @@ class TestGoogleAdsMonitoringHandlers:
         creds, client = _mock_google_ads_context()
         client.evaluate_delivery_goal.return_value = {"on_track": True}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_monitoring_delivery_goal",
@@ -695,10 +868,15 @@ class TestGoogleAdsMonitoringHandlers:
         creds, client = _mock_google_ads_context()
         client.evaluate_cpa_goal.return_value = {"within_target": True}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_monitoring_cpa_goal",
@@ -714,10 +892,15 @@ class TestGoogleAdsMonitoringHandlers:
         creds, client = _mock_google_ads_context()
         client.evaluate_cv_goal.return_value = {"on_track": False}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_monitoring_cv_goal",
@@ -733,10 +916,15 @@ class TestGoogleAdsMonitoringHandlers:
         creds, client = _mock_google_ads_context()
         client.diagnose_zero_conversions.return_value = {"diagnosis": "low traffic"}
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
         ):
             result = await mod.handle_tool(
                 "google_ads_monitoring_zero_conversions",
@@ -763,10 +951,15 @@ class TestGoogleAdsCaptureHandlers:
         mock_screenshotter = AsyncMock()
         mock_screenshotter.capture.return_value = b"\x89PNG\r\n\x1a\n"
 
-        h = _import_handlers()
         with (
-            patch.object(h, "load_google_ads_credentials", return_value=creds),
-            patch.object(h, "create_google_ads_client", return_value=client),
+            patch(
+                "mureo.auth.load_google_ads_credentials",
+                return_value=creds,
+            ),
+            patch(
+                "mureo.auth.create_google_ads_client",
+                return_value=client,
+            ),
             patch(
                 "mureo.google_ads._message_match.LPScreenshotter",
                 return_value=mock_screenshotter,

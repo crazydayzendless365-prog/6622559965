@@ -33,6 +33,91 @@
   --warn-tint: #fdf3da;
   --warn-line: #e6c463;
 
+  /* ---- report-brand blues (#706 step 3-a) ------------------------------
+     The staff mockup's detail screen is built on a BLUE that is not
+     --accent. Added beside it rather than over it: --accent is the indigo
+     every control on every other screen already uses, and repainting it
+     would redesign six screens to style one.
+
+     The semantic discipline is unchanged, and these do not join it. Red is
+     still "act now" and nothing else, amber is still "watch / not yet done",
+     green is still "achieved" — this blue is ACCENT and INFORMATION, which
+     is why a spend movement is painted with it (a rise in spend is neither
+     good nor bad) while a CPA movement keeps the status colours. */
+  --report-blue: #1b6ce0;         /* the navigation banner's solid fill    */
+  --report-blue-press: #1558bb;
+  --report-blue-ink: #0f4ea8;     /* blue text on a light surface (AA)     */
+  --report-chart: #2b8de0;        /* the chart's line, a step lighter      */
+  --report-chart-fill: rgba(43, 141, 224, 0.14);
+  --report-chart-grid: rgba(20, 22, 26, 0.07);
+  --report-on-blue: #ffffff;      /* text on --report-blue                 */
+
+  /* ---- report-brand band (#706 step 3-b) -------------------------------
+     The list screen leads with a solid band, and it is painted in THE SAME
+     BLUE as the detail screen's navigation banner — `--report-blue` and
+     `--report-on-blue` above, referenced rather than restated. Two mureo
+     bands on two screens are one thing an operator recognises, and a second
+     blue of its own would be the same question with two answers: recolour
+     the banner and this moves with it, in both themes, or not at all.
+
+     What is NOT borrowed is the four health fills. They are the same
+     vocabulary as --status-* — green "nothing to do", amber "watch", red
+     "act now" — at the shades that clear AA for white text on a chip, so a
+     colour that means one thing on the cards does not mean another 60px
+     above them. They are chips ON the band rather than the band itself,
+     which is why the band's own hue changing does not move them.
+
+     `idle` is the one that is not a health verdict — it is the client mureo
+     is not running yet — so it is deliberately NEUTRAL: grey says "no
+     verdict", which is exactly what mureo has for a client with no figures.
+     It is a step greyer than it was on the old navy band, because neutral
+     has to read as neutral against a saturated blue rather than as a
+     quieter shade of it. */
+  --report-band-ok: #157347;
+  --report-band-watch: #8a5a06;
+  --report-band-attention: #a3271f;
+  --report-band-idle: #48505e;
+
+  /* ---- the ground the report screens sit on (#706 step 3-c) -----------
+     The review that asked for this said it plainly: white cards on a white
+     page behind 1px hairlines is not a surface, it is a suggestion of one.
+     So the report screens — the list AND the detail, one container, so the
+     two cannot drift apart — get a GROUND a shade cooler than the page, the
+     panels stay white ON it, and their edge goes one step darker with the
+     shallowest shadow the system has under it.
+
+     Three tokens rather than a look: `--report-line` / `--report-line-strong`
+     are the same pair --hairline / --hairline-strong is, one step along and
+     cooler, so a panel edge on this ground is still one decision in one
+     place. Nothing here carries meaning — every semantic colour on these
+     screens is still --status-* / --report-band-*. */
+  --report-surface: #eceff5;      /* the ground both report screens sit on */
+  --report-line: #d3d9e4;         /* a white panel's edge on that ground   */
+  --report-line-strong: #b9c2d2;  /* the same edge, hovered                */
+
+  /* ---- status (#691) --------------------------------------------------
+     Three states, and only three. `alert` is reserved for ACT NOW — a
+     finding that withholds a figure or costs money while it stands. `watch`
+     is "look at this", `ok` is "nothing to do". Anything that is merely
+     informational stays neutral (--muted / --hairline): a fourth colour
+     would make the first three mean less.
+
+     Which state a thing is in is never decided here. reports_triage.js owns
+     that ranking and the markup carries it as .is-attention / .is-watch /
+     .is-ok, so this file only says what those look like.
+
+     Colour never carries the meaning alone — every element these paint also
+     carries a word (the badge text, the filter chip label, the row's tag). */
+  --status-alert: #dc2626;
+  --status-alert-bg: #fef2f2;
+  --status-alert-line: #f6cccc;
+  --status-watch: #b45309;
+  --status-watch-bg: #fffbeb;
+  --status-watch-line: #f0dcae;
+  --status-ok: #059669;
+  --status-ok-bg: #ecfdf5;
+  --status-ok-line: #a7f3d0;
+
   /* legacy token aliases — kept so existing rules and any consumer that
      references --color-* / --radius keep resolving. */
   --color-bg: var(--paper);
@@ -60,10 +145,46 @@
 
   --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
 
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-    "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  /* Inter and Noto Sans JP are named FIRST but never fetched: the CSP bans
+     web fonts and mureo runs offline, so this is "use them if the machine
+     already has them" and the system stack otherwise. Both faces have the
+     same metrics-friendly proportions the mockup was drawn at. */
+  --font-sans: "Inter", "Noto Sans JP", ui-sans-serif, system-ui,
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
+    sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     monospace;
+
+  /* ---- type scale (#691) ----------------------------------------------
+     Five steps, three weights. The complaint this answers is that 107 of
+     116 font-size declarations were <=15px and eleven weights crowded the
+     500-700 band, so nothing on the page had more emphasis than anything
+     else. A figure an operator is meant to READ is 30px/700; everything
+     else is 16 / 14 / 12 at 600 or 400.
+
+     Weights are 400, 600 and 700 and nothing between. A 640 next to a 660
+     is not a distinction anybody can see; it is just two numbers. */
+  --type-kpi-size: 30px;
+  --type-kpi-weight: 700;
+  --type-kpi-line: 1.12;
+  --type-kpi-tracking: -0.025em;
+
+  /* The same figure inside a client card, which is a 230px grid track four
+     across rather than a full-width panel. */
+  --type-figure-size: 20px;
+  --type-figure-weight: 700;
+  --type-figure-tracking: -0.02em;
+
+  --type-title-size: 20px;
+  --type-title-weight: 700;
+  --type-heading-size: 16px;
+  --type-heading-weight: 600;
+  --type-card-title-size: 14px;
+  --type-card-title-weight: 600;
+  --type-body-size: 14px;
+  --type-body-weight: 400;
+  --type-caption-size: 12px;
+  --type-caption-weight: 400;
 
   color-scheme: light dark;
   font-family: var(--font-sans);
@@ -92,6 +213,49 @@
     --danger-tint: #2a1816;
     --warn-tint: #2a2410;
     --warn-line: #6b5a25;
+
+    /* The same blues on a dark surface. Lifted rather than reused: #1b6ce0
+       as a banner fill on #0e0f12 is a hole in the page, and #0f4ea8 as
+       text on it fails contrast outright. */
+    --report-blue: #2f6fd0;
+    --report-blue-press: #4a86e0;
+    --report-blue-ink: #8ab6f5;
+    --report-chart: #5aa9ef;
+    --report-chart-fill: rgba(90, 169, 239, 0.18);
+    --report-chart-grid: rgba(236, 237, 240, 0.09);
+    --report-on-blue: #f5f8ff;
+
+    /* The band's fill and its text are --report-blue / --report-on-blue,
+       which this block has already lifted for a dark page, so the band
+       follows the banner into dark theme with nothing restated here. What
+       is left is the four meaning colours, and in dark they INVERT: a chip
+       is a card, a card is dark, and #157347 on #16181d is 3.2:1. So they
+       become the lifted hues --status-* already uses on a dark card — same
+       three meanings, read as text rather than as a fill. */
+    --report-band-ok: #34d399;
+    --report-band-watch: #fbbf24;
+    --report-band-attention: #f87171;
+    --report-band-idle: #9aa1ad;
+
+    /* The ground goes the other way in dark: the page is the darkest thing,
+       the ground a step off it, the panels lighter still. A ground LIGHTER
+       than its panels would be the light theme upside down. */
+    --report-surface: #0b0d11;
+    --report-line: #333a46;
+    --report-line-strong: #454d5c;
+
+    /* Same three states, lifted for a dark surface. Each foreground clears
+       4.5:1 on --surface; the backgrounds are tints of the foreground rather
+       than the light values, which would glow. */
+    --status-alert: #f87171;
+    --status-alert-bg: #2a1615;
+    --status-alert-line: #5d2726;
+    --status-watch: #fbbf24;
+    --status-watch-bg: #2a2210;
+    --status-watch-line: #5c4a17;
+    --status-ok: #34d399;
+    --status-ok-bg: #10241d;
+    --status-ok-line: #1f4d3c;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
     --shadow-md: 0 8px 26px -10px rgba(0, 0, 0, 0.65);
     --shadow-pop: 0 26px 70px -22px rgba(0, 0, 0, 0.8);
@@ -117,9 +281,13 @@ body {
   );
   background-attachment: fixed;
   color: var(--ink);
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: var(--type-body-size);
+  font-weight: var(--type-body-weight);
+  line-height: 1.6;
   letter-spacing: 0.005em;
+  /* Figures line up in a column whatever the face — this is what replaces
+     the monospace that used to be set on every number in the product. */
+  font-variant-numeric: tabular-nums;
 }
 
 h1,
@@ -198,7 +366,7 @@ a {
   border-radius: var(--r-pill);
   padding: 6px 14px;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   cursor: pointer;
   color: var(--muted);
   transition: color 0.15s var(--ease), border-color 0.15s var(--ease),
@@ -235,9 +403,26 @@ a {
  * <section data-dashboard> only loses its native `hidden` attribute
  * while the dashboard view is active (toggled in dashboard.js), so
  * scoping a wider max-width via :has() widens ONLY the dashboard.
- * Browsers without :has() simply fall back to the narrow width. */
+ * Browsers without :has() simply fall back to the narrow width.
+ *
+ * The width is what the widest screen here needs, and every screen gets it:
+ * Reports is a GRID OF CLIENTS, and at the old 1180px its card column fitted
+ * two cards abreast, so a twenty-seven-client roster was fourteen rows of
+ * scrolling before the operator had read anything. A shell that changed
+ * width as the operator moved between the left-nav items would read as a
+ * broken layout, so the frame is one width for all of them and the MEASURE
+ * inside it is what varies (see .dashboard-section > * below).
+ *
+ * `96vw` keeps the widest screens off the edge; the ceiling keeps the cards
+ * from stretching on a very large monitor. Together they are 3 card columns
+ * at 1440px and 4 at 1920px — derived from these numbers, not from a
+ * screenshot, in tests/js/reports_index_height.test.js. */
 .app-main:has([data-dashboard]:not([hidden])) {
-  max-width: 1180px;
+  max-width: min(1680px, 96vw);
+  /* A tighter gutter than the wizard's, for the same reason as the width:
+   * every pixel here is a pixel the card grid does not have, and at 1440px
+   * the third column turns on twelve of them. */
+  padding: 0 20px;
 }
 
 @keyframes rise {
@@ -272,7 +457,7 @@ a {
 
 .landing-title {
   font-size: clamp(28px, 5vw, 38px);
-  font-weight: 660;
+  font-weight: 600;
   margin: 0 0 10px;
 }
 
@@ -280,13 +465,13 @@ a {
   color: var(--muted);
   margin: 0 auto 36px;
   max-width: 46ch;
-  font-size: 16px;
+  font-size: var(--type-heading-size);
 }
 
 .landing-cta {
   font: inherit;
-  font-size: 16px;
-  font-weight: 560;
+  font-size: var(--type-heading-size);
+  font-weight: 600;
   padding: 14px 40px;
   background: var(--accent);
   color: #fff;
@@ -316,38 +501,6 @@ a {
   }
 }
 
-.landing-legacy-notice {
-  margin-top: 24px;
-  background: var(--warn-tint);
-  border: 1px solid var(--warn-line);
-  border-radius: var(--r-md);
-  padding: 18px 20px;
-  text-align: left;
-}
-
-.landing-legacy-notice h2 {
-  font-size: 15px;
-  margin: 0 0 6px;
-}
-
-.landing-legacy-notice p {
-  margin: 0;
-  color: var(--ink-soft);
-  font-size: 14px;
-}
-
-.landing-legacy-notice button {
-  margin-top: 12px;
-  padding: 8px 16px;
-  background: var(--danger);
-  color: #fff;
-  border: 0;
-  border-radius: var(--r-sm);
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
 /* ---- wizard --------------------------------------------------------- */
 .wizard {
   padding: clamp(28px, 5vw, 44px);
@@ -370,8 +523,8 @@ a {
 
 .wizard-step h2 {
   margin: 0 0 6px;
-  font-size: 21px;
-  font-weight: 620;
+  font-size: var(--type-title-size);
+  font-weight: 600;
 }
 
 .wizard-step > p {
@@ -382,7 +535,7 @@ a {
 .wizard-step label {
   display: block;
   margin: 14px 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .wizard-step label > span {
@@ -417,7 +570,7 @@ a {
   border-radius: var(--r-sm);
   cursor: pointer;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   border: 1px solid var(--hairline-strong);
   background: var(--surface);
   color: var(--ink);
@@ -460,7 +613,7 @@ a {
 .wizard-progress {
   text-align: right;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
   margin-top: 14px;
@@ -469,7 +622,7 @@ a {
 .wizard-advanced-skip {
   margin-top: 18px;
   text-align: center;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--muted);
 }
 
@@ -496,8 +649,8 @@ a {
   gap: 6px;
   padding: 5px 12px;
   border-radius: var(--r-pill);
-  font-size: 12.5px;
-  font-weight: 540;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   border: 1px solid transparent;
 }
 
@@ -507,10 +660,19 @@ a {
   border-color: color-mix(in srgb, var(--success) 30%, transparent);
 }
 
+/* A step not yet taken is progress, not a failure. */
 .wizard-step-pill.not-done {
-  background: var(--danger-tint);
+  background: var(--surface-2);
+  color: var(--muted);
+  border-color: color-mix(in srgb, var(--muted) 28%, transparent);
+}
+
+/* #891: the steps the last basic install could not do — a real failure. */
+.wizard-basic-failures {
+  margin: 12px 0 0;
+  padding-left: 20px;
   color: var(--danger);
-  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  font-size: var(--type-body-size);
 }
 
 .wizard-completed-summary {
@@ -528,14 +690,14 @@ a {
 
 .wizard-choice-already-done {
   margin-left: 8px;
-  font-size: 12px;
-  font-weight: 560;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   color: var(--success);
 }
 
 .wizard-choice-desc {
   margin: 4px 0 10px 26px;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--muted);
 }
 
@@ -545,7 +707,7 @@ a {
   background: var(--accent-tint);
   border-left: 3px solid var(--accent);
   border-radius: 0 var(--r-sm) var(--r-sm) 0;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--ink-soft);
 }
 
@@ -560,14 +722,14 @@ a {
 
 .auth-method-chooser-title {
   margin: 0 0 4px;
-  font-size: 15px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   color: var(--ink);
 }
 
 .auth-method-chooser-sub {
   margin: 0 0 12px;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--muted);
 }
 
@@ -611,7 +773,7 @@ a {
 }
 
 .auth-method-option-title {
-  font-size: 13.5px;
+  font-size: var(--type-body-size);
   font-weight: 600;
   color: var(--ink);
 }
@@ -622,12 +784,12 @@ a {
   border-radius: var(--r-pill);
   background: var(--success-tint);
   color: var(--success);
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
 }
 
 .auth-method-option-desc {
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
   color: var(--muted);
 }
@@ -642,8 +804,8 @@ a {
    toggle is redundant chrome — quieted down, never removed (it stays the
    card's summary element and a pinned downstream hook). */
 .meta-token-card-summary {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   color: var(--muted);
   cursor: pointer;
 }
@@ -662,8 +824,8 @@ a {
 }
 
 .dashboard-header h1 {
-  font-size: 22px;
-  font-weight: 640;
+  font-size: var(--type-title-size);
+  font-weight: 600;
   margin: 0;
 }
 
@@ -674,8 +836,8 @@ a {
   border-radius: var(--r-sm);
   padding: 9px 17px;
   font: inherit;
-  font-size: 14px;
-  font-weight: 520;
+  font-size: var(--type-body-size);
+  font-weight: 600;
   cursor: pointer;
   box-shadow: 0 6px 16px -10px var(--accent-ring);
   transition: background 0.15s var(--ease), transform 0.12s var(--ease);
@@ -724,8 +886,8 @@ a {
   color: var(--muted);
   text-decoration: none;
   cursor: pointer;
-  font-size: 14px;
-  font-weight: 520;
+  font-size: var(--type-body-size);
+  font-weight: 600;
   transition: color 0.14s var(--ease), background 0.14s var(--ease);
 }
 
@@ -742,7 +904,7 @@ a {
 .dashboard-nav-item[aria-current="page"] {
   background: var(--accent-tint);
   color: var(--accent);
-  font-weight: 620;
+  font-weight: 600;
 }
 
 .dashboard-nav-item[aria-current="page"]::before {
@@ -771,18 +933,27 @@ a {
 .dashboard-pane select,
 .dashboard-pane input[type="text"],
 .dashboard-pane input[type="password"],
+.dashboard-pane input[type="number"],
+.dashboard-pane input[type="url"],
+.dashboard-pane input[type="email"],
 .dashboard-section input[type="text"],
 .dashboard-section input[type="password"],
+.dashboard-section input[type="number"],
+.dashboard-section input[type="url"],
+.dashboard-section input[type="email"],
 .dashboard-section select,
 .wizard-step input[type="text"],
 .wizard-step input[type="password"],
+.wizard-step input[type="number"],
+.wizard-step input[type="url"],
+.wizard-step input[type="email"],
 .wizard-step select {
   width: 100%;
   max-width: 100%;
   box-sizing: border-box;
   padding: 9px 12px;
   font: inherit;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   color: var(--ink);
   background: var(--surface-2);
   border: 1px solid var(--hairline-strong);
@@ -814,24 +985,167 @@ input[type="checkbox"] {
   border-top: 1px solid var(--hairline);
 }
 
+/* Content follows the frame. The lists, tables and rows that make up most of
+ * these sections simply get wider, which is what the width was widened for.
+ *
+ * The one thing that does not survive being stretched is a single-line
+ * field: 1600px of text input is not an improvement. The answer is NOT to
+ * cap it and leave it alone on the left of an empty frame, which is the
+ * layout this width exists to end — so the fields FLOW instead. Each is a
+ * column of its own, as many across as the width fits, and the row fills.
+ * On a narrow screen `width: 100%` stacks them again. */
+.dashboard-section label {
+  display: inline-block;
+  vertical-align: top;
+  width: 100%;
+  max-width: 460px;
+  margin: 10px 18px 10px 0;
+}
+
+/* …except a field that is a block of text in its own right. Those keep a
+ * row to themselves, and a measure wide enough to read a command line in. */
+.dashboard-section label:has(textarea) {
+  display: block;
+  max-width: 760px;
+}
+
+/* The flow above has one hazard: a button appended straight after the
+ * fields is inline too, so whenever the last row has room for it (a single
+ * field, or an odd count at two-up) it is laid into that row, top-aligned
+ * beside the field instead of below the form. An action control ends the
+ * flow: it starts a row of its own, sized to its text. */
+.dashboard-section label + .btn:not([hidden]) {
+  display: flex;
+  width: fit-content;
+}
+
+/* Several controls that belong together (a button and the status it
+ * reports into, Browse beside Create) share one such row. */
+.dashboard-section .form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+/* A table follows the frame too. Left to itself it shrinks to its contents
+ * and hugs the left edge, which is the one shape this width must not
+ * produce. */
+.dashboard-section table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+/* …with one exception, and it is a real one: a table whose two columns exist
+ * to ASSOCIATE a name with a value. Stretched to 1600px, "mureo" and
+ * "0.12.0" end up half a metre apart and the eye can no longer carry one to
+ * the other — the table stops doing the only thing it is for.
+ *
+ * This is not "narrow tables look nicer": the BYOD status table beside it
+ * keeps the full width, because its columns are a platform, a mode and a
+ * free-text detail — reading across them is what it is for, and the detail
+ * wants the room. The test is whether stretching breaks the association, not
+ * whether the table is small. */
+.dashboard-about-table {
+  width: auto;
+  min-width: 320px;
+  max-width: 560px;
+}
+
+/* The Guardrails rules table (#843). Three columns that are read across: a
+ * rule's name with its one-line description, the input, and what
+ * STRATEGY.md currently says. The description is what makes a key such as
+ * `max_cumulative_delivery_share_removed_pct` usable, so it gets the widest
+ * column; the state column is muted when nothing is declared and turns to
+ * the danger colour for a line mureo is ignoring. */
+.dashboard-guardrails-table {
+  margin: 8px 0 14px;
+}
+
+.dashboard-guardrails-table th,
+.dashboard-guardrails-table td {
+  padding: 10px 14px 10px 0;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.dashboard-guardrails-table th {
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+}
+
+.dashboard-guardrails-name {
+  width: 48%;
+}
+
+.dashboard-guardrails-name .field-hint {
+  margin-bottom: 0;
+}
+
+.dashboard-guardrails-value {
+  width: 30%;
+  white-space: nowrap;
+}
+
+/* Keep this rule after the shared .dashboard-section field rule above:
+   both select the same input/select elements at equal specificity, so
+   source order is what makes this 11em width win over width: 100%.
+   tests/test_web_assets_form_actions.py pins the order. */
+.dashboard-guardrails-value input[type="number"],
+.dashboard-guardrails-value select {
+  width: 11em;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  font: inherit;
+  font-size: var(--type-body-size);
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+}
+
+.dashboard-guardrails-unit {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+}
+
+.dashboard-guardrails-state {
+  color: var(--ink-soft);
+  font-size: var(--type-caption-size);
+}
+
+.dashboard-guardrails-state.is-unset {
+  color: var(--muted);
+}
+
+.dashboard-guardrails-state.is-ignored {
+  color: var(--danger);
+}
+
 .dashboard-group > .dashboard-section:first-child {
   margin-top: 0;
   padding-top: 0;
   border-top: 0;
 }
 
+/* A section heading is a heading, not a caption. It was 13px uppercase
+   muted — smaller and quieter than the body under it, which is why the
+   screens read as one undifferentiated wall (#691). */
 .dashboard-section h2 {
   margin: 0 0 12px;
-  font-size: 13px;
-  font-weight: 640;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--muted);
+  font-size: var(--type-heading-size);
+  font-weight: var(--type-heading-weight);
+  letter-spacing: -0.01em;
+  color: var(--ink);
 }
 
 .dashboard-section > p {
   color: var(--ink-soft);
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .dashboard-section ul {
@@ -847,7 +1161,7 @@ input[type="checkbox"] {
   gap: 12px;
   padding: 11px 0;
   border-bottom: 1px solid var(--hairline);
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .dashboard-section li:last-child {
@@ -856,8 +1170,8 @@ input[type="checkbox"] {
 
 /* #183 dashboard provider card — give each platform row its own boundary
    so credential boundaries are scannable instead of a flat hairline list.
-   Both the Official MCP providers list and the Plugin credentials list
-   participate; child notes (e.g. dashboard-provider-hosted-note) fall
+   Both the Official MCP providers list and the Connection credentials
+   tab panels participate; child notes (e.g. dashboard-provider-hosted-note) fall
    inside the same boundary as the desired grouping.
    The thin hairline alone is too subtle against ``--paper``, so a soft
    1px inset shadow + bottom-edge shadow lift the card off the section
@@ -865,7 +1179,7 @@ input[type="checkbox"] {
    the dark-mode palette (both colors derive from ``--ink`` at low
    alpha). */
 [data-dashboard-providers-list] > li,
-[data-dashboard-plugin-credentials-list] > * {
+[data-dashboard-plugin-credentials-list] > .plugin-credentials-panel {
   /* Borders use ink-at-low-alpha instead of ``--hairline`` because the
      warmer hairline (#e4e3df) reads as the same value as the cream
      ``--paper`` page on some displays. ``rgba(20,22,26,0.14)`` is a
@@ -890,7 +1204,7 @@ input[type="checkbox"] {
 
 @media (prefers-color-scheme: dark) {
   [data-dashboard-providers-list] > li,
-  [data-dashboard-plugin-credentials-list] > * {
+  [data-dashboard-plugin-credentials-list] > .plugin-credentials-panel {
     background: var(--surface);
     border-color: rgba(236, 237, 240, 0.12);
     border-left-color: rgba(236, 237, 240, 0.12);
@@ -900,8 +1214,8 @@ input[type="checkbox"] {
 
 /* Per-platform accent — left edge color identifies the provider at a
    glance. Brand colors come from each platform's own brand guidelines
-   (Google blue, Meta blue, GA4 orange, TikTok cyan). Plugin-credentials
-   cards inherit the neutral default. */
+   (Google blue, Meta blue, GA4 orange, TikTok cyan). Connection
+   credentials panels inherit the neutral default. */
 [data-dashboard-providers-list] > li[data-platform="google-ads-official"] {
   border-left-color: #4285f4;
 }
@@ -928,25 +1242,72 @@ input[type="checkbox"] {
   flex-wrap: wrap;
 }
 
-/* Plugin credentials children are <details> blocks (see
-   dashboard.js render path); flex would collapse the disclosure
-   triangle row. Block is the right default here. */
-[data-dashboard-plugin-credentials-list] > * {
+/* Connection credentials children are the tab strip and the tab panels
+   (see dashboard_plugins.js renderPluginTabs); only the panels take the
+   card treatment, and a panel is a block holding the provider's form. */
+[data-dashboard-plugin-credentials-list] > .plugin-credentials-panel {
   display: block;
+}
+
+/* The `display: block` above overrides the UA `[hidden] { display: none }`,
+   so without this every inactive tab's panel would stay on screen. */
+[data-dashboard-plugin-credentials-list] > .plugin-credentials-panel[hidden] {
+  display: none;
+}
+
+/* A row of section-level tabs, one per provider. Not the
+   `.reports-chart-tabs` pill control: that one switches a chart's
+   metric in caption-size text, this one picks which provider's form
+   the section shows. Colours come from variables that already carry a
+   dark-mode pair. */
+.plugin-credentials-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.plugin-credentials-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  padding: 6px 12px;
+  font: inherit;
+  font-size: var(--type-body-size);
+  color: var(--muted);
+  cursor: pointer;
+  margin-bottom: -1px;
+}
+
+.plugin-credentials-tab:hover {
+  color: var(--ink);
+}
+
+.plugin-credentials-tab.is-active {
+  color: var(--ink);
+  border-bottom-color: var(--report-blue);
+  font-weight: var(--type-heading-weight);
+}
+
+.plugin-credentials-tab:focus-visible {
+  outline: 2px solid var(--report-blue);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
 }
 
 /* The legacy ``.dashboard-section li:last-child { border-bottom: 0 }``
    would otherwise clear our card's bottom border; restore it
-   explicitly so every card carries all four sides. (The plugin
-   credentials list contains <details>, not <li>, so the legacy
-   override never targeted it — but we keep the margin-reset for both
-   for visual consistency at the bottom of each list.) */
+   explicitly so every card carries all four sides. */
 [data-dashboard-providers-list] > li:last-child {
   border-bottom: 1px solid var(--hairline);
 }
 
+/* Only one tab panel is visible at a time, so none of them needs the
+   between-cards gap: resetting every panel (not just the last) keeps the
+   space under the section the same whichever tab is active. */
 [data-dashboard-providers-list] > li:last-child,
-[data-dashboard-plugin-credentials-list] > *:last-child {
+[data-dashboard-plugin-credentials-list] > .plugin-credentials-panel {
   margin-bottom: 0;
 }
 
@@ -966,7 +1327,7 @@ label > small {
   margin-top: 4px;
   margin-bottom: 14px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
 }
 
@@ -982,7 +1343,7 @@ label > small {
   display: block;
   margin-bottom: 4px;
   font-weight: 600;
-  font-size: 13px;
+  font-size: var(--type-body-size);
 }
 [data-advisor-form] input,
 [data-advisor-form] select,
@@ -996,7 +1357,7 @@ label > small {
 .advisor-mono {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     "Liberation Mono", monospace;
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   line-height: 1.55;
 }
 .advisor-field .field-hint {
@@ -1011,7 +1372,7 @@ label > small {
   color: var(--paper);
   padding: 13px 18px;
   border-radius: var(--r-md);
-  font-size: 14px;
+  font-size: var(--type-body-size);
   max-width: 340px;
   box-shadow: var(--shadow-pop);
   animation: toastIn 0.28s var(--ease) both;
@@ -1064,7 +1425,7 @@ dialog[data-confirm-dialog]::backdrop {
 
 dialog[data-confirm-dialog] [data-confirm-text] {
   margin: 0 0 20px;
-  font-size: 15px;
+  font-size: var(--type-body-size);
 }
 
 dialog[data-confirm-dialog] > div {
@@ -1079,7 +1440,7 @@ dialog[data-confirm-dialog] button {
   background: var(--surface);
   color: var(--ink);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   cursor: pointer;
   margin-left: 8px;
 }
@@ -1111,8 +1472,8 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   background: var(--surface);
   color: var(--ink);
   font-family: inherit;
-  font-size: 14px;
-  font-weight: 520;
+  font-size: var(--type-body-size);
+  font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
   white-space: nowrap;
@@ -1195,7 +1556,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .dashboard-danger p {
   margin: 0 auto 0 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--type-body-size);
 }
 
 /* Env vars listing — name + masked/plain value side by side. */
@@ -1214,13 +1575,13 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 
 .dashboard-env-name {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   color: var(--ink);
 }
 
 .dashboard-env-value {
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   word-break: break-all;
   text-align: right;
@@ -1261,13 +1622,13 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 
 .connector-setup-card h4 {
   margin: 0 0 6px;
-  font-size: 15px;
+  font-size: var(--type-body-size);
 }
 
 .connector-setup-card p.connector-setup-lead {
   margin: 0 0 10px;
   color: var(--muted);
-  font-size: 13px;
+  font-size: var(--type-body-size);
 }
 
 .connector-setup-card ol {
@@ -1278,7 +1639,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .connector-setup-card ol li {
   margin: 5px 0;
   line-height: 1.55;
-  font-size: 13.5px;
+  font-size: var(--type-body-size);
 }
 
 .connector-url-row {
@@ -1295,7 +1656,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   border-radius: var(--r-sm);
   padding: 7px 10px;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   overflow-x: auto;
   white-space: nowrap;
 }
@@ -1305,7 +1666,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .wizard-pending-reminder {
-  font-size: 14px;
+  font-size: var(--type-body-size);
 }
 
 .wizard-pending-reminder strong {
@@ -1324,9 +1685,24 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .dashboard-provider-hosted-note {
   flex-basis: 100%;
   margin: 6px 0 2px;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--muted);
   line-height: 1.55;
+}
+
+/* #728 — the skills row's staleness note reuses the sub-note above (same
+   full-width second line, same muted voice: it is a "look at this", not an
+   emergency). Only the command it ends on needs anything of its own, and
+   inline rather than the boxed .connector-url-row treatment because it is
+   the tail of a sentence, not a field to copy from. */
+.dashboard-skills-stale-note code {
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  white-space: nowrap;
 }
 
 /* #579 — the Meta credential row's re-authentication control and its
@@ -1352,26 +1728,40 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
    sibling data-i18n text node can't wipe them). */
 .mark-ok {
   color: var(--success);
-  font-weight: 660;
+  font-weight: 600;
 }
 
+/* 'Not configured' is a state, not an emergency — most installs leave
+   most of these off on purpose. The glyph already says which it is, so
+   red here only spent the colour that act-now needs (#691). */
 .mark-no {
-  color: var(--danger);
-  font-weight: 660;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+/* The "Configured" / "Not set" text after a credential field's name. It
+   qualifies the mark beside it, so it reads quieter than the name. */
+label .muted,
+[data-env-value-status] .muted {
+  color: var(--muted);
+  font-weight: normal;
 }
 
 /* #239 — red "update available" indicator on the About nav item, plus
    the outdated package rows in the About tab's update area. */
+/* An update being available is something to LOOK at, not something that
+   is costing money while it stands (#691). Amber, not red. */
 .nav-badge-update {
-  color: var(--danger);
-  font-weight: 660;
+  color: var(--status-watch);
+  font-weight: 600;
   margin-left: 6px;
   font-size: 0.85em;
   line-height: 1;
 }
 
+/* Same demotion as the nav badge: out-of-date is a watch state. */
 .about-update-outdated {
-  color: var(--danger);
+  color: var(--status-watch);
   font-weight: 600;
 }
 
@@ -1406,6 +1796,45 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
  * ====================================================================== */
 
 /* Header row: title left, client selector + freshness right. */
+/* ---- the ground under both report screens (#706 step 3-c) --------------
+   ONE container, deliberately: `[data-dashboard-reports]` wraps the list and
+   the detail alike, so the ground cannot end up under one of them and not
+   the other. That is the whole reason it is applied here rather than on the
+   index grid — the two screens are one product.
+
+   The section rule above gives every dashboard section a top hairline and
+   26px of air. A section that has a surface of its own does not need a line
+   drawn over it: the ground IS the separation, and the line plus the ground
+   reads as two attempts at the same job. */
+.dashboard-reports {
+  background: var(--report-surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-lg);
+  padding: 16px;
+  margin-top: 18px;
+}
+
+/* ---- …except on the detail screen (#731) -------------------------------
+   One slab painted across a whole report is what the ground above IS, and
+   on the LIST screen it is right: the cards are one set of things, and the
+   ground is what makes them one set. On the DETAIL screen the same paint
+   turned six unrelated groupings into one continuous tinted page, so the
+   ground moves DOWN there — off the container and onto each section, one
+   block at a time (see "one surface per section" further down).
+
+   Scoped by a class `setReportsView` puts on the container rather than by
+   `:has()`, because the container is shared: a rule that asked which of the
+   two screens was rendered inside it would make the index's ground depend
+   on the detail view's markup, which is the drift this whole seam exists to
+   prevent.
+
+   Transparent rather than dropped: the 1px border and the 16px of padding
+   stay in the box, so taking the paint off moves nothing by a pixel. */
+.dashboard-reports.is-detail {
+  background: transparent;
+  border-color: transparent;
+}
+
 .dashboard-reports-head {
   display: flex;
   flex-wrap: wrap;
@@ -1440,7 +1869,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .dashboard-reports-client span {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -1453,12 +1882,12 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .dashboard-reports-freshness {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
-/* Period toggle (前日｜30日) — a segmented pill inside the reports head.
+/* Period toggle (Yesterday | 30 days) — a segmented pill inside the reports head.
    Built only from windows that have data (summary.periods); the active
    segment lifts onto --surface with the accent, idle ones read as muted. */
 .dashboard-reports-period {
@@ -1484,7 +1913,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   letter-spacing: 0.02em;
   padding: 4px 12px;
@@ -1518,19 +1947,13 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   outline-offset: 1px;
 }
 
-.dashboard-reports-hint {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
 /* Multi-client overview (#307): one selectable card per client, above the
    per-client detail. A single-workspace install shows one card. */
 .dashboard-reports-clients {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 10px;
-  margin: 12px 0 4px;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+  margin: 0 0 4px;
 }
 
 .dashboard-reports-clients[hidden] {
@@ -1544,15 +1967,16 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 13px;
+  gap: 6px;
+  padding: 10px 12px;
   background: var(--surface);
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--report-line);
   border-radius: 12px;
+  box-shadow: var(--shadow-sm);
 }
 
 .reports-client-card:hover {
-  border-color: var(--hairline-strong);
+  border-color: var(--report-line-strong);
 }
 
 .reports-client-card.is-selected {
@@ -1575,76 +1999,48 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 /* Client name comes from the Agency client list, which mureo does not
    control either. Same break treatment as .report-card-name. */
 .reports-client-card-name {
-  font-size: 13px;
-  font-weight: 600;
+  font-weight: var(--type-card-title-weight);
+  font-size: var(--type-card-title-size);
   color: var(--ink);
   min-width: 0;
+  /* `keep-all` is the fix for a five-character Japanese client name being
+     broken after its third character: CJK text breaks between characters
+     by default, and this card is a 230px grid track. `anywhere` still permits a break
+     when a name genuinely cannot fit a line on its own, so a long
+     space-free name cannot push the card wider than its track. */
+  word-break: keep-all;
   overflow-wrap: anywhere;
-  word-break: break-word;
 }
 
+/* One line, always. Since #798 this states two facts — the day the figures
+   run to and the time they were written — in a card track whose content box
+   is ~204px at the narrowest layout, directly under the head that holds
+   the client name. Wrapping it would make every card in the grid taller
+   than the height model in tests/js/reports_index_height.test.js assumes.
+   So the rare longest wording is clipped, not folded — the full line is the
+   element's title — the same choice .reports-triage-summary already
+   makes. */
 .reports-client-card-fresh {
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Stale per-platform figures (#535): the aggregate is only as current as its
    oldest input, so the card's own freshness carries the marker. */
 .reports-client-card-fresh.is-stale {
-  color: var(--danger);
+  color: var(--status-alert);
   font-weight: 600;
 }
 
 /* A card whose KPIs must not be trusted (#533). The ring is what stops a
    flagged card reading as an ordinary one in the at-a-glance grid. */
 .reports-client-card.is-conflicted {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 22%, transparent);
-}
-
-/* Interpolates raw platform keys — see .report-card-conflict. */
-.reports-client-card-conflict {
-  margin: 0;
-  padding: 6px 8px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--danger);
-  background: var(--danger-tint);
-  border-radius: 8px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-/* Why this platform's figures did not move (#638). Warn, not danger: the
-   note above is mureo refusing to state a figure; this one explains it, and
-   the figures it explains are the last ones truly collected rather than
-   wrong ones. Interpolates a writer-supplied reason, so it wraps. */
-.reports-client-card-not-collected {
-  margin: 0;
-  padding: 6px 8px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--ink-soft);
-  background: var(--warn-tint);
-  border-radius: 8px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-/* What to run about the note above (#636). Quiet, like the platform card's
-   hint: it is the way out of a withheld total, not a third warning. */
-.reports-client-card-conflict-hint {
-  margin: 0;
-  padding: 0 8px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--muted);
-  min-width: 0;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  border-color: color-mix(in srgb, var(--status-alert) 45%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-alert) 22%, transparent);
 }
 
 .reports-client-card-kpis {
@@ -1657,7 +2053,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
    second claim about the window on screen. */
 .reports-client-card-stale-figures {
   margin: 0;
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   line-height: 1.45;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -1665,24 +2061,46 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   overflow-wrap: anywhere;
 }
 
+/* ---- KPI card anatomy (#691) ------------------------------------------
+   Every figure on the Reports screens is built the same way and in the same
+   order: caption, then the number. The gap is 4px because the caption
+   belongs to the figure under it — further apart and the column reads as
+   alternating rows of unrelated text, which is what it used to do.
+
+   Where a family has a third line (the portfolio strip's coverage note) it
+   sits under the figure at the same rhythm. */
 .reports-client-kpi {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 4px;
+  min-width: 0;
 }
 
+/* A client's headline figure. 20px rather than the 30px of a full-width
+   KPI panel because this one sits in a 230px grid track, four across —
+   the mockup draws both and they are deliberately different steps. */
 .reports-client-kpi-value {
-  font-size: 15px;
-  font-weight: 600;
-  font-family: var(--font-mono);
+  font-size: var(--type-figure-size);
+  font-weight: var(--type-figure-weight);
+  letter-spacing: var(--type-figure-tracking);
+  line-height: 1.3;
   color: var(--ink);
 }
 
+/* 10px small-caps was below the size anything should be asked to read.
+   At 12px sentence case the label is legible and the figure above it is
+   still unmistakably the thing to look at. */
+/* A metric's NAME never breaks across lines. Japanese has no spaces, so the
+   browser is free to wrap it anywhere at all, and in a card cell a third of
+   a card wide it did: the Japanese "Conversions" lost its last character
+   to a second line, which reads as a typo. The short labels are what make
+   it fit; this is what keeps any future label from quietly doing the same
+   thing again. */
 .reports-client-kpi-label {
-  font-size: 10px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-caption-weight);
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .reports-client-card-flags {
@@ -1704,6 +2122,17 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+
+/* The health filter hides a card by setting `hidden` on this item, and the
+   explicit `display` above overrides the UA `[hidden] { display: none }` —
+   the same gotcha .dashboard-reports-period and .btn carry a note about.
+   Without this rule the filter sets the attribute on the right cards and
+   every one of them stays on screen, which is exactly what shipped in
+   v0.12.0. tests/js/reports_filter_interaction.test.js clicks the chip and
+   reads the cascade, so it cannot regress silently again. */
+.reports-client-card-item[hidden] {
+  display: none;
 }
 
 .reports-client-card-item > .reports-client-card {
@@ -1728,7 +2157,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   line-height: 1;
   padding: 2px 4px;
   border-radius: 6px;
@@ -1754,7 +2183,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   padding: 2px 4px;
   border-radius: 6px;
   color: var(--muted);
@@ -1780,13 +2209,13 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .reports-triage {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin: 0 0 14px;
-  padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--danger) 38%, transparent);
-  border-radius: 12px;
-  background: var(--danger-tint);
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--status-alert) 30%, transparent);
+  border-radius: 14px;
+  background: var(--surface);
   min-width: 0;
+  box-shadow: var(--shadow-sm);
 }
 
 .reports-triage[hidden] {
@@ -1795,9 +2224,11 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 
 .reports-triage-title {
   margin: 0;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--danger);
+  font-size: var(--type-card-title-size);
+  font-weight: var(--type-title-weight);
+  color: var(--status-alert);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .reports-triage-list {
@@ -1809,23 +2240,127 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   list-style: none;
 }
 
-/* One finding. Interpolates a writer-supplied reason and registry-controlled
-   platform keys, so every part of it has to be able to break. */
-.reports-triage-row {
+/* One finding, as a row an operator can skim: a severity dot, whose it is,
+   what kind of finding it is, and what it says. Interpolates a
+   writer-supplied reason and registry-controlled platform keys, so every
+   part of it has to be able to break. */
+/* Scoped for the same reason the action rows are: this is an <li> inside a
+   .dashboard-section, so the generic `.dashboard-section li` (0,1,1) outranks
+   a bare `.reports-triage-row` (0,1,0) and was supplying `align-items:
+   center` — which on a column centres every child — plus its own padding,
+   which flattened the inset inside this row's rounded border. */
+.reports-triage-list .reports-triage-row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 8px;
-  font-size: 12px;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 5px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
+.reports-triage-row:last-child {
+  margin-bottom: 0;
+}
+
+.reports-triage-row:hover {
+  border-color: var(--hairline-strong);
+}
+
+/* The whole top line is the disclosure control for the next step below it,
+   so it is a real button — the list is reachable by keyboard. */
+.reports-triage-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  appearance: none;
+  padding: 0;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.reports-triage-row-head:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* The severity, from the module's own kind table — so a row the alert list
+   colours red belongs to a card the grid colours red. */
+.reports-triage-sig {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hairline-strong);
+}
+
+.reports-triage-sig.is-attention {
+  background: var(--status-alert);
+}
+
+.reports-triage-sig.is-watch {
+  background: var(--status-watch);
+}
+
 .reports-triage-client {
   font-weight: 700;
   color: var(--ink);
+}
+
+/* Inside a row head, the names are clipped too — the row states WHICH
+   clients, and the full list is in the disclosure. */
+.reports-triage-toggle > .reports-triage-client {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* What the row says, clipped to the line. */
+.reports-triage-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* What KIND of finding, in two words, so the row can be skimmed without
+   reading the sentence after it. */
+.reports-triage-tag {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  font-size: var(--type-caption-size);
+  border-radius: 6px;
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+.reports-triage-tag.is-attention {
+  color: var(--status-alert);
+  background: var(--status-alert-bg);
+}
+
+.reports-triage-tag.is-watch {
+  color: var(--status-watch);
+  background: var(--status-watch-bg);
 }
 
 .reports-triage-what {
@@ -1836,28 +2371,757 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 /* What to run. Quiet, like the card's repair hint: it is the way out, not a
-   third warning — but it is never absent. */
+   third warning — but it is never absent, only one click away. */
 .reports-triage-next {
-  flex-basis: 100%;
-  color: var(--muted);
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px dashed var(--hairline);
+  color: var(--accent);
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
 
+.reports-triage-next[hidden] {
+  display: none;
+}
+
+/* The card's state, as badges. One per kind, short, no prose and no
+   command — the sentence and the remedy are the alert row's and the detail
+   view's. What a badge IS is the reading of the "—" under it: a dash with
+   nothing beside it says zero, which is the one thing this grid must never
+   say by accident (#638). */
+.reports-client-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.reports-client-card-badge {
+  padding: 1px 7px;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  border-radius: 6px;
+  color: var(--muted);
+  background: var(--surface-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-client-card-badge.is-attention {
+  color: var(--status-alert);
+  background: var(--status-alert-bg);
+}
+
+.reports-client-card-badge.is-watch {
+  color: var(--status-watch);
+  background: var(--status-watch-bg);
+}
+
+/* The row head holds two independent controls: the disclosure (everything
+   left of it) and the ✕. They are siblings, never nested — a button inside a
+   button is invalid, and closing a row must not also open it. */
+.reports-triage-toggle {
+  display: flex;
+  /* One line, always: a row is a thing to skim. The sentence wrapping to
+     three lines inside a bordered box was most of the height an operator
+     complained about — it is clipped here and complete in the disclosure
+     below (and in the row's `title`). */
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  appearance: none;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.reports-triage-toggle:focus-visible,
+.reports-triage-dismiss:focus-visible,
+.reports-triage-restore:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* Hiding a row is a view operation, so its control is quiet — it is not an
+   action button and must not read as "resolve". */
+.reports-triage-dismiss {
+  flex-shrink: 0;
+  appearance: none;
+  padding: 0 4px;
+  font: inherit;
+  font-size: var(--type-body-size);
+  line-height: 1;
+  color: var(--text-faint, var(--muted));
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.reports-triage-dismiss:hover {
+  color: var(--ink);
+}
+
+/* The per-client detail: what each of them says, then what to run. */
+.reports-triage-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.reports-triage-detail[hidden] {
+  display: none;
+}
+
+.reports-triage-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reports-triage-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Every message carries its own ✕ — the row's control is the same thing
+   applied to all of them. The sentence takes the room; the control sits at
+   the end of the line and does not shrink away. */
+.reports-triage-detail-row > .reports-triage-what {
+  flex: 1 1 auto;
+}
+
+.reports-triage-detail-row > .reports-triage-dismiss {
+  margin-left: auto;
+}
+
+/* The rest of the list, one click away. Absent when the list already fits
+   — there is no "show all (0)", the same way there is no "0 alerts". */
+.reports-triage-more {
+  appearance: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  font: inherit;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.reports-triage-more[hidden] {
+  display: none;
+}
+
+.reports-triage-more:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* "N alerts hidden" — always on screen while anything is, because a closed
+   alert that left no trace is a true condition nobody can see. */
+.reports-triage-hidden {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hairline);
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  min-width: 0;
+}
+
+.reports-triage-hidden[hidden] {
+  display: none;
+}
+
+.reports-triage-hidden-title {
+  font-weight: 700;
+  color: var(--ink-soft);
+}
+
+.reports-triage-hidden-note {
+  flex: 1 1 100%;
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-triage-restore {
+  appearance: none;
+  padding: 0;
+  font: inherit;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 /* The other half of the layer: exactly the clients it counts are marked in
-   the grid below. */
-.reports-client-card-item.is-triaged > .reports-client-card {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+   the grid below — each in ITS OWN severity, not all in the loudest one.
+   Red is reserved for act-now, and a watch client painted alert-red spends
+   that reservation on a client nobody has to act on today. */
+/* THREE SIDES, not `border-color`. The left edge belongs to the health rule
+   further down (`.reports-client-card.is-health-*`) and is meant to be
+   solid. The shorthand sets all four sides and outranks that rule (three
+   classes to two), so it repainted the left edge at 45% alpha as well —
+   leaving an "act now" card with a FAINTER status rule than a card with
+   nothing raised at all, the emphasis exactly backwards. Measured in
+   Chrome: attention resolved to `color(srgb 0.86 0.15 0.15 / 0.45)` while
+   an untriaged card kept a full-strength `rgb(5, 150, 105)`. Naming the
+   three sides this soft outline actually means lets each rule own its own
+   edge, with no specificity contest to win. */
+.reports-client-card-item.is-attention > .reports-client-card {
+  border-top-color: color-mix(in srgb, var(--status-alert) 45%, transparent);
+  border-right-color: color-mix(in srgb, var(--status-alert) 45%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--status-alert) 45%, transparent);
+}
+
+.reports-client-card-item.is-watch > .reports-client-card {
+  border-top-color: color-mix(in srgb, var(--status-watch) 45%, transparent);
+  border-right-color: color-mix(in srgb, var(--status-watch) 45%, transparent);
+  border-bottom-color: color-mix(in srgb, var(--status-watch) 45%, transparent);
 }
 
 .reports-client-card-mark {
   align-self: flex-start;
-  font-size: 10px;
+  font-size: var(--type-caption-size);
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--danger);
+}
+
+.reports-client-card-mark.is-attention {
+  color: var(--status-alert);
+}
+
+.reports-client-card-mark.is-watch {
+  color: var(--status-watch);
+}
+
+/* ------------------------------------------------------------------
+   The Reports index as an account overview.
+
+   The shape is the one an operator running a book of clients asked for:
+   the roster's own figures first, then what needs a decision today, then
+   the clients themselves beside where their money went. The parts are
+   built from what mureo already collects — nothing here reserves space
+   for a figure the product cannot state, and a figure it cannot state is
+   an em dash with the reason under it rather than a zero.
+   ------------------------------------------------------------------ */
+
+/* A panel: the same hairline surface the rest of the dashboard uses, with
+   a head that carries a count badge. */
+.reports-panel {
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: 14px;
+  min-width: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+
+.reports-panel-head h3 {
+  margin: 0;
+  font-size: var(--type-body-size);
+  font-weight: 700;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-count-badge {
+  flex-shrink: 0;
+  padding: 2px 9px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-panel-note {
+  margin: 8px 0 0;
+  font-size: var(--type-caption-size);
+  line-height: 1.5;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-panel-note[hidden] {
+  display: none;
+}
+
+/* Portfolio strip. Four cells; each states its own coverage underneath,
+   because each is a sum over a DIFFERENT set of clients — a client may
+   state its spend and not its conversions. The note line is always in the
+   layout (even when empty) so the four cells stay the same height. */
+.reports-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 12px;
+}
+
+.reports-kpis[hidden] {
+  display: none;
+}
+
+@media (max-width: 820px) {
+  .reports-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.reports-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: 14px;
+  min-width: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-kpi-label {
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-caption-weight);
+  color: var(--muted);
+}
+
+/* The portfolio strip's figures — the largest thing on the index, and the
+   only thing at this step. */
+.reports-kpi-value {
+  font-size: var(--type-kpi-size);
+  font-weight: var(--type-kpi-weight);
+  line-height: var(--type-kpi-line);
+  letter-spacing: var(--type-kpi-tracking);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The coverage line. Quiet, and reserved even when empty: it is the half
+   of the figure that says whose numbers are in it. */
+/* The coverage line: one clipped line, with the whole sentence on the
+   cell's `title`. It is the half of the figure that says whose numbers are
+   in it, so it is shortened — never dropped. Reserved even when empty, so
+   the four cells stay the same height. */
+.reports-kpi-note {
+  min-height: 1.3em;
+  font-size: var(--type-caption-size);
+  line-height: 1.3;
+  color: var(--muted);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The index shell: the client portfolio, and the platform split beside it.
+   One column as soon as the rail would squeeze the cards. */
+.reports-index-grid {
+  display: grid;
+  /* The main column (alerts, then the grid they triage) and a 340px rail
+     for where the roster's money went. Stacking every section full width
+     made the index two screens tall before the operator had read anything,
+     which is the whole reason this is a grid. */
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 14px;
+  align-items: start;
+}
+
+.reports-index-grid[hidden] {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  .reports-index-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* The main column stacks: alerts above the cards they triage. */
+.reports-index-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* Health filter over the grid. The chips carry their own counts, so the
+   operator can read the split without clicking anything. */
+.reports-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.reports-filters[hidden] {
+  display: none;
+}
+
+.reports-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  appearance: none;
+  padding: 5px 11px;
+  font: inherit;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  cursor: pointer;
+}
+
+.reports-filter-chip:hover {
+  color: var(--ink);
+  border-color: var(--hairline-strong);
+}
+
+.reports-filter-chip.is-active {
+  color: var(--ink);
+  background: var(--surface-2);
+  border-color: var(--ink-soft);
+}
+
+.reports-filter-chip:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+.reports-filter-count {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-filter-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hairline-strong);
+}
+
+.reports-filter-dot.is-attention {
+  background: var(--status-alert);
+}
+
+.reports-filter-dot.is-watch {
+  background: var(--status-watch);
+}
+
+.reports-filter-dot.is-ok {
+  background: var(--status-ok);
+}
+
+/* A client's health, as the card's left edge and as a tag in its head.
+   Never colour alone — the grid is a list of buttons reachable by
+   keyboard, and the tag is what a screen reader gets. */
+.reports-client-card {
+  border-left: 3px solid var(--hairline-strong);
+}
+
+.reports-client-card.is-health-attention {
+  border-left-color: var(--status-alert);
+}
+
+.reports-client-card.is-health-watch {
+  border-left-color: var(--status-watch);
+}
+
+.reports-client-card.is-health-ok {
+  border-left-color: var(--status-ok);
+}
+
+.reports-client-card-status {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  font-size: var(--type-caption-size);
+  font-weight: 700;
+  border-radius: 6px;
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+.reports-client-card-status.is-attention {
+  color: var(--status-alert);
+  background: var(--status-alert-bg);
+}
+
+.reports-client-card-status.is-watch {
+  color: var(--status-watch);
+  background: var(--status-watch-bg);
+}
+
+.reports-client-card-status.is-ok {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+/* Where a client's spend went, as one bar. Drawn only from the rows mureo
+   is willing to state, so a card with no bar is a card whose figures are
+   withheld — not one with nothing running. */
+.reports-client-split {
+  display: flex;
+  gap: 2px;
+  height: 5px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.reports-client-split-slice {
+  height: 100%;
+}
+
+.reports-client-split-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  min-width: 0;
+}
+
+.reports-client-split-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-client-split-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* The rail: what mureo did today, then where the money went. */
+.reports-index-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+/* What mureo did today. A glance at the day, not the log — capped, newest
+   first, and absent entirely on a day nothing was logged. */
+.reports-feed-panel[hidden] {
+  display: none;
+}
+
+.reports-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.reports-feed-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--type-caption-size);
+  line-height: 1.45;
+  min-width: 0;
+}
+
+/* The clock time exactly as the server wrote it — tabular, so the column
+   lines up without the rows being a table. */
+.reports-feed-time {
+  flex-shrink: 0;
+  width: 38px;
+  padding-top: 1px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-feed-dot {
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* Two lines, then clipped. An action-log `summary` is free-form text a skill
+   wrote, and real ones run to several hundred characters — one of them turned
+   this rail into a wall of prose, which is the failure the whole index
+   redesign exists to end.
+
+   This is a CLAMP, not a truncation of the record: nothing is dropped or
+   rounded, the full sentence is on the element's `title`, and the action log
+   itself is rendered in full on the client's own detail view. The "never
+   truncate, refuse instead" rule (#659) is about a stored VALUE mureo would
+   be altering — a figure, a window, a narrative on disk. Deciding how many
+   lines of an unchanged string a 340px rail shows is a display decision, and
+   the same one the alert rows above already make at one line. */
+.reports-feed-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* The client name opens that client's report: the feed says something
+   happened to somebody, and "show me" is the only follow-up it can offer.
+   A real button, so the keyboard reaches it. */
+.reports-feed-client {
+  appearance: none;
+  /* Inline, so the name flows into the clamped box with the sentence after
+     it rather than taking a line of the two for itself. */
+  display: inline;
+  padding: 0;
+  margin-right: 4px;
+  font: inherit;
+  font-weight: 700;
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.reports-feed-client:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.reports-feed-client:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.reports-feed-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* The roster's spend by platform. */
+.reports-platforms[hidden] {
+  display: none;
+}
+
+.reports-platform-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 9px;
+  font-size: var(--type-caption-size);
+  min-width: 0;
+}
+
+.reports-platform-row:last-child {
+  margin-bottom: 0;
+}
+
+.reports-platform-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-platform-track {
+  flex: 1 1 auto;
+  height: 6px;
+  min-width: 24px;
+  background: var(--surface-2);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.reports-platform-bar {
+  display: block;
+  height: 100%;
+  border-radius: 4px;
+}
+
+.reports-platform-value {
+  flex-shrink: 0;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The platform palette. The slot is chosen from the platform KEY
+   (reports_overview.js), never from the row's position, so one platform is
+   one colour everywhere it is drawn. Six slots, distinguishable without
+   relying on hue alone — every bar and slice is labelled. */
+.is-platform-0 {
+  background: #3b6fd4;
+}
+
+.is-platform-1 {
+  background: #7d4fc4;
+}
+
+.is-platform-2 {
+  background: #d18a2b;
+}
+
+.is-platform-3 {
+  background: #2b8f74;
+}
+
+.is-platform-4 {
+  background: #c1554f;
+}
+
+.is-platform-5 {
+  background: #5a6274;
 }
 
 /* "Every client is archived" — spans the whole grid so it reads as a state
@@ -1865,14 +3129,14 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .reports-clients-empty {
   grid-column: 1 / -1;
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
 /* Archived-clients disclosure: the (deliberately unobtrusive) way back. */
 .reports-archived {
   margin: 8px 0 4px;
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -1922,7 +3186,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   border: 0;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   padding: 0;
   color: var(--accent);
@@ -1959,7 +3223,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .reports-back {
   appearance: none;
   font: inherit;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   font-weight: 600;
   cursor: pointer;
   padding: 0;
@@ -1983,8 +3247,8 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
    apart from the section heading + back link above it. */
 .dashboard-reports-detail-client {
   margin: 10px 0 16px;
-  font-size: 18px;
-  font-weight: 650;
+  font-size: var(--type-title-size);
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--ink);
 }
@@ -2006,6 +3270,26 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-sm);
   padding: 18px 18px 14px;
+}
+
+/* Extension cards in the Reports tab: the host owns the frame. Every OSS
+   block in this tab is a framed panel, so each extension card holder gets
+   the same surface, hairline, radius and shadow here, and an extension
+   never draws its own outer box. (The Advanced tab differs: there cards
+   keep the hairline-separated .dashboard-section look.) */
+.dashboard-group[data-dashboard-group="reports"] > [data-ext-card-owner] {
+  margin-top: 18px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-sm);
+  padding: 18px 20px 16px;
+}
+/* The frame replaces the separator a .dashboard-section brings with it. */
+.dashboard-group[data-dashboard-group="reports"] > [data-ext-card-owner] > .dashboard-section {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 
 /* #409 Creative Studio gallery — run cards with lazy thumbnail grids.
@@ -2071,8 +3355,8 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
    item shrink below its content; overflow-wrap gives the break. */
 .report-card-name {
   margin: 0;
-  font-size: 14px;
-  font-weight: 650;
+  font-size: var(--type-body-size);
+  font-weight: 600;
   color: var(--ink);
   letter-spacing: -0.01em;
   min-width: 0;
@@ -2083,8 +3367,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 /* metrics_period label, e.g. "LAST_30_DAYS" — quiet, mono, tinted pill. */
 .report-card-period {
   flex: none;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--type-caption-size);
   letter-spacing: 0.02em;
   color: var(--muted);
   background: var(--surface-2);
@@ -2097,23 +3380,24 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-headline {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .report-card-headline-value {
-  font-family: var(--font-mono);
-  font-size: 30px;
-  font-weight: 600;
-  line-height: 1.05;
+  font-size: var(--type-kpi-size);
+  font-weight: var(--type-kpi-weight);
+  line-height: var(--type-kpi-line);
+  letter-spacing: var(--type-kpi-tracking);
   color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
 
+/* Sentence case, like every other caption on these screens. This was the
+   last rule still setting uppercase small-caps — beside a CPA label that is
+   not, on the same card. */
 .report-card-headline-label {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-caption-weight);
   color: var(--muted);
 }
 
@@ -2126,15 +3410,14 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .report-card-kpis dt {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
 .report-card-kpis dd {
   margin: 0;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: var(--type-body-size);
+  font-weight: 600;
   color: var(--ink-soft);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -2143,37 +3426,48 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 /* Advisory bridge / not-yet-synced card body. */
 .report-card-empty {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--type-body-size);
   color: var(--muted);
 }
 
+/* Two stacked lines: the campaign count, then this platform's freshness.
+   Since #798 the freshness line carries two facts — the day the figures run
+   to and the update time — and beside the count, in a ~228px card at
+   1440px, it had ~115-150px and lost the update time to the ellipsis
+   ("Stale 2026-09-20, up…"). On its own row it has the whole card width, so
+   nothing is clipped in practice. */
 .report-card-foot {
   margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--hairline);
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
 }
 
 .report-card-count {
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
 /* Per-platform freshness (#535) — this platform's own fetched_at, never the
-   document-level last_synced_at. */
+   document-level last_synced_at. One line, always (#798): it has its own
+   row in the footer, so the clip below is a last resort for an unusually
+   long wording, not the normal case; the full line is the element's title. */
 .report-card-fresh {
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  text-align: right;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .report-card-fresh.is-stale {
-  color: var(--danger);
+  color: var(--status-alert);
   font-weight: 600;
 }
 
@@ -2183,10 +3477,10 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-conflict {
   margin: 0;
   padding: 7px 9px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
-  color: var(--danger);
-  background: var(--danger-tint);
+  color: var(--status-alert);
+  background: var(--status-alert-bg);
   border-radius: 8px;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -2199,10 +3493,10 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-stale {
   margin: 0;
   padding: 7px 9px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
-  color: var(--danger);
-  background: var(--danger-tint);
+  color: var(--status-alert);
+  background: var(--status-alert-bg);
   border-radius: 8px;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -2213,10 +3507,10 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-not-collected {
   margin: 0;
   padding: 7px 9px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
   color: var(--ink-soft);
-  background: var(--warn-tint);
+  background: var(--status-watch-bg);
   border-radius: 8px;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -2227,7 +3521,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-stale-figures {
   margin: 0;
   padding: 0 9px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -2240,7 +3534,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-card-conflict-hint {
   margin: 0;
   padding: 0 9px;
-  font-size: 12px;
+  font-size: var(--type-caption-size);
   line-height: 1.5;
   color: var(--muted);
   min-width: 0;
@@ -2249,7 +3543,7 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .report-card.is-conflicted {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  border-color: color-mix(in srgb, var(--status-alert) 45%, transparent);
 }
 
 /* Latest-report + recent-actions blocks share a quiet sub-section frame. */
@@ -2259,30 +3553,38 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 
 .dashboard-reports-block h3 {
   margin: 0 0 12px;
-  font-size: 12px;
-  font-weight: 640;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   letter-spacing: 0.07em;
   text-transform: uppercase;
   color: var(--muted);
 }
 
-.report-latest-period {
-  margin: 0 0 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--muted);
+/* The headline figures the report itself stated (#662), above its flags and
+   its prose. Reuses the client card's KPI cell so a figure reads the same
+   wherever the Reports view prints one. A report that stated no structure
+   renders no row at all — nothing here is reserved space for a number. */
+.report-latest-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin: 0 0 10px;
+  min-width: 0;
 }
 
-.report-latest-narrative {
-  margin: 10px 0 0;
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--ink-soft);
-}
+/* The report's OWN statistics (#670) are a TABLE now, and the narrative
+   leads the tier — both are styled further down, under "Reports detail —
+   three numbered tiers" (#691 phase 2).
+
+   The chip rules that used to be here are DELETED rather than left dormant.
+   `.report-stat` is a <tr>: an `inline-flex` on it silently defeats table
+   layout, so the rows rendered as a wrap of rounded pills and the table never
+   laid out at all. A superseded rule for an element whose tag changed is not
+   dead code, it is a live bug. */
 
 .report-latest-generated {
   margin: 10px 0 0;
-  font-size: 11.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -2294,8 +3596,8 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .report-chip {
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   line-height: 1;
   padding: 5px 9px;
   border-radius: 999px;
@@ -2311,15 +3613,15 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .report-chip.is-warn {
-  background: var(--warn-tint);
+  background: var(--status-watch-bg);
   border-color: transparent;
   color: var(--ink-soft);
 }
 
 .report-chip.is-danger {
-  background: var(--danger-tint);
+  background: var(--status-alert-bg);
   border-color: transparent;
-  color: var(--danger);
+  color: var(--status-alert);
 }
 
 /* Info: an intentional neutral bucket (baseline not yet established, pending
@@ -2335,8 +3637,8 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 .report-chip.is-interactive {
   cursor: pointer;
   font: inherit;
-  font-size: 11.5px;
-  font-weight: 550;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
   /* `font: inherit` resets line-height; restore it so the <button> chip
      matches the plain <span> chips' height in the same row. */
   line-height: 1;
@@ -2362,46 +3664,96 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 }
 
 .report-flag-detail {
-  font-size: 11px;
+  font-size: var(--type-caption-size);
   line-height: 1.4;
   color: var(--ink-soft);
   padding: 2px 2px 0;
 }
 
 /* Recent-actions list — one quiet row per logged autonomous action. */
-.dashboard-reports-actions-list {
+/* The action log, as a timeline (#691). It was three stacked blocks per
+   entry with the sentence in the middle and the time underneath — no axis,
+   no left edge, so a column of them read as loose centred text rather than
+   as a log. The rail gives it the one thing it was missing: a place where
+   every row starts. */
+/* SCOPED, and that is the whole point of the extra class.
+   `.dashboard-section ul` and `.dashboard-section li` are the setup screens'
+   generic row styling, and they are (0,1,1) — MORE specific than a bare
+   `.report-action` (0,1,0). Everything this block and the next one declared
+   that those two also declare was silently losing: the list's left padding,
+   and the row's padding, gap, border and — the visible symptom — its
+   `align-items` and `justify-content`.
+   `.dashboard-section li` sets `align-items: center`, which on a
+   flex-direction:column row centres every child horizontally. That is the
+   "text is centred" symptom; no rule ever said `text-align:
+   center`, and looking for one found nothing.
+   Two classes (0,2,0) beat (0,1,1) outright, so this no longer depends on
+   which rule happens to come later in the file. */
+.dashboard-reports-block .dashboard-reports-actions-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  /* Room for the dots, which straddle the rail. */
+  padding: 0 0 0 2px;
+  border-left: 1px solid var(--hairline);
 }
 
-.report-action {
+.dashboard-reports-actions-list .report-action {
+  position: relative;
   display: flex;
   flex-direction: column;
+  /* Stated, not defaulted: `.dashboard-section li` supplies `center` for
+     both of these, and a centred column is the bug. */
+  align-items: flex-start;
+  justify-content: flex-start;
   gap: 4px;
-  padding: 12px 0;
+  padding: 12px 0 12px 20px;
   border-bottom: 1px solid var(--hairline);
+  text-align: left;
 }
 
-.report-action:last-child {
+.dashboard-reports-actions-list .report-action:last-child {
   border-bottom: 0;
 }
 
+/* One node on the rail, per entry. Drawn on the border rather than beside it
+   so the eye reads a single axis down the list. */
+.dashboard-reports-actions-list .report-action::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 17px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2px solid var(--hairline-strong);
+}
+
+/* WHEN and WHAT KIND, on one line above the sentence. Wraps rather than
+   clipping: a long platform name must not push the time off the row. */
 .report-action-top {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The time leads the row and is tabular, so the column scans down. */
+.report-action-time {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .report-action-name {
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 550;
-  color: var(--ink);
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink-soft);
 }
 
 .report-action-platform {
-  font-size: 11.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
   background: var(--surface-2);
   border: 1px solid var(--hairline);
@@ -2409,17 +3761,76 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
   padding: 1px 8px;
 }
 
+/* The sentence is the row's content and the only thing at body size. */
 .report-action-summary {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--type-body-size);
+  line-height: 1.6;
   color: var(--ink-soft);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .report-action-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
-  font-size: 11.5px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pager for the log (#729) — five rows at a time. Quiet and right-aligned:
+   it sits under a list that is itself the least important block on the
+   screen, so it must not read as a second toolbar. */
+.dashboard-reports-actions-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+/* Same `[hidden]`-override gotcha as .dashboard-reports-period: the explicit
+   `display` above beats the UA `[hidden] { display: none }`, so an account
+   whose whole log fits on one page would keep an inert pager on screen. */
+.dashboard-reports-actions-pager[hidden] {
+  display: none;
+}
+
+.reports-actions-page-btn {
+  appearance: none;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  font: inherit;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  padding: 3px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.reports-actions-page-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--hairline-strong);
+}
+
+/* An end of the log, stated rather than hidden: the button stays where the
+   eye left it so the pair does not shift when a page changes. */
+.reports-actions-page-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.reports-actions-page-btn:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+.reports-actions-page-count {
+  font-size: var(--type-caption-size);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -2436,13 +3847,13 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
 
 .dashboard-reports-empty p {
   margin: 0;
-  font-size: 14px;
+  font-size: var(--type-body-size);
   color: var(--ink-soft);
 }
 
 .dashboard-reports-empty p.muted {
   margin-top: 6px;
-  font-size: 12.5px;
+  font-size: var(--type-caption-size);
   color: var(--muted);
 }
 
@@ -2455,4 +3866,2163 @@ dialog[data-confirm-dialog] [data-confirm-ok] {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* ===========================================================================
+ * Reports detail — three numbered tiers (#691)
+ * ======================================================================== */
+
+/* A tier is a titled band with vertical air around it. The rhythm is what
+   makes three sections read as three rather than as one long scroll. */
+.reports-tier {
+  margin: 0 0 28px;
+}
+
+.reports-tier-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin: 0 0 12px;
+}
+
+.reports-tier-head h3 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--type-heading-size);
+  font-weight: var(--type-heading-weight);
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+/* The circled number. Quiet — it is a signpost for the reading order, not a
+   thing to look at, and it is aria-hidden because the heading text is what a
+   screen reader should get. */
+.reports-tier-no {
+  color: var(--muted);
+  font-weight: var(--type-body-weight);
+}
+
+.reports-tier-note {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-tier-note[hidden] {
+  display: none;
+}
+
+/* ---- (1) the conclusion ------------------------------------------------ */
+
+/* The narrative leads the tier now, so it is set as prose an operator reads
+   rather than as a caption under the figures. */
+.report-latest-narrative {
+  margin: 0 0 14px;
+  font-size: var(--type-body-size);
+  line-height: 1.75;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+/* The opening sentence is the conclusion. Bold and in full ink — it is the
+   one line on the page that answers "what happened". */
+.report-latest-lead {
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink);
+}
+
+/* ---- (2) what moved ---------------------------------------------------- */
+
+.reports-changes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px;
+}
+
+.reports-change {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+}
+
+.reports-change-label {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reports-change-value {
+  font-size: var(--type-kpi-size);
+  font-weight: var(--type-kpi-weight);
+  line-height: var(--type-kpi-line);
+  letter-spacing: var(--type-kpi-tracking);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The movement, under the figure. The arrow is a character, so the direction
+   survives without the colour. */
+.reports-change-delta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-change-delta b {
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink-soft);
+}
+
+.reports-change-delta.is-bad b {
+  color: var(--status-alert);
+}
+
+.reports-change-delta.is-good b {
+  color: var(--status-ok);
+}
+
+.reports-change-prev {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The flag row shares this tier. It sits under the cards, full width. */
+.reports-changes .report-flags {
+  grid-column: 1 / -1;
+}
+
+/* "+N more": the flags past the display cap are counted, never dropped. */
+.report-flag-more {
+  align-self: center;
+  padding: 1px 8px;
+  font-size: var(--type-caption-size);
+  border-radius: var(--r-pill);
+  color: var(--muted);
+  background: var(--surface-2);
+}
+
+/* ---- (3) per platform -------------------------------------------------- */
+
+/* CPA, beside spend and at the same weight. Two figures, then the rest. */
+/* ------------------------------------------------------------------
+   Day-over-day movement and the seven-day line (#691 phase 4).
+
+   Both are ANNOTATIONS on a figure, and are sized to stay that: the delta
+   is caption-sized and the chart is 28px tall, so a KPI cell that gains
+   them does not become a cell with two figures in it. Neither reserves
+   space — an install with no daily history yet renders neither element at
+   all, and the cell looks exactly as it did before this feature existed.
+   ------------------------------------------------------------------ */
+
+.report-delta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.report-delta-move {
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink-soft);
+}
+
+/* Only the axes where a direction MEANS something are coloured. Spend,
+   clicks and impressions keep the neutral ink above — see
+   REPORTS_CHANGE_TONE, and #694, where colouring all of them red made the
+   colour worth nothing. */
+.report-delta.is-bad .report-delta-move {
+  color: var(--status-alert);
+}
+
+.report-delta.is-good .report-delta-move {
+  color: var(--status-ok);
+}
+
+.report-delta-prev {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sparkline {
+  display: block;
+  width: 100%;
+  max-width: 120px;
+  height: 28px;
+  margin-top: 2px;
+  overflow: visible;
+}
+
+.sparkline-line {
+  fill: none;
+  stroke: var(--hairline-strong);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  /* The line is scaled non-uniformly by preserveAspectRatio, which would
+     stretch the stroke with it and leave a week reading thicker than a
+     fortnight. */
+  vector-effect: non-scaling-stroke;
+}
+
+/* The newest day — the one whose value is printed above — in the accent, so
+   the eye lands on the figure the text is talking about. */
+.sparkline-head {
+  fill: var(--accent);
+  stroke: none;
+}
+
+/* A day whose neighbours are both missing. It is a real measurement and a
+   one-point polyline paints nothing, so it is drawn as a dot rather than
+   silently dropped. */
+.sparkline-gap-point {
+  fill: var(--hairline-strong);
+  stroke: none;
+}
+
+.report-card-second {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.report-card-second-label {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+.report-card-second-value {
+  font-size: var(--type-figure-size);
+  font-weight: var(--type-figure-weight);
+  letter-spacing: var(--type-figure-tracking);
+  line-height: 1.3;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Everything the canonical vocabulary has no slot for, behind a disclosure —
+   present only when the platform actually stated something extra. */
+.report-card-more {
+  margin-top: 12px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 10px;
+}
+
+.report-card-more > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  font-size: var(--type-caption-size);
+  color: var(--accent);
+}
+
+.report-card-more > summary:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.report-card-more-count {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- the values the report stated, as a table -------------------------- */
+
+/* Was a row of chips. A chip row makes the reader find where each label ends
+   and its figure begins on every line; a two-column table is the shape the
+   eye scans down. Label left, figure right and tabular, so the digits line
+   up in a column. */
+.report-latest-stats {
+  width: 100%;
+  margin: 0 0 14px;
+  border-collapse: collapse;
+  font-size: var(--type-caption-size);
+}
+
+.report-latest-stats caption.report-stats-title {
+  padding: 0 0 6px;
+  text-align: left;
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-card-title-weight);
+  color: var(--muted);
+}
+
+.report-latest-stats .report-stat > * {
+  padding: 6px 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.report-latest-stats .report-stat-key {
+  text-align: left;
+  font-weight: var(--type-body-weight);
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.report-latest-stats .report-stat-value {
+  text-align: right;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.report-latest-stats .report-stat-more {
+  padding: 8px 0 0;
+  border-top: 1px solid var(--hairline);
+  color: var(--muted);
+}
+
+/* ===========================================================================
+ * Agency roster table (#691 phase 3)
+ * ======================================================================== */
+
+/* Reachable by a screen reader, absent from the screen. The clip-rect idiom
+   rather than `display: none`, which would take the text out of the
+   accessibility tree along with the layout — the whole point of these nodes
+   is that they are announced.
+
+   Defined because #691 phase 3 used the class before this file had it, so
+   two labels intended for assistive tech were simply visible. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The toolbar over the roster: which view, what it is sorted by, and a name
+   search. Hidden entirely for a roster the table is not offered for. */
+.reports-roster-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0 0 14px;
+}
+
+.reports-roster-tools[hidden] {
+  display: none;
+}
+
+.reports-view-switch {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+}
+
+.reports-view-btn {
+  appearance: none;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--type-caption-size);
+  cursor: pointer;
+}
+
+.reports-view-btn.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: var(--type-card-title-weight);
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-view-btn:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+.reports-sorted-by {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+.reports-sorted-by[hidden] {
+  display: none;
+}
+
+.reports-roster-search {
+  margin-left: auto;
+}
+
+.reports-roster-search input {
+  padding: 5px 10px;
+  min-width: 200px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--type-caption-size);
+}
+
+.reports-roster-search input:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+/* ---- the table itself -------------------------------------------------- */
+
+.reports-roster-table[hidden] {
+  display: none;
+}
+
+.roster {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--type-caption-size);
+}
+
+.roster th,
+.roster td {
+  padding: 0 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+
+/* 44px rows: dense enough that twenty clients are one screen, tall enough
+   that a row is a click target. */
+.roster tbody tr {
+  height: 44px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.roster tbody tr[hidden] {
+  display: none;
+}
+
+.roster thead th {
+  height: 34px;
+  border-bottom: 1px solid var(--report-line-strong);
+  background: var(--report-surface);
+  font-weight: 600;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+/* A figure column: right-aligned so the digits form a column, tabular so
+   they line up whatever the glyph widths are. */
+.roster .roster-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Why a "—" is a "—". Sits under the dash on its own line, quiet enough that
+   it reads as an annotation on the figure rather than a second figure. */
+.roster-note {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--type-caption-size);
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: normal;
+}
+
+.roster-sort {
+  appearance: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.roster .roster-num .roster-sort {
+  flex-direction: row-reverse;
+}
+
+.roster-sort:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* The sorted column, and only it, is in full ink — plus an arrow, so the
+   direction survives for anyone the weight does not reach. */
+.roster thead th.is-sorted {
+  color: var(--ink);
+  font-weight: var(--type-card-title-weight);
+}
+
+.roster-sort-arrow {
+  /* Relative, so it stays proportional to the caption step rather than
+     being a seventh size in a scale that has six. */
+  font-size: 0.75em;
+  line-height: 1;
+}
+
+/* ---- a row ------------------------------------------------------------- */
+
+/* NOT `display: flex`. This is a <td>, and giving a table cell a flex display
+   takes it out of the row's layout: it stops sharing the baseline its
+   siblings sit on, and the name renders a line above its own figures. That
+   was the #696 regression.
+
+   The dot and the name are laid out inline instead, which is what a table
+   cell is already good at. */
+.roster-client {
+  min-width: 0;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.roster-name {
+  vertical-align: middle;
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink);
+}
+
+.roster-dot {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hairline-strong);
+}
+
+.roster-dot.is-attention {
+  background: var(--status-alert);
+}
+
+.roster-dot.is-watch {
+  background: var(--status-watch);
+}
+
+.roster-dot.is-ok {
+  background: var(--status-ok);
+}
+
+/* The whole row opens its client (#707), so it has to look like it does.
+   A tint rather than the card's border-color change: these rows share
+   collapsed borders with their neighbours, so a border that lit up would
+   move the row below it. NO `display` here — `.roster tbody tr[hidden]`
+   above is what takes a filtered row off screen, and nothing may outrank
+   it. */
+.roster-row {
+  cursor: pointer;
+}
+
+.roster-row:hover {
+  background: var(--surface-2);
+}
+
+/* Inset, because an outline drawn outside a collapsed-border row is clipped
+   by its neighbours on the two long edges. */
+.roster-row:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+
+/* A row that needs acting on carries the same left rule its card does, so
+   the two views mark the same clients the same way. */
+.roster-row.is-attention td:first-child {
+  box-shadow: inset 3px 0 0 var(--status-alert);
+}
+
+.roster-updated {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.roster-go {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.roster-go-link {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--type-caption-size);
+  cursor: pointer;
+}
+
+.roster-go-link:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* ---- CPA against its target -------------------------------------------- */
+
+.roster-ratio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.roster-ratio-track {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 54px;
+  height: 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.roster-ratio-fill {
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--status-ok);
+}
+
+.roster-ratio-fill.is-watch {
+  background: var(--status-watch);
+}
+
+.roster-ratio-fill.is-alert {
+  background: var(--status-alert);
+}
+
+/* Where the target sits on the track, so an overshoot is visible as a
+   distance rather than only as a number. */
+.roster-ratio-target {
+  position: absolute;
+  top: -2px;
+  width: 1px;
+  height: 9px;
+  background: var(--ink-soft);
+}
+
+.roster-ratio-value {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--type-card-title-weight);
+}
+
+.roster-ratio-value.is-ok {
+  color: var(--status-ok);
+}
+
+.roster-ratio-value.is-watch {
+  color: var(--status-watch);
+}
+
+.roster-ratio-value.is-alert {
+  color: var(--status-alert);
+}
+
+/* No target, or no CPA to compare: stated in words, never as a figure. */
+.roster-ratio-value.is-void {
+  color: var(--muted);
+  font-weight: var(--type-body-weight);
+}
+
+/* ---- totals ------------------------------------------------------------ */
+
+.roster tfoot td {
+  height: 40px;
+  border-top: 1px solid var(--hairline-strong);
+  font-weight: var(--type-card-title-weight);
+  color: var(--ink);
+}
+
+.roster-total-label {
+  color: var(--muted);
+  font-weight: var(--type-body-weight);
+}
+
+/* ======================================================================
+   #706 step 3-a — the contract-driven detail screen.
+
+   Every colour, radius, shadow and type step below is an existing token.
+   The mockup's palette IS this palette: --status-ok / --status-watch /
+   --status-alert for the four-state vocabulary, --accent-tint for the
+   navigation band, and the #691 type scale for everything with a figure
+   in it. Nothing here invents a second colour system, which is the one
+   way a redesign of one screen makes the other screens look wrong.
+
+   Every block is drawn only when it has data — the hiding is in JS, and
+   there is deliberately no `:empty` styling here to make an empty frame
+   look acceptable.
+   ====================================================================== */
+
+/* ---- the detail toolbar -------------------------------------------- */
+/* Who the screen is about on the left, the controls that scope it on the
+   right. The period tabs and the sync time are MOVED into this row rather
+   than duplicated — see moveReportsMeta and the markup's note. */
+.reports-detail-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.reports-detail-ident {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.reports-detail-ident > .dashboard-reports-detail-client {
+  margin: 0;
+  font-size: var(--type-title-size);
+  font-weight: var(--type-title-weight);
+}
+
+.reports-detail-controls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* The same three-level vocabulary the client grid uses, in the same
+   colours — one client must not be "watch" on the grid and something else
+   on its own page. */
+.reports-detail-health {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: var(--type-kpi-weight);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.reports-detail-health.is-attention {
+  background: var(--status-alert-bg);
+  border: 1px solid var(--status-alert-line);
+  color: var(--status-alert);
+}
+
+.reports-detail-health.is-watch {
+  background: var(--status-watch-bg);
+  border: 1px solid var(--status-watch-line);
+  color: var(--status-watch);
+}
+
+.reports-detail-health.is-ok {
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-line);
+  color: var(--status-ok);
+}
+
+/* ---- platform picker ---------------------------------------------- */
+.reports-detail-platform {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A compact pill, not a full-width native control: it sits on a toolbar
+   beside the period tabs, and a stretched <select> there reads as a form. */
+.reports-platform-select {
+  font: inherit;
+  font-size: var(--type-caption-size);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-pill);
+  padding: 4px 12px;
+  width: auto;
+  max-width: 220px;
+}
+
+/* ---- Navigation band (nav_message) ---------------------------------- */
+/* A solid blue banner rather than a tinted panel. It carries the one line
+   an operator is meant to act on today, and the mockup makes it the loudest
+   thing on the screen for that reason — a tint reads as "context", which is
+   the opposite of what this says. Blue and not red: it is a direction, not
+   an alarm, and red on this screen means "act now" and nothing else. */
+.reports-nav-band {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  background: var(--report-blue);
+  border: 0;
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-nav-mark {
+  flex: 0 0 auto;
+  font-size: var(--type-heading-size);
+  line-height: 1;
+  color: var(--report-on-blue);
+  opacity: 0.9;
+}
+
+.reports-nav-text {
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: var(--type-heading-size);
+  font-weight: var(--type-heading-weight);
+  color: var(--report-on-blue);
+}
+
+/* Who wrote this screen and when. Quiet on purpose: it is provenance, not
+   the message — but it is on the band rather than in a footer because the
+   contract is replaced whole by whoever writes it last, so the line above
+   is one skill's answer and should be read as one. */
+.reports-nav-by {
+  flex: 0 0 auto;
+  font-size: var(--type-caption-size);
+  color: var(--report-on-blue);
+  opacity: 0.75;
+  white-space: nowrap;
+}
+
+.reports-nav-toggle {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--report-on-blue);
+  opacity: 0.7;
+  cursor: default;
+  padding: 0 2px;
+}
+
+/* ---- KPI funnel ----------------------------------------------------- */
+.reports-funnel-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+
+.reports-funnel-card {
+  flex: 1 1 160px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+/* A chevron, not an arrowhead: the four cards are one chain read left to
+   right, and the separator should be quiet enough that the figures carry
+   the row. */
+.reports-funnel-arrow {
+  align-self: center;
+  color: var(--hairline-strong);
+  font-size: var(--type-heading-size);
+  flex: 0 0 auto;
+}
+
+/* Label above figure — the anatomy every other cell on these screens uses
+   (#691), so a reader scanning a row does not have to work out which
+   caption belongs to which number. */
+.reports-funnel-label {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+/* The funnel IS the screen's headline row, so its figures take the KPI
+   step of the #691 type scale rather than the smaller card step. */
+.reports-funnel-value {
+  font-size: var(--type-kpi-size);
+  font-weight: var(--type-kpi-weight);
+  line-height: var(--type-kpi-line);
+  letter-spacing: var(--type-kpi-tracking);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* The day-over-day movement under the spend figure. Blue, and deliberately
+   NOT the status colours: a rise in spend is neither good nor bad without a
+   target nobody has put on the wire, and painting it red was the #694
+   capture's finding — every delta arrived red, which trains an operator to
+   ignore the colour entirely. */
+.reports-funnel-delta {
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-heading-weight);
+  font-variant-numeric: tabular-nums;
+  color: var(--report-blue-ink);
+}
+
+.reports-funnel-sub {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+.reports-funnel-sub-value {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+/* ---- chart + proposals, side by side ------------------------------- */
+.reports-detail-grid {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 16px;
+  align-items: start;
+  margin-bottom: 20px;
+}
+
+@media (max-width: 960px) {
+  .reports-detail-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.reports-chart {
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-chart-switches {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reports-chart-tabs {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  padding: 2px;
+}
+
+.reports-chart-tab {
+  border: 0;
+  background: none;
+  border-radius: var(--r-pill);
+  padding: 3px 10px;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+/* A segmented control: the selected segment is filled, not merely
+   lifted. On a strip of three, a shadow alone is not a selection anybody
+   can see at a glance. */
+.reports-chart-tab.is-active {
+  background: var(--report-blue);
+  color: var(--report-on-blue);
+  font-weight: var(--type-heading-weight);
+}
+
+.reports-chart-body {
+  margin-top: 10px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The window a single-window client's figures cover. A statement rather
+   than a control — flat, no hover, no pressed state — because there is
+   nothing to switch to. It exists so the funnel, the chart and the tables
+   are never unlabelled, which is what hiding it left behind. */
+.reports-period-solo {
+  display: inline-block;
+  padding: 4px 12px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface-2);
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.reports-period-solo.is-adhoc {
+  border-style: dashed;
+}
+
+/* ---- chart axes ----------------------------------------------------
+   Endpoints only — the y scale's top and its zero, the first and last
+   period on the x. A grid of ticks under a 220px plot competes with the
+   funnel above it for the same attention, and the chart is read for shape
+   and magnitude rather than for individual values. */
+.reports-chart-plot {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.reports-chart-yaxis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 10px 0 0;
+  flex: 0 0 auto;
+  text-align: right;
+}
+
+.reports-chart-xaxis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+
+.reports-chart-tick {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-chart-svg {
+  width: 100%;
+  height: 220px;
+  display: block;
+}
+
+.reports-chart-base {
+  stroke: var(--report-chart-grid);
+  stroke-width: 1;
+}
+
+.reports-chart-area {
+  fill: var(--report-chart-fill);
+}
+
+.reports-chart-line {
+  fill: none;
+  stroke: var(--report-chart);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.reports-chart-dot,
+.reports-chart-point {
+  fill: var(--report-chart);
+}
+
+/* A bucket missing collected days is drawn hollow — the same fact the note
+   under the chart states, at the point it is about. #690 refused to
+   zero-fill a day nobody collected; a filled dot on a partial week would
+   put that zero back one level up. */
+.reports-chart-dot.is-partial {
+  fill: var(--surface);
+  stroke: var(--report-chart);
+  stroke-width: 1.5;
+  stroke-dasharray: 2 1.5;
+}
+
+/* ---- proposals ------------------------------------------------------ */
+.reports-proposal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Open proposals are the point of the panel, so they carry the warn tint —
+   they are owed, not wrong. */
+.reports-proposal {
+  background: var(--warn-tint);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-sm);
+  padding: 8px 10px;
+}
+
+/* Title left, date top-right. The date wrapped onto two lines against the
+   card's right edge in the capture, which made the card read as a date with
+   a note attached. */
+.reports-proposal-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reports-proposal-title {
+  margin: 0;
+  font-size: var(--type-card-title-size);
+  font-weight: var(--type-title-weight);
+  color: var(--ink);
+  min-width: 0;
+}
+
+.reports-proposal-body {
+  margin: 2px 0 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+}
+
+.reports-proposal-date {
+  flex: 0 0 auto;
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.reports-proposal-more {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+/* SCOPED, and for the reason #691 documents at .dashboard-reports-actions-list
+   (#737). Both list items above are `<li>` inside `.dashboard-section`, so the
+   setup screens' generic row rule `.dashboard-section li` (0,1,1) outranks a
+   bare `.reports-proposal` / `.reports-proposal-more` (0,1,0), and every
+   declaration the two rules share was being answered by the generic one. On a
+   live v0.17.2 render the card computed to `padding: 11px 0` and
+   `display: flex; align-items: center` — the horizontal padding gone, which is
+   why the text touched the yellow frame, and the body laid
+   out BESIDE the head, which squeezed the title into a narrow wrapped column.
+   Nothing in this file ever said either of those things about a proposal.
+
+   So the card's own layout is restated at (0,2,0), which beats (0,1,1)
+   outright rather than depending on which rule comes later in the file, and
+   every OTHER declaration the generic rule makes is answered here too — all
+   seven of them, listed in the generic rule's own order so the two can be read
+   side by side. Silence is what caused this; an unanswered declaration is one
+   the setup screens are still deciding.
+
+   The tint, the border colour and the radius are NOT restated: those the base
+   rule already wins, because the generic rule says nothing about them. */
+.reports-proposal-list .reports-proposal {
+  /* (1) display — the defect. Block flow: the head keeps its own flex row
+     (`.reports-proposal-head` is a separate element and unaffected), and the
+     body sits below it at full width, which is what a card is. */
+  display: block;
+  /* (2) justify-content and (3) align-items — inert on a block box, and
+     stated for that reason: `center` on the flex box the generic rule made is
+     what put the body beside the title. `normal` is the initial value, so
+     this restores the box rather than picking a new alignment. */
+  justify-content: normal;
+  align-items: normal;
+  /* (4) gap — likewise inert here; the generic 12px was a flex gap. */
+  gap: 0;
+  /* (5) padding — the other half of the defect. The base rule's own value,
+     restated where it can win. */
+  padding: 8px 10px;
+  /* (6) border-bottom — the base rule sets the `border` SHORTHAND, and a
+     longhand at higher specificity beats one side of it, so the card's bottom
+     edge was a --hairline in the middle of a --warn-line box. */
+  border-bottom: 1px solid var(--warn-line);
+  /* (7) font-size — nothing inside the card inherits it (the title, the date
+     and the body each state their own), so this is inert today. Stated anyway
+     so the enumeration is complete and a text child added later cannot
+     silently pick up the setup screens' body size. */
+  font-size: inherit;
+}
+
+/* `.dashboard-section li:last-child` is (0,2,1) and takes the bottom edge off
+   the last row of a setup list. On a card that is the edge of the box, so the
+   reset needs (0,3,0) to outrank it — the same arrangement
+   `.dashboard-reports-actions-list .report-action:last-child` uses. */
+.reports-proposal-list .reports-proposal:last-child {
+  border-bottom: 1px solid var(--warn-line);
+}
+
+/* The "+N more" row is the same `<li>` in the same list and was losing the
+   same way — visibly, on the one declaration it makes: `.dashboard-section li`
+   supplies `font-size: var(--type-body-size)` at (0,1,1), so the line rendered
+   at body size rather than at the caption size stated above, under a hairline
+   it never asked for. It is a plain line of text, not a card, so the box
+   declarations are answered with the initial values rather than with a
+   design. Its colour is untouched — the generic rule says nothing about it,
+   and the detail screen's own --ink-soft lift still applies. */
+.reports-proposal-list .reports-proposal-more {
+  display: block;
+  justify-content: normal;
+  align-items: normal;
+  gap: 0;
+  padding: 0;
+  border-bottom: 0;
+  font-size: var(--type-caption-size);
+}
+
+/* "2 done this month" — the figure in blue, the caption quiet. Blue
+   because it is information about work already done, not a verdict. */
+.reports-proposals-count {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-proposals-count b {
+  color: var(--report-blue-ink);
+  font-weight: var(--type-heading-weight);
+}
+
+/* The "all" pill the mockup puts at the right of the panel head. Inert
+   until the list view it opens exists (step 3-b), so it is a static chip
+   rather than a control that does nothing when pressed. */
+.reports-proposals-pill {
+  font-size: var(--type-caption-size);
+  color: var(--report-blue-ink);
+  background: var(--accent-tint);
+  border-radius: var(--r-pill);
+  padding: 2px 10px;
+}
+
+/* ---- breakdown tables ---------------------------------------------- */
+.reports-breakdown {
+  margin-bottom: 20px;
+}
+
+.reports-breakdown > h3 {
+  font-size: var(--type-heading-size);
+  font-weight: var(--type-heading-weight);
+  margin: 0 0 8px;
+}
+
+.reports-breakdown-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  font-size: var(--type-body-size);
+}
+
+.reports-breakdown-table th,
+.reports-breakdown-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--hairline);
+  text-align: left;
+}
+
+.reports-breakdown-table thead th {
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  color: var(--ink-soft);
+  background: var(--report-surface);
+}
+
+.reports-breakdown-table tbody tr:last-child th,
+.reports-breakdown-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.reports-breakdown-name {
+  font-weight: var(--type-card-title-weight);
+}
+
+.reports-breakdown-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-breakdown-note {
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+}
+
+/* The four-state vocabulary, in the semantic colours the rest of the
+   dashboard already uses for the same meanings. `no_data` is grey rather
+   than absent: too little delivery to judge is a state, and it must not
+   look like a cell nobody filled. */
+/* Filled pills, upper-cased. The mockup makes these the loudest thing in
+   the table because they are the verdict the row exists to deliver, and a
+   dot beside a word is not legible at a glance across six rows. */
+.reports-state-badge {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: var(--type-kpi-weight);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.reports-state-badge.is-good {
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-line);
+  color: var(--status-ok);
+}
+
+/* Improving is good news in progress, so it is green — but outlined
+   rather than filled, so "on the way" and "there" are not the same badge. */
+.reports-state-badge.is-improving {
+  background: var(--surface);
+  border: 1px solid var(--status-ok-line);
+  color: var(--status-ok);
+}
+
+.reports-state-badge.is-watch {
+  background: var(--status-watch-bg);
+  border: 1px solid var(--status-watch-line);
+  color: var(--status-watch);
+}
+
+/* Amber-orange, NOT red. Red on these screens means "act now" and nothing
+   else (#691's semantic-colour rule); a row trending the wrong way is a
+   warning, and painting it red alongside a genuine alert is how both stop
+   being read. */
+.reports-state-badge.is-worsening {
+  background: var(--status-watch-bg);
+  border: 1px solid var(--status-watch-line);
+  color: var(--status-watch);
+  font-weight: var(--type-kpi-weight);
+}
+
+.reports-state-badge.is-none {
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  color: var(--muted);
+}
+
+/* ---- ops history (#849) ------------------------------------------------ */
+/* The detail section under the recent actions, and the one line on each
+   client card. Built from the same table, chip and badge vocabulary as the
+   rest of the report: red is a regressed change (the triage layer calls it
+   attention), green an improved one, and everything not yet judged stays
+   grey so it does not read as either. */
+.ops-history-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ops-history-note {
+  margin: 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+}
+
+.ops-history-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+}
+
+/* Scoped under .dashboard-section to win over its generic label / select /
+   li rules, which lay out forms and settings lists, not a toolbar. */
+.dashboard-section .ops-history-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  max-width: none;
+  margin: 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+}
+
+.dashboard-section .ops-history-select {
+  width: auto;
+  max-width: 220px;
+  padding: 4px 12px;
+  border-radius: var(--r-pill);
+}
+
+.ops-history-table td {
+  vertical-align: top;
+}
+
+.ops-history-row {
+  cursor: pointer;
+}
+
+.ops-history-row:hover td,
+.ops-history-row.is-open td {
+  background: var(--surface-2);
+}
+
+.ops-history-date,
+.ops-history-metric {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ops-history-nowrap {
+  white-space: nowrap;
+}
+
+.ops-history-no-verdict {
+  color: var(--muted);
+}
+
+.ops-history-title {
+  font-weight: var(--type-card-title-weight);
+  overflow-wrap: anywhere;
+}
+
+.ops-history-title.is-muted {
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.ops-history-weak {
+  display: inline-block;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+/* #851: the server's possible-duplicate hint, beside the title like the
+   weak-rationale chip, and its sentence in the expanded row. */
+.ops-history-duplicate {
+  display: inline-block;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.ops-history-duplicate-note {
+  margin: 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+}
+
+.ops-history-verdict {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  color: var(--muted);
+}
+
+.ops-history-verdict.is-regressed {
+  background: var(--status-alert-bg);
+  border-color: var(--status-alert-line);
+  color: var(--status-alert);
+}
+
+.ops-history-verdict.is-improved {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-line);
+  color: var(--status-ok);
+}
+
+/* An expected "hold" that held (#888): information, not achievement, so the
+   blue the palette reserves for information rather than the status green. */
+.ops-history-verdict.is-held {
+  background: var(--accent-tint);
+  border-color: var(--accent-tint);
+  color: var(--report-blue-ink);
+}
+
+.ops-history-expand-cell {
+  width: 1%;
+  text-align: right;
+}
+
+.ops-history-expand {
+  appearance: none;
+  background: transparent;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  color: var(--ink-soft);
+  font: inherit;
+  line-height: 1;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.ops-history-row.is-open .ops-history-expand {
+  transform: rotate(90deg);
+}
+
+.ops-history-detail-cell {
+  background: var(--surface-2);
+}
+
+.ops-history-detail-cell > * + * {
+  margin-top: 12px;
+}
+
+.ops-history-detail-block h4 {
+  margin: 0 0 4px;
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.ops-history-detail-block p,
+.ops-history-detail-block ul {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.dashboard-section .ops-history-detail-block ul {
+  list-style: disc;
+  padding-left: 18px;
+}
+
+.dashboard-section .ops-history-detail-block li {
+  display: list-item;
+  padding: 2px 0;
+  border-bottom: 0;
+}
+
+.ops-history-detail-block .is-muted,
+.ops-history-op-due,
+.ops-history-op-approval,
+.ops-history-op-values {
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+}
+
+.ops-history-op-reason {
+  color: var(--ink-soft);
+}
+
+.ops-history-empty,
+.ops-history-skipped {
+  margin: 0;
+  color: var(--ink-soft);
+}
+
+/* #894 — the evaluation table names the row it judged on and quiets the
+   reference rows: their verdict stays readable, it just does not lead. */
+.ops-history-eval-role,
+.ops-history-eval-reference {
+  margin-left: 6px;
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+}
+
+.ops-history-eval tr[data-role="reference"] .ops-history-eval-verdict {
+  opacity: 0.6;
+}
+
+/* A long note must not squeeze the short columns: the headers, before,
+   after, change and verdict (columns 2-5) and the role label stay on one
+   line; only the metric and note columns wrap. */
+.ops-history-eval th,
+.ops-history-eval td:nth-child(n + 2):nth-child(-n + 5),
+.ops-history-eval-role {
+  white-space: nowrap;
+}
+
+.ops-history-eval-reason {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: var(--type-caption-size);
+}
+
+/* The client card's line: quiet, like the withheld-figures line above it. */
+.reports-client-card-ops {
+  margin: 0;
+  font-size: var(--type-caption-size);
+  line-height: 1.45;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* ---- stated values, as chips --------------------------------------- */
+.reports-stated {
+  margin-bottom: 16px;
+}
+
+.reports-stated > h3 {
+  font-size: var(--type-heading-size);
+  font-weight: var(--type-heading-weight);
+  margin: 0 0 8px;
+}
+
+.reports-stated-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reports-stated-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 8px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+}
+
+.reports-stated-label {
+  font-size: var(--type-caption-size);
+  color: var(--muted);
+}
+
+/* Printed EXACTLY as the report wrote it — mureo does not know the unit,
+   so it adds no separator and no symbol. tabular-nums only aligns the
+   digits it was given. */
+.reports-stated-value {
+  font-size: var(--type-figure-size);
+  font-weight: var(--type-figure-weight);
+  letter-spacing: var(--type-figure-tracking);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+/* ---- highlight chips ------------------------------------------------ */
+.reports-highlights {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.reports-highlight {
+  padding: 4px 12px;
+  border-radius: var(--r-pill);
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-heading-weight);
+}
+
+.reports-highlight.is-good {
+  background: var(--status-ok-bg);
+  border: 1px solid var(--status-ok-line);
+  color: var(--status-ok);
+}
+
+.reports-highlight.is-watch {
+  background: var(--status-watch-bg);
+  border: 1px solid var(--status-watch-line);
+  color: var(--status-watch);
+}
+
+.reports-highlight.is-bad {
+  background: var(--status-alert-bg);
+  border: 1px solid var(--status-alert-line);
+  color: var(--status-alert);
+}
+
+.reports-highlight.is-none {
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  color: var(--ink-soft);
+}
+
+/* ---- the report text, behind a disclosure -------------------------- */
+.reports-prose {
+  margin-bottom: 20px;
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  padding: 10px 14px;
+  box-shadow: var(--shadow-sm);
+}
+
+.reports-prose > summary {
+  cursor: pointer;
+  font-size: var(--type-body-size);
+  color: var(--accent);
+}
+
+/* ---- the action log's read-more ------------------------------------ */
+.report-action-more > summary {
+  cursor: pointer;
+  font-size: var(--type-caption-size);
+  color: var(--accent);
+}
+
+.report-action-full {
+  margin: 4px 0 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+}
+
+/* ---- one surface per section (#731) ---------------------------------- */
+/* The detail screen is a column of BLOCKS, not one tinted page. Every
+   top-level grouping carries the same ground — the three tiers, the recent
+   actions, the funnel, the prose disclosure, the chart and the proposals
+   panel — rounded, padded, and separated from the next by whitespace.
+
+   ONE vocabulary, deliberately. Before this, the sections split into two
+   looks by accident of history: the chart and the proposals were white
+   cards, and everything else sat bare on the container's slab. Two of the
+   six reading as "a thing" and four as "the page" is not a hierarchy an
+   operator can use, and neither the split nor the slab said anything about
+   what the sections are.
+
+   Scoped on `.dashboard-reports-detail`, which is the detail view's own
+   node, so the rules cannot reach the list screen at all: `.reports-panel`
+   in particular is the client list, the alert layer and the rail over
+   there, and it must stay white on the slab. Two classes (0,2,0) beat the
+   one-class rules they override, so this does not depend on source order
+   either.
+
+   Both themes come from the token: light is a cool tint UNDER white cards,
+   dark is a step below the page with the panels lighter still. In dark the
+   ground and the page are within a few units of each other by design, so
+   the 1px --report-line edge is what bounds a block — which is exactly the
+   job it did for the slab this replaces. Nothing inside a block is painted
+   from --report-surface, so no inner element goes flat against it: the
+   cards, the funnel cells and the change cells are --surface, and the chips
+   and the tabs are --surface-2. The one element that DID use the token
+   inside a block — the breakdown table's header row — is re-stepped just
+   below, and the list screen's .roster header is not in this scope at
+   all. */
+.dashboard-reports-detail .reports-tier,
+.dashboard-reports-detail .dashboard-reports-block,
+.dashboard-reports-detail .reports-funnel,
+.dashboard-reports-detail .reports-prose,
+.dashboard-reports-detail .reports-chart,
+.dashboard-reports-detail .reports-panel,
+.dashboard-reports-detail .reports-breakdown,
+.dashboard-reports-detail .reports-stated,
+.dashboard-reports-detail .reports-highlights {
+  background: var(--report-surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-lg);
+  padding: 16px 18px;
+  box-shadow: var(--shadow-sm);
+}
+
+/* The funnel had no box of its own, so its ROW carried the gap to the
+   section below it. The block carries it now — left on the row it would
+   open 20px of empty tint inside the block instead of between two of
+   them. */
+.dashboard-reports-detail .reports-funnel {
+  margin-bottom: 20px;
+}
+
+.dashboard-reports-detail .reports-funnel-row {
+  margin-bottom: 0;
+}
+
+/* The recent-actions log carried air ABOVE it and none below, which is the
+   right answer for a block with no edges and the wrong one for a block with
+   them: it and the report text underneath would meet with nothing between
+   them, and two surfaces touching read as one section with a seam. */
+.dashboard-reports-detail .dashboard-reports-block {
+  margin-bottom: 20px;
+}
+
+/* ---- the log's entries, as cards on the rail (#731) ------------------- */
+/* The block keeps the ground; each ENTRY lifts off it. On the tint, rows
+   divided by hairlines read as one ruled sheet — the owner's word for the
+   capture was that nothing stood out — so an entry is now the same white
+   card the change cells and the platform cards on this screen already are:
+   --surface, a --hairline edge, --r-md. Its own edge separates it from the
+   next one, so the row divider goes and 10px of air replaces it.
+
+   The #691 TIMELINE SURVIVES, and the geometry is the reason this is not
+   simply "add a background". The rail is the ul's own border-left and each
+   entry's dot is an absolutely-positioned ::before straddling it. A card
+   drawn at the old 2px inset would have taken that dot under its own left
+   border. So the list opens a 16px gutter and the dot's offset is re-stated
+   against the card's padding box:
+
+     rail line at R..R+1  |  ul padding-left 16  |  card border 1
+     card padding box     = R + 1 + 16 + 1        = R + 18
+     dot (8px) at left:-21 -> centre R + 18 - 21 + 4 = R + 1
+
+   which is exactly where the dot sits today (2px inset, left:-6px -> R+1).
+   The dot is in the gutter and the card starts 13px clear of it, so the two
+   never overlap.
+
+   The last card is the one contested edge: `.report-action:last-child` is
+   (0,3,0) and takes `border-bottom` away to end the ruled sheet. So the
+   reset is scoped too — (0,4,0) beats it outright, rather than the card's
+   bottom edge depending on which rule came later in the file. */
+.dashboard-reports-detail .dashboard-reports-block .dashboard-reports-actions-list {
+  padding-left: 16px;
+}
+
+.dashboard-reports-detail .dashboard-reports-actions-list .report-action {
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-md);
+}
+
+.dashboard-reports-detail .dashboard-reports-actions-list .report-action:last-child {
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.dashboard-reports-detail .dashboard-reports-actions-list .report-action::before {
+  left: -21px;
+}
+
+/* ---- the proposal cards' inset (#734) -------------------------------- */
+/* The cards ran the full width of the panel's 16px padding box, so a tinted
+   card met the panel's own edge with only that padding between them and the
+   owner read them as pressed against the frame. 10px each side puts air
+   between the two edges, which is what makes the card read as a thing IN the
+   panel rather than as the panel's lining.
+
+   On the LIST, not on the cards: the panel's heading, its count and its
+   "more" line keep the panel's own left edge, so the inset shows the cards
+   as a group set in from the text that introduces them, rather than knocking
+   every line on the panel out of alignment with every other. */
+.dashboard-reports-detail .reports-proposal-list {
+  padding: 0 10px;
+}
+
+/* The breakdown table's header row took --report-surface, which worked while
+   the section around it was the page: a tinted strip at the top of a white
+   table. Now that the section IS that colour, the same fill would be the
+   ground showing through the table — the header would stop being a header
+   and become a gap.
+
+   So it steps one further along the SAME family: --report-line is the token
+   that already means "one step off this ground", so the row is a step from
+   the ground it sits on AND a bigger step from the white body than it had
+   before (1.42:1 light / 1.55:1 dark against the body, up from 1.15 / 1.10;
+   1.23 / 1.70 against the section). --ink-soft on it is 7.5:1 light and
+   6.8:1 dark, so the header text gains contrast rather than spending it.
+
+   Detail scope only: the list screen's .roster header keeps --report-surface,
+   because over there the table sits inside a WHITE panel and the tint is what
+   separates the header from it. */
+.dashboard-reports-detail .reports-breakdown-table thead th {
+  background: var(--report-line);
+}
+
+/* ---- text that moved onto the ground (#731) -------------------------- */
+/* --muted was chosen against a WHITE panel, where it is 4.96:1. On the
+   report ground it is 4.31:1 — under AA for small text — and this change
+   moves several captions from the one to the other. Inside the detail's
+   blocks they take --ink-soft instead: 9.2:1 light, 11.5:1 dark, still
+   plainly quieter than --ink, which is the whole job those lines do.
+
+   ONLY the lines that sit on the ground itself. A caption inside a white
+   card, a --surface-2 chip or a tinted proposal keeps --muted, because it
+   kept its background too — recolouring those would be repainting the
+   screen rather than repairing a regression this change caused. That is why
+   the log's own time and observation-due lines are NOT here: the entries
+   became white cards above, so those two are back on --surface at 4.96:1,
+   while the block's heading and its pager are still on the ground and are.
+
+   The one exception is the proposal date, which is on --warn-tint and was
+   measured at 4.49:1 there: under AA on its own terms, in a panel this
+   change is repainting anyway. */
+.dashboard-reports-detail .reports-panel-note,
+.dashboard-reports-detail .reports-proposals-count,
+.dashboard-reports-detail .reports-proposal-more,
+.dashboard-reports-detail .reports-proposal-date,
+.dashboard-reports-detail .reports-chart-tick,
+.dashboard-reports-detail .reports-tier-note,
+.dashboard-reports-detail .reports-client-kpi-label,
+.dashboard-reports-detail .report-latest-generated,
+.dashboard-reports-detail .report-latest-stats caption.report-stats-title,
+.dashboard-reports-detail .report-latest-stats .report-stat-key,
+.dashboard-reports-detail .report-latest-stats .report-stat-more,
+.dashboard-reports-detail .dashboard-reports-block h3,
+.dashboard-reports-detail .reports-actions-page-btn,
+.dashboard-reports-detail .reports-actions-page-count {
+  color: var(--ink-soft);
+}
+
+/* Every block above that declares its own `display` needs this, and the
+   reason is the whole point of tests/js/dom_harness.js: an author `display`
+   rule beats the user-agent's `[hidden] { display: none }`, so a section the
+   JS correctly hid stays on screen and every structural pin still passes.
+   The same gotcha `.dashboard-group[hidden]` and `.dashboard-reports-period
+   [hidden]` already exist for.
+
+   Listed together rather than beside each block so the set is checkable at a
+   glance: every `data-reports-*` section this screen hides must be here. */
+.reports-detail-toolbar[hidden],
+.reports-detail-ident[hidden],
+.reports-detail-controls[hidden],
+.reports-detail-health[hidden],
+.reports-chart-plot[hidden],
+.reports-chart-xaxis[hidden],
+.reports-chart-yaxis[hidden],
+.reports-proposal-head[hidden],
+.reports-detail-platform[hidden],
+.reports-nav-band[hidden],
+.reports-funnel-row[hidden],
+.reports-chart-tabs[hidden],
+.reports-proposal-list[hidden],
+.reports-stated-row[hidden],
+.reports-highlights[hidden] {
+  display: none;
+}
+
+/* ==========================================================================
+   #706 step 3-b — the list screen's band.
+
+   Step 3-a styled the screen about ONE client. This is the band across the
+   top of the screen about all of them: a solid strip carrying the day, the
+   fraction of the roster that raised nothing, and four blocks counting the
+   roster by health.
+
+   SAME BLUE AS THE NAVIGATION BANNER, from the same tokens: `--report-blue`
+   and `--report-on-blue`, the ones .reports-nav-band is painted from. The
+   two bands are the same object on two screens, so they are not allowed to
+   drift apart — one token, one answer, both themes.
+
+   Every colour here is a token, and the four meaning colours are the SAME
+   vocabulary the cards below use — green "nothing to do", amber "watch", red
+   "act now" — at the shades that clear AA as TEXT on a white chip (5.9–8.1:1
+   light, 6.4–10.6:1 dark). A colour must not mean one thing on a card and
+   another 60px above it.
+
+   NOTHING ON THIS BAND IS SOFTENED. On --report-blue white is 4.93:1, which
+   clears AA and leaves no room above it: an opacity-dimmed white lands at
+   3.5–4.3:1 and fails. So the day and the labels are full-strength
+   --report-on-blue and the hierarchy is carried by the #691 type scale
+   instead — size and weight, never a contrast the caption cannot afford.
+   ========================================================================== */
+
+.reports-hero {
+  display: grid;
+  /* The identity, the fraction, then the blocks — the blocks last because
+     they are the widest thing and the one an operator scans, so they sit
+     against the band's right edge at every width above the breakpoint. */
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 18px;
+  padding: 16px 18px;
+  margin: 0 0 12px;
+  border-radius: var(--r-lg);
+  background: var(--report-blue);
+  color: var(--report-on-blue);
+}
+
+/* An author `display` on the band would beat the UA's `[hidden]`, which is
+   the #712 defect exactly: a band left on screen for a roster of one. */
+.reports-hero[hidden] {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .reports-hero {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.reports-hero-ident {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.reports-hero-title {
+  margin: 0;
+  font-size: var(--type-title-size);
+  font-weight: var(--type-title-weight);
+  line-height: 1.25;
+  color: var(--report-on-blue);
+}
+
+/* The day the HOST stated, as it stated it — tabular, and never reformatted
+   here, which would render it in the reader's timezone. */
+.reports-hero-date {
+  font-size: var(--type-caption-size);
+  color: var(--report-on-blue);
+  font-variant-numeric: tabular-nums;
+}
+
+.reports-hero-date[hidden] {
+  display: none;
+}
+
+/* The fraction, at the KPI step of the #691 type scale: it is the one figure
+   on the band an operator is meant to READ rather than scan. */
+.reports-hero-ratio {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.reports-hero-ratio-value {
+  font-size: var(--type-kpi-size);
+  font-weight: var(--type-kpi-weight);
+  line-height: var(--type-kpi-line);
+  letter-spacing: var(--type-kpi-tracking);
+  font-variant-numeric: tabular-nums;
+  color: var(--report-on-blue);
+}
+
+.reports-hero-ratio-label {
+  font-size: var(--type-caption-size);
+  color: var(--report-on-blue);
+}
+
+.reports-hero-blocks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* One block per health, each carrying its count AND its word.
+   A WHITE CHIP, NOT A COLOURED ONE. The first cut filled each block with its
+   meaning colour, and on a blue band that was the wrong way round: a mid
+   green and a mid red sit within 1.2:1 of --report-blue in luminance, so the
+   blocks went flat and the numbers in them went soft. The card surface is
+   what stands out on this band (4.9:1 light, 3.6:1 dark), so the chip is a
+   card and the MEANING moves to the two places it reads hardest — the count
+   itself, and a bar down the chip's leading edge.
+
+   The label stays --ink. Colour never carries the meaning alone here, and
+   the word is what a screen reader gets. */
+.reports-hero-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 76px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--report-line);
+  /* The meaning, as a bar. Overridden per block below; the default is the
+     neutral one, so a block whose key is unknown says nothing rather than
+     borrowing a verdict. */
+  border-left: 4px solid var(--report-band-idle);
+}
+
+/* The count carries the meaning colour. It is the figure an operator reads,
+   and every one of these clears AA on the chip — see the block above the
+   tokens for the measurements. */
+.reports-hero-block-count {
+  font-size: var(--type-figure-size);
+  font-weight: var(--type-figure-weight);
+  letter-spacing: var(--type-figure-tracking);
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--report-band-idle);
+}
+
+.reports-hero-block-label {
+  font-size: var(--type-caption-size);
+  line-height: 1.2;
+  text-align: center;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+/* NOTHING IS DIMMED AT ZERO. A block counting no clients keeps its colour,
+   its number and its frame: the four blocks are a PARTITION of the roster,
+   and a partition an operator cannot see all of is not one. A faded chip
+   would also be the one thing on this band that fails AA. */
+.reports-hero-block.is-ok {
+  border-left-color: var(--report-band-ok);
+}
+
+.reports-hero-block.is-ok .reports-hero-block-count {
+  color: var(--report-band-ok);
+}
+
+.reports-hero-block.is-watch {
+  border-left-color: var(--report-band-watch);
+}
+
+.reports-hero-block.is-watch .reports-hero-block-count {
+  color: var(--report-band-watch);
+}
+
+.reports-hero-block.is-attention {
+  border-left-color: var(--report-band-attention);
+}
+
+.reports-hero-block.is-attention .reports-hero-block-count {
+  color: var(--report-band-attention);
+}
+
+/* Grey, and stated: "not running" is not a health verdict, and painting it
+   as one of the three would file an account nobody has started as a finding
+   about an account somebody has. */
+.reports-hero-block.is-idle {
+  border-left-color: var(--report-band-idle);
+}
+
+.reports-hero-block.is-idle .reports-hero-block-count {
+  color: var(--report-band-idle);
+}
+
+/* "mureo could not check n of these clients just now" (#714).
+
+   NEUTRAL, AND THAT IS THE DECISION. The status trio above is reserved for
+   what a client's ADS are doing; this line is about mureo's own request not
+   coming back, which is not a finding about any account. So it takes the
+   informational treatment the tokens block already prescribes — a white panel
+   on the report ground, the same hairline every other panel here carries, and
+   no status colour at all. Red would turn the whole screen into an emergency
+   every time the daemon restarts, which is the failure the note exists to
+   describe calmly.
+
+   One line, at body size rather than caption: it is a sentence to be read
+   once, not a label under a figure. No reserved height — when every summary
+   arrived the element is `hidden` and empty, and an empty frame on a screen
+   that is fine would be a permanent hint that something might not be. */
+.reports-unreachable {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--report-line);
+  border-radius: var(--r-md);
+  color: var(--ink-soft);
+  font-size: var(--type-body-size);
+  line-height: 1.5;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* No author `display` is declared above, so the UA's rule already hides it —
+   this is here so that adding one later cannot silently leave the line on
+   screen, which is #712 exactly. */
+.reports-unreachable[hidden] {
+  display: none;
+}
+
+/* A quiet day in the rail's feed, in one line. Only ever on screen for a
+   roster — see dashboard_reports_overview.js for why that asymmetry is the
+   right one. */
+.reports-feed-empty {
+  margin: 0;
+  font-size: var(--type-caption-size);
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.reports-feed-empty[hidden] {
+  display: none;
 }

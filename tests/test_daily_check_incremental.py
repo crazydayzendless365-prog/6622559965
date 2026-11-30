@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_report_structure_skills import _report_steps
+
 pytestmark = pytest.mark.unit
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -38,8 +40,54 @@ def test_copies_are_byte_identical() -> None:
 
 
 def test_stays_readable_under_the_size_budget() -> None:
-    """The rewrite must stay ~150 lines — the skill is a prompt, not a manual."""
-    assert len(_body().splitlines()) <= 155
+    """The rewrite must stay ~150 lines — the skill is a prompt, not a manual.
+
+    Raised twice, each time by exactly what a persistence step costs and no
+    more; the budget is a ceiling on prose, not a reason to leave a step out.
+
+    - #690: two lines (a step and the blank line before it).
+    - #706: fifteen — the display-contract step. Six of those are the section
+      bullets and one is ``DISPLAY_CONTRACT_RULE`` pasted verbatim, which is
+      the point of it: the bounds an agent is held to are stated where it
+      composes, in the same words the refusal will use, rather than
+      paraphrased into a shorter line that could drift from the code.
+    - #706 review round: three more — the ``source`` bullet, and
+      ``DISPLAY_OVERWRITE_RULE`` (also verbatim) with its blank line. That
+      rule is the whole answer to "a later run replaced my proposals", and it
+      cannot live anywhere but here: no schema can decide whether another
+      skill's proposal is still live.
+    - #726: one — the Meta token-expiry bullet. A credential that dies on a
+      known date is a finding the daily run is the only place to raise, and
+      raising it after the token lapses is not raising it at all.
+    - #747: five — three rules and the blank line each of the two paragraphs
+      needs. The grain guard beside the learning- and delivery-state ones,
+      the flags read-back, and the display-surface rule. Each says what the
+      writer may NOT assert, and a rule of that kind only works in the step
+      whose output it constrains: a reservation that is checked one step
+      later has already been dropped from the field the operator reads.
+    - #767: two — the report header naming the STATE.json this run read, and
+      the blank line before it. A "days since the last check" verdict that
+      does not name the file it was computed from is not checkable, which is
+      exactly how a card running in one workspace and a terminal opened in
+      another produced a wrong verdict nobody could see was wrong.
+    - #758 phase 5: two — the two step-9 bullets for the observations
+      ``mureo_state_get`` now closes by itself. One says the closures are
+      DONE (re-evaluating them double-counts an outcome and appends a second
+      evaluation record), the other maps each skip reason to what the agent
+      must still do. Both are read-back rules for a response field the agent
+      cannot infer, so neither can live in the docs instead: an agent that
+      does not know ``auto_evaluations`` exists either repeats the work or
+      drops the verdict.
+    - #825: two — the note that the tool names refer to the built-in
+      platforms and that a namespaced variant is used with its prefix
+      substituted, and the blank line before it. Without it the hard-coded
+      tool names read as "built-in only" and a variant of a built-in drops to
+      the best-effort plugin path; the rule itself lives in ``_mureo-shared``.
+    - #903: lowered to 142 — steps 12-15 moved verbatim to
+      ``_mureo-report-persist`` and each became a one-line pointer, so the
+      file fits the parser's size limit with CRLF line endings.
+    """
+    assert len(_body().splitlines()) <= 142
 
 
 def test_two_modes_documented() -> None:
@@ -124,10 +172,31 @@ def test_output_discipline_forbids_raw_tables() -> None:
 
 def test_incremental_still_persists_the_summary() -> None:
     """Persistence (steps 11-13) survives — it is what makes tomorrow's diff
-    possible."""
-    body = _body()
+    possible. Steps 12-15 live in ``_mureo-report-persist`` (#903)."""
+    body = _report_steps("daily-check")
     assert "mureo_state_report_set" in body
     assert "mureo_state_platform_metrics_set" in body
+
+
+@pytest.mark.parametrize(
+    "step,section",
+    [
+        (12, "Report summary"),
+        (13, "Per-window per-platform rollups"),
+        (14, "Day-grain history"),
+        (15, "Display contract"),
+    ],
+)
+def test_each_persistence_step_points_at_a_section_that_exists(
+    step: int, section: str
+) -> None:
+    """Each of steps 12-15 is a one-line pointer (#903); a pointer whose
+    section was renamed or dropped would send the run nowhere."""
+    line = next(
+        ln for ln in _body().splitlines() if ln.startswith(f"{step}. **Persist")
+    )
+    assert f"→ *{section}*" in line
+    assert f"\n## {section}\n" in _report_steps("daily-check")
 
 
 def test_evidence_check_closes_the_observation_with_an_evaluation_record() -> None:

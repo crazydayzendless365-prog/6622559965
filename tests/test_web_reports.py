@@ -107,12 +107,12 @@ def _mixed_state() -> StateDocument:
         metrics_period="LAST_7_DAYS",
     )
     # A plugin/bridge platform WITH metrics.
-    logly = PlatformState(
-        account_id="logly-acct-1",
+    acme = PlatformState(
+        account_id="acme-acct-1",
         campaigns=(
             CampaignSnapshot(
                 campaign_id="l1",
-                campaign_name="Logly Native",
+                campaign_name="Acme Native",
                 status="RUNNING",
                 metrics={"spend": 250.0, "impressions": 4000},
             ),
@@ -128,7 +128,7 @@ def _mixed_state() -> StateDocument:
         platforms={
             "google_ads": google,
             "meta_ads": meta,
-            "plugin:mureo-logly-bridge": logly,
+            "plugin:mureo-acme-bridge": acme,
             "plugin:acme-ads": advisory,
         },
         action_log=(
@@ -160,13 +160,13 @@ def test_summary_lists_every_platform_with_display_names(
     assert set(by_key) == {
         "google_ads",
         "meta_ads",
-        "plugin:mureo-logly-bridge",
+        "plugin:mureo-acme-bridge",
         "plugin:acme-ads",
     }
     assert by_key["google_ads"]["display_name"] == "Google Ads"
     assert by_key["meta_ads"]["display_name"] == "Meta Ads"
     # plugin:<dist> → humanized label dropping the mureo- prefix.
-    assert by_key["plugin:mureo-logly-bridge"]["display_name"] == "Logly (plugin)"
+    assert by_key["plugin:mureo-acme-bridge"]["display_name"] == "Acme (plugin)"
     assert by_key["plugin:acme-ads"]["display_name"] == "Acme Ads (plugin)"
 
 
@@ -196,7 +196,7 @@ def test_official_bridge_dists_render_without_the_plugin_suffix() -> None:
     # The override is keyed on the real distribution name, not a guess.
     assert AMAZON_SOURCE_DISTRIBUTION in _OFFICIAL_BRIDGE_DISPLAY_NAMES
     # Every other plugin dist is unchanged.
-    assert platform_display_name("plugin:mureo-logly-bridge") == "Logly (plugin)"
+    assert platform_display_name("plugin:mureo-acme-bridge") == "Acme (plugin)"
     assert platform_display_name("plugin:acme-ads") == "Acme Ads (plugin)"
     # …and the per-provider key resolves the same override (#537).
     assert (
@@ -234,7 +234,7 @@ def test_legacy_plugin_key_keeps_the_label_it_already_had() -> None:
     """State written before #537 must not change how it renders."""
     from mureo.web.reports import platform_display_name
 
-    assert platform_display_name("plugin:mureo-logly-bridge") == "Logly (plugin)"
+    assert platform_display_name("plugin:mureo-acme-bridge") == "Acme (plugin)"
     assert (
         platform_display_name("plugin:mureo-lineyahoo-bridge") == "Lineyahoo (plugin)"
     )
@@ -321,7 +321,7 @@ def test_summary_never_leaks_secrets(
     # Per-platform ``account_id`` is never surfaced.
     assert "123-456-7890" not in blob
     assert "act_999" not in blob
-    assert "logly-acct-1" not in blob
+    assert "acme-acct-1" not in blob
 
 
 @pytest.mark.unit
@@ -371,9 +371,118 @@ def test_recent_actions_limited_to_last_n(
     _write_state(tmp_path, StateDocument(version="2", action_log=entries))
 
     actions = build_report_summary()["recent_actions"]
-    # Capped, and the LAST entries (most recent) are kept.
+    # Capped, and the LAST entries (most recent) are kept — handed over
+    # newest first (#734), so the newest is the row the reader meets.
     assert len(actions) <= 20
-    assert actions[-1]["action"] == "action_30"
+    assert actions[0]["action"] == "action_30"
+    assert actions[-1]["action"] == "action_11"
+
+
+@pytest.mark.unit
+def test_recent_actions_are_newest_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The order the rows arrive in is the order they are read in.
+
+    The detail view's log renders what the server sent, five at a time
+    (#729), so log order — oldest of the window first — put a fortnight-old
+    entry at the top of the block and yesterday's work behind the pager
+    (#734). The window is unchanged; only its direction is.
+    """
+    _use_workspace(monkeypatch, tmp_path)
+    entries = tuple(
+        ActionLogEntry(
+            timestamp=f"2026-06-{i:02d}T00:00:00+00:00",
+            action=f"action_{i}",
+            platform="google_ads",
+        )
+        for i in (1, 2, 3)
+    )
+    doc = StateDocument(version="2", action_log=entries)
+    _write_state(tmp_path, doc)
+
+    actions = build_report_summary()["recent_actions"]
+    assert [a["action"] for a in actions] == ["action_3", "action_2", "action_1"]
+    # A projection, not an edit: the document's own log is untouched.
+    assert [e.action for e in doc.action_log] == ["action_1", "action_2", "action_3"]
+
+
+def _action_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *entries: ActionLogEntry
+) -> list[dict[str, Any]]:
+    _use_workspace(monkeypatch, tmp_path)
+    _write_state(tmp_path, StateDocument(version="2", action_log=tuple(entries)))
+    rows: list[dict[str, Any]] = build_report_summary()["recent_actions"]
+    return rows
+
+
+def _logged(evaluation: dict[str, Any] | None = None) -> ActionLogEntry:
+    return ActionLogEntry(
+        timestamp="2026-06-16T10:00:00+00:00",
+        action="outcome_evaluated" if evaluation else "budget_update",
+        platform="google_ads",
+        summary="Improved on cpa (primary).",
+        evaluation=evaluation,
+    )
+
+
+@pytest.mark.unit
+def test_every_action_row_has_one_shape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (row,) = _action_rows(monkeypatch, tmp_path, _logged())
+    assert set(row) == {
+        "timestamp",
+        "action",
+        "platform",
+        "campaign_id",
+        "summary",
+        "observation_due",
+        "display_title",
+        "display_summary",
+        "evaluation",
+    }
+
+
+@pytest.mark.unit
+def test_an_evaluation_row_carries_its_verdict(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The three keys the row's sentence is built from (#894) — not the
+    table: the rows and their notes stay on the ops history feed."""
+    table = {
+        "rules": 2,
+        "overall": "inconclusive",
+        "basis": "expected",
+        "primary": "cpa",
+        "reason": "insufficient_volume",
+        "noise_pct": 10.0,
+        "window": {"from": None, "to": None},
+        "metrics": [{"metric": "cpa", "note": "x"}],
+    }
+    (row,) = _action_rows(monkeypatch, tmp_path, _logged(table))
+    assert row["evaluation"] == {
+        "overall": "inconclusive",
+        "primary": "cpa",
+        "reason": "insufficient_volume",
+    }
+
+
+@pytest.mark.unit
+def test_a_missing_key_in_the_table_is_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    legacy = {"overall": "improved", "basis": "expected", "metrics": []}
+    (row,) = _action_rows(monkeypatch, tmp_path, _logged(legacy))
+    assert row["evaluation"] == {"overall": "improved", "primary": None, "reason": None}
+
+
+@pytest.mark.unit
+def test_an_entry_without_a_table_has_no_evaluation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (row,) = _action_rows(monkeypatch, tmp_path, _logged())
+    assert row["evaluation"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -427,11 +536,11 @@ def test_summary_tolerates_nonconforming_campaign_entries(
     raw = {
         "version": "2",
         "platforms": {
-            "logly_ads_context": {
+            "acme_ads_context": {
                 "account_id": "acct-1",
                 "campaigns": [
                     # Variant shape: no campaign_id / campaign_name.
-                    {"id": "69680", "name": "LOGLY Onemove", "status": "enabled"},
+                    {"id": "69680", "name": "ACME Native", "status": "enabled"},
                 ],
                 "totals": {"spend": 8739.0, "conversions": 0},
                 "metrics_period": "YESTERDAY",
@@ -444,8 +553,8 @@ def test_summary_tolerates_nonconforming_campaign_entries(
     with caplog.at_level(logging.DEBUG):
         summary = build_report_summary()
     by_key = {p["key"]: p for p in summary["platforms"]}
-    assert "logly_ads_context" in by_key, "platform blanked by a bad campaign entry"
-    assert by_key["logly_ads_context"]["totals"] == {"spend": 8739.0, "conversions": 0}
+    assert "acme_ads_context" in by_key, "platform blanked by a bad campaign entry"
+    assert by_key["acme_ads_context"]["totals"] == {"spend": 8739.0, "conversions": 0}
     assert summary["reports"] == {"daily": {"verdict": "Watch", "note": "spend down"}}
     # The strict-fail → tolerant-retry happens on EVERY dashboard poll, so it
     # must not flood the daemon log: nothing at WARNING+ for this handled,
@@ -458,11 +567,10 @@ def test_summary_tolerates_action_log_entry_missing_required_fields(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A STATE.json whose action_log holds an old / hand-authored entry missing
-    `timestamp` / `platform` must NOT blank the dashboard. The strict read
-    raises a KeyError on that entry, so the read-only view re-reads tolerantly,
-    skips it, and still surfaces platform totals + the conforming recent
-    actions. Regression for the field report where a pre-v2 action_log entry
-    crashed the Reports parse with a `timestamp` KeyError."""
+    `timestamp` / `platform` must NOT blank the dashboard. Regression for the
+    field report where a pre-v2 action_log entry crashed the Reports parse
+    with a `timestamp` KeyError. Since #859 the entry is kept in place (its
+    missing fields read as empty) rather than skipped, so it is listed too."""
     _use_workspace(monkeypatch, tmp_path)
     raw = {
         "version": "2",
@@ -491,9 +599,11 @@ def test_summary_tolerates_action_log_entry_missing_required_fields(
     by_key = {p["key"]: p for p in summary["platforms"]}
     assert "google_ads" in by_key, "platform blanked by a bad action_log entry"
     assert by_key["google_ads"]["totals"] == {"spend": 1000.0}
-    # The conforming action survives; the field-less one is skipped.
+    # Both entries are listed, most recent first; the field-less one is empty.
     actions = summary["recent_actions"]
-    assert [a.get("action") for a in actions] == ["budget_update"]
+    assert [a.get("action") for a in actions] == ["budget_update", ""]
+    assert actions[1]["timestamp"] == ""
+    assert actions[1]["platform"] == ""
 
 
 # ---------------------------------------------------------------------------

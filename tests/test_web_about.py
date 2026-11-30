@@ -98,7 +98,7 @@ class TestCollectAboutInfo:
         Default it to "no name-prefixed dists"; the cases that exercise the
         name-prefix axis re-patch it inside their own ``with`` block.
         """
-        with patch("mureo.web.about._discover_all_mureo_packages", return_value=[]):
+        with patch("mureo.web.about.discover_all_mureo_packages", return_value=[]):
             yield
 
     def test_groups_constant_covers_all_mureo_plugin_surfaces(self) -> None:
@@ -131,7 +131,7 @@ class TestCollectAboutInfo:
 
     def test_deduplicates_distributions_across_groups(self) -> None:
         """One distribution contributing to several groups appears once."""
-        dist = _FakeDist("mureo-agency", "0.1.12")
+        dist = _FakeDist("mureo-acme-backend", "0.1.12")
         by_group = {
             "mureo.providers": (_FakeEntryPoint(dist=dist),),
             "mureo.runtime_context_factory": (_FakeEntryPoint(dist=dist),),
@@ -143,7 +143,7 @@ class TestCollectAboutInfo:
         ):
             info = collect_about_info()
         names = [pkg["name"] for pkg in info["packages"]]
-        assert names == ["mureo", "mureo-agency"]
+        assert names == ["mureo", "mureo-acme-backend"]
 
     def test_packages_sorted_by_distribution_name(self) -> None:
         by_group = {
@@ -308,23 +308,23 @@ class TestCollectAboutInfo:
 
     def test_name_prefixed_package_without_entry_points_is_listed(self) -> None:
         """A ``mureo-*`` plugin registering NONE of the scanned entry-point
-        groups (e.g. ``mureo-logly-tools`` — ``mureo.skills`` only, but here
+        groups (e.g. ``mureo-example-skills`` — ``mureo.skills`` only, but here
         with no entry point at all) is still listed, matching the updater."""
         with (
             patch("mureo.web.about.entry_points", _entry_points_for({})),
             patch(
                 "mureo.web.about.version",
-                _version_for({"mureo": "1.0.0", "mureo-logly-tools": "0.3.0"}),
+                _version_for({"mureo": "1.0.0", "mureo-example-skills": "0.3.0"}),
             ),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
-                return_value=["mureo", "mureo-logly-tools"],
+                "mureo.web.about.discover_all_mureo_packages",
+                return_value=["mureo", "mureo-example-skills"],
             ),
         ):
             info = collect_about_info()
-        assert {"name": "mureo-logly-tools", "version": "0.3.0"} in info["packages"]
+        assert {"name": "mureo-example-skills", "version": "0.3.0"} in info["packages"]
         names = [pkg["name"] for pkg in info["packages"]]
-        assert names == ["mureo", "mureo-logly-tools"]
+        assert names == ["mureo", "mureo-example-skills"]
 
     def test_name_prefixed_package_missing_version_uses_placeholder(self) -> None:
         """A name-prefix-discovered dist whose version cannot be resolved
@@ -333,7 +333,7 @@ class TestCollectAboutInfo:
             patch("mureo.web.about.entry_points", _entry_points_for({})),
             patch("mureo.web.about.version", _version_for({"mureo": "1.0.0"})),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
+                "mureo.web.about.discover_all_mureo_packages",
                 return_value=["mureo", "mureo-ghost"],
             ),
         ):
@@ -345,23 +345,23 @@ class TestCollectAboutInfo:
         name prefix) appears exactly once."""
         by_group = {
             "mureo.skills": (
-                _FakeEntryPoint(dist=_FakeDist("mureo-logly-tools", "0.3.0")),
+                _FakeEntryPoint(dist=_FakeDist("mureo-example-skills", "0.3.0")),
             ),
         }
         with (
             patch("mureo.web.about.entry_points", _entry_points_for(by_group)),
             patch(
                 "mureo.web.about.version",
-                _version_for({"mureo": "1.0.0", "mureo-logly-tools": "0.3.0"}),
+                _version_for({"mureo": "1.0.0", "mureo-example-skills": "0.3.0"}),
             ),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
-                return_value=["mureo", "mureo-logly-tools"],
+                "mureo.web.about.discover_all_mureo_packages",
+                return_value=["mureo", "mureo-example-skills"],
             ),
         ):
             info = collect_about_info()
         names = [pkg["name"] for pkg in info["packages"]]
-        assert names == ["mureo", "mureo-logly-tools"]
+        assert names == ["mureo", "mureo-example-skills"]
 
     def test_skills_only_entry_point_plugin_is_listed(self) -> None:
         """A skills plugin NOT named ``mureo-*`` (so invisible to the
@@ -406,7 +406,7 @@ class TestCollectAboutInfo:
             patch("mureo.web.about.entry_points", _entry_points_for(by_group)),
             patch("mureo.web.about.version", _version_for({"mureo": "1.0.0"})),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
+                "mureo.web.about.discover_all_mureo_packages",
                 side_effect=RuntimeError("metadata index corrupted"),
             ),
         ):
@@ -428,7 +428,7 @@ class TestCollectAboutInfo:
             patch("mureo.web.about.entry_points", _entry_points_for({})),
             patch("mureo.web.about.version", version_returns_none),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
+                "mureo.web.about.discover_all_mureo_packages",
                 return_value=["mureo", "mureo-malformed"],
             ),
         ):
@@ -443,34 +443,34 @@ class TestCollectAboutInfo:
         canonical form — so About labels it identically to the update banner."""
         by_group = {
             "mureo.skills": (
-                _FakeEntryPoint(dist=_FakeDist("Mureo_Logly_Tools", "0.3.0")),
+                _FakeEntryPoint(dist=_FakeDist("Mureo_Example_Skills", "0.3.0")),
             ),
         }
         with (
             patch("mureo.web.about.entry_points", _entry_points_for(by_group)),
             patch(
                 "mureo.web.about.version",
-                _version_for({"mureo": "1.0.0", "mureo-logly-tools": "0.3.0"}),
+                _version_for({"mureo": "1.0.0", "mureo-example-skills": "0.3.0"}),
             ),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
-                return_value=["mureo", "mureo-logly-tools"],
+                "mureo.web.about.discover_all_mureo_packages",
+                return_value=["mureo", "mureo-example-skills"],
             ),
         ):
             info = collect_about_info()
         names = [pkg["name"] for pkg in info["packages"]]
-        assert names == ["mureo", "mureo-logly-tools"]
-        assert "Mureo_Logly_Tools" not in names
+        assert names == ["mureo", "mureo-example-skills"]
+        assert "Mureo_Example_Skills" not in names
 
     def test_every_updater_package_appears_exactly_once(self) -> None:
         """Property of #365: every name the updater discovers is listed here
         exactly once (⊆ guarantee), regardless of entry-point registration."""
-        updater_set = ["mureo", "mureo-agency", "mureo-logly-tools", "mureo-x"]
+        updater_set = ["mureo", "mureo-acme-backend", "mureo-example-skills", "mureo-x"]
         by_group = {
             # Only one of them also registers an entry point — the rest are
             # name-prefix-only, exactly the #365 gap.
             "mureo.providers": (
-                _FakeEntryPoint(dist=_FakeDist("mureo-agency", "0.1.0")),
+                _FakeEntryPoint(dist=_FakeDist("mureo-acme-backend", "0.1.0")),
             ),
         }
         versions = {name: "1.0.0" for name in updater_set}
@@ -478,7 +478,7 @@ class TestCollectAboutInfo:
             patch("mureo.web.about.entry_points", _entry_points_for(by_group)),
             patch("mureo.web.about.version", _version_for(versions)),
             patch(
-                "mureo.web.about._discover_all_mureo_packages",
+                "mureo.web.about.discover_all_mureo_packages",
                 return_value=updater_set,
             ),
         ):
@@ -502,7 +502,7 @@ class TestAboutAssets:
         assert html.count('src="/static/logo-dark.png"') >= 2
 
     def test_dashboard_js_fetches_about_endpoint(self) -> None:
-        js = (_WEB / "dashboard.js").read_text(encoding="utf-8")
+        js = (_WEB / "dashboard_about.js").read_text(encoding="utf-8")
         assert "/api/about" in js
 
     def test_about_is_the_last_static_nav_item(self) -> None:
@@ -553,16 +553,16 @@ class TestUpdateAssets:
         assert 'data-dashboard-nav="about"' in html
 
     def test_dashboard_js_fetches_updates_endpoint(self) -> None:
-        js = (_WEB / "dashboard.js").read_text(encoding="utf-8")
+        js = (_WEB / "dashboard_about.js").read_text(encoding="utf-8")
         assert "/api/updates" in js
 
     def test_dashboard_js_posts_upgrade_endpoint(self) -> None:
-        js = (_WEB / "dashboard.js").read_text(encoding="utf-8")
+        js = (_WEB / "dashboard_about.js").read_text(encoding="utf-8")
         assert "/api/upgrade" in js
 
     def test_dashboard_js_adds_update_nav_badge(self) -> None:
         """The red indicator is wired to the About nav item."""
-        js = (_WEB / "dashboard.js").read_text(encoding="utf-8")
+        js = (_WEB / "dashboard_about.js").read_text(encoding="utf-8")
         assert "nav-badge-update" in js
         assert '[data-dashboard-nav="about"]' in js
 
@@ -570,7 +570,7 @@ class TestUpdateAssets:
         """ "Update all" upgrades DIRECTLY on click — the previous two-step
         in-page confirm panel was removed for a one-click flow, and the
         upgrade never triggers a native ``window.confirm`` dialog."""
-        js = (_WEB / "dashboard.js").read_text(encoding="utf-8")
+        js = (_WEB / "dashboard_about.js").read_text(encoding="utf-8")
         html = (_WEB / "app.html").read_text(encoding="utf-8")
         assert "data-about-update-confirm" not in js
         assert "data-about-update-confirm" not in html

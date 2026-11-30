@@ -2,7 +2,7 @@
 name: _mureo-google-ads
 description: "Google Ads: Manage campaigns, ad groups, ads, keywords, budgets, and performance analysis."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
   openclaw:
     category: "advertising"
     requires:
@@ -11,8 +11,12 @@ metadata:
     cliHelp: "mureo --help"
 ---
 
-# Google Ads (v23)
+# Google Ads (v25)
 > PREREQUISITE: Read `../_mureo-shared/SKILL.md` for auth, global flags, and security rules.
+
+**Before you diagnose or change anything**: Run the **Diagnostic preamble** from ../_mureo-shared/SKILL.md — load learning insights (mureo_learning_insights_get) and consult advisors (mureo_consult_advisor) before drawing conclusions or making a change.
+
+> Tool names below refer to the built-in platforms; a namespaced variant (see `_mureo-shared` → Namespaced built-in variants) is used with its prefix substituted.
 
 > **There is no `mureo google-ads …` CLI command.** Every operation below is an
 > **MCP tool** (`google_ads_*`). Call the tool directly — never run or suggest a
@@ -315,12 +319,16 @@ tell an operator that swapping P-MAX copy is unsupported by the API; it is not.
 - `audit` -- Audit keyword performance and quality scores across a campaign.
   ```
   Required: customer_id, campaign_id (string)
+  Optional: period (string, default: "LAST_30_DAYS"), target_cpa (number)
   ```
+  `period` takes any date range constant or an explicit `YYYY-MM-DD..YYYY-MM-DD` / `BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'` range.
 
 - `cross_adgroup_duplicates` -- Find duplicate keywords across ad groups in a campaign.
   ```
   Required: customer_id, campaign_id (string)
+  Optional: period (string, default: "LAST_30_DAYS")
   ```
+  `period` takes any date range constant or an explicit `YYYY-MM-DD..YYYY-MM-DD` / `BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'` range.
 
 ### negative_keywords
 
@@ -349,7 +357,9 @@ tell an operator that swapping P-MAX copy is unsupported by the API; it is not.
 - `suggest` -- Suggest negative keywords based on search term analysis.
   ```
   Required: customer_id, campaign_id (string)
+  Optional: period (string, default: "LAST_30_DAYS"), target_cpa (number), ad_group_id (string)
   ```
+  Period-over-period tool: fixed-length windows only (`LAST_7_DAYS`, `LAST_14_DAYS`, `LAST_30_DAYS`, `LAST_90_DAYS`, or an explicit range in either spelling).
 
 ### negative_placements
 
@@ -591,7 +601,7 @@ kills delivery can be tied to a date and undone, instead of being reconstructed 
   Required: customer_id (string)
   Optional: campaign_id (string), period (string, default: "LAST_30_DAYS")
   ```
-  Period options: `TODAY`, `YESTERDAY`, `LAST_7_DAYS`, `LAST_14_DAYS`, `LAST_30_DAYS`, `THIS_MONTH`, `LAST_MONTH`
+  Period options: `TODAY`, `YESTERDAY`, `THIS_WEEK_SUN_TODAY`, `THIS_WEEK_MON_TODAY`, `LAST_BUSINESS_WEEK`, `LAST_WEEK_SUN_SAT`, `LAST_WEEK_MON_SUN`, `LAST_7_DAYS`, `LAST_14_DAYS`, `LAST_30_DAYS`, `LAST_90_DAYS`, `THIS_MONTH`, `LAST_MONTH` — or an explicit range: `YYYY-MM-DD..YYYY-MM-DD` or `BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'`
 
 - `performance.analyze` -- Analyze performance trends, detect anomalies, and surface insights.
   ```
@@ -979,7 +989,9 @@ Step 6: Check optimization recommendations
 ## Important Notes
 
 - **Micros**: Some values (e.g., `cpc_bid_micros`) are in micros where 1,000,000 = 1 currency unit. For example, 500,000 micros = 0.50 in the account currency.
-- **Period values**: Use Google Ads date range constants like `LAST_7_DAYS`, `LAST_30_DAYS`, `THIS_MONTH`.
+- **Period values**: Use Google Ads date range constants like `LAST_7_DAYS`, `LAST_30_DAYS`, `LAST_90_DAYS`, `THIS_MONTH`. For a window no constant reaches — a single past calendar month, say — pass an explicit range instead: `period: "2026-05-01..2026-05-31"` — the `YYYY-MM-DD..YYYY-MM-DD` form Meta Ads takes too — or, in GAQL spelling, `period: "BETWEEN '2026-05-01' AND '2026-05-31'"` (both endpoints inclusive, account time zone).
+- **`LAST_90_DAYS` uses the server date**: every other constant is resolved by Google Ads in the account's reporting time zone, but `LAST_90_DAYS` has no API constant — mureo expands it into the 90 days ending yesterday on the server's date. When the server and the account sit in different time zones the window edges can differ by a day. Pass an explicit range when the exact boundary matters.
+- **Period-over-period tools** (`search_terms.review`, `performance.analyze`, `negative_keywords.suggest`) also read the equal-length window immediately before the one you ask for, so they take only fixed-length windows: `LAST_7_DAYS`, `LAST_14_DAYS`, `LAST_30_DAYS`, `LAST_90_DAYS`, or an explicit range in either spelling. Calendar constants such as `THIS_MONTH` are refused rather than quietly replaced with a different window.
 - **customer_id**: Always a 10-digit string without dashes (e.g., `"1234567890"`, not `"123-456-7890"`).
 - **RSA limits**: Headlines 3-15, descriptions 2-4. Maximum 3 enabled RSA ads per ad group.
 - **Write operations**: All tools that create, update, or remove resources require user confirmation before execution.

@@ -6,16 +6,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import typer
 
+# Read through the module (not bound to names here) so monkeypatched
+# wizard steps are honoured at call time.
+from mureo import auth_setup
 from mureo.auth import (
     AmazonAdsCredentials,
+    GoogleAdsCredentials,
+    MetaAdsCredentials,
     load_amazon_ads_credentials,
     load_google_ads_credentials,
     load_meta_ads_credentials,
 )
+from mureo.core.ga4_adc import store_has_managed_ga4
+from mureo.core.runtime_context import runtime_credentials_path
 
 auth_app = typer.Typer(name="auth", help="Authentication management")
 
@@ -44,6 +52,27 @@ def _amazon_token_shape(creds: AmazonAdsCredentials) -> str:
     return "access token stored (no refresh pair — renew it manually)"
 
 
+def _meta_token_lifetime(creds: MetaAdsCredentials) -> str:
+    """How long the stored Meta token has, as a suffix for the status line.
+
+    Three states, and only two of them are facts worth printing. Meta
+    reports a token issued without an expiry as permanent, which mureo
+    records as ``token_never_expires`` and never renews (#740) — that
+    outranks any date left on record, because it is Graph's own verdict
+    about the token on disk. Otherwise the expiry the paste card learned is
+    shown as a plain date. An unknown expiry prints nothing: mureo simply
+    never asked, and inventing a countdown from the obtained-at stamp is
+    what the age clock already gets wrong for a system-user token.
+    """
+
+    if creds.token_never_expires:
+        return " (token does not expire)"
+    raw = creds.token_expires_at
+    if isinstance(raw, str) and raw.strip():
+        return f" (expires {raw.strip()[:10]})"
+    return ""
+
+
 @auth_app.command("status")  # type: ignore[untyped-decorator, unused-ignore]
 def auth_status() -> None:
     """Display authentication status."""
@@ -69,7 +98,10 @@ def auth_status() -> None:
 
     if meta_creds is not None:
         aid = meta_creds.account_id or "not set"
-        typer.echo(f"Meta Ads: Authenticated (account_id: {aid})")
+        typer.echo(
+            f"Meta Ads: Authenticated (account_id: {aid})"
+            f"{_meta_token_lifetime(meta_creds)}"
+        )
     else:
         typer.echo("Meta Ads: Not authenticated")
 
@@ -92,7 +124,11 @@ def check_google() -> None:
 
     # Display with masked secret parts
     info = {
-        "developer_token": _mask(creds.developer_token),
+        # Legacy and optional since 2026-09 (#751) — report its absence as
+        # null rather than a mask of an empty string.
+        "developer_token": (
+            _mask(creds.developer_token) if creds.developer_token else None
+        ),
         "client_id": creds.client_id,
         "client_secret": _mask(creds.client_secret),
         "refresh_token": _mask(creds.refresh_token),
@@ -156,10 +192,8 @@ def check_amazon() -> None:
 
 
 @auth_app.command("setup")  # type: ignore[untyped-decorator, unused-ignore]
-def auth_setup() -> None:
+def auth_setup_command() -> None:
     """Interactive setup wizard (terminal)."""
-    import asyncio
-
     typer.echo("=== mureo Setup Wizard ===")
     typer.echo("")
     # Amazon Ads gets no prompt here on purpose: it authenticates with
@@ -173,28 +207,20 @@ def auth_setup() -> None:
     meta = typer.confirm("Configure Meta Ads?", default=True)
 
     if google:
-        from mureo.auth_setup import setup_google_ads
-
-        asyncio.run(setup_google_ads())
+        asyncio.run(auth_setup.setup_google_ads())
 
     if meta:
-        from mureo.auth_setup import setup_meta_ads
-
-        asyncio.run(setup_meta_ads())
+        asyncio.run(auth_setup.setup_meta_ads())
 
     if not google and not meta:
         typer.echo("Setup skipped.")
         return
 
     # MCP configuration deployment
-    from mureo.auth_setup import setup_mcp_config
-
-    setup_mcp_config()
+    auth_setup.setup_mcp_config()
 
     # Credential guard hook
-    from mureo.auth_setup import install_credential_guard
-
-    result = install_credential_guard()
+    result = auth_setup.install_credential_guard()
     if result is not None:
         typer.echo(f"Credential guard installed: {result}")
         typer.echo("  AI agents are now blocked from reading ~/.mureo/credentials.json")
@@ -206,17 +232,12 @@ def auth_setup() -> None:
 
 @auth_app.command("upgrade-google")  # type: ignore[untyped-decorator, unused-ignore]
 def auth_upgrade_google() -> None:
-    """Re-authenticate Google to add Search Console access.
+    """Re-authenticate Google to add Search Console and GA4 read-only access.
 
-    Uses existing client_id/client_secret from credentials.json
-    to run a new OAuth flow with expanded scopes (Google Ads +
-    Search Console). The new refresh_token replaces the old one.
+    Runs a new OAuth flow with the stored client_id/client_secret and the
+    expanded scopes; the new refresh_token replaces the old one, and a
+    granted GA4 scope also fills the ``ga4`` section.
     """
-    import asyncio
-
-    from mureo.auth import load_google_ads_credentials
-    from mureo.auth_setup import run_google_oauth, save_credentials
-
     creds = load_google_ads_credentials()
     if creds is None:
         typer.echo(
@@ -228,20 +249,18 @@ def auth_upgrade_google() -> None:
     typer.echo("")
     typer.echo("This will open a browser to re-authenticate with Google.")
     typer.echo(
-        "Your existing credentials (Developer Token, Client ID, etc.) are preserved."
+        "Your existing credentials (Client ID, Client Secret, etc.) are preserved."
     )
     typer.echo("Only the refresh_token will be updated with expanded scopes")
-    typer.echo("(Google Ads + Search Console).")
+    typer.echo("(Google Ads + Search Console + GA4 read-only).")
     typer.echo("")
 
     oauth_result = asyncio.run(
-        run_google_oauth(
+        auth_setup.run_google_oauth(
             client_id=creds.client_id,
             client_secret=creds.client_secret,
         )
     )
-
-    from mureo.auth import GoogleAdsCredentials
 
     updated_creds = GoogleAdsCredentials(
         developer_token=creds.developer_token,
@@ -252,10 +271,16 @@ def auth_upgrade_google() -> None:
         customer_id=creds.customer_id,
     )
 
-    save_credentials(google=updated_creds)
-
+    path = runtime_credentials_path()
+    auth_setup.save_credentials(
+        path=path,
+        google=updated_creds,
+        google_granted_scopes=oauth_result.granted_scopes,
+    )
     typer.echo("\nGoogle OAuth scopes upgraded successfully.")
     typer.echo("Search Console access is now available.")
+    if store_has_managed_ga4(path):
+        typer.echo("GA4 (ga4-official) can use this authorization.")
 
 
 # ---------------------------------------------------------------------------

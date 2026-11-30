@@ -18,7 +18,9 @@ Coverage:
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -58,9 +60,9 @@ def _import_tools():
 # ---------------------------------------------------------------------------
 
 
-def test_tools_module_exports_ten_tools() -> None:
+def test_tools_module_exports_sixteen_tools() -> None:
     mod = _import_tools()
-    assert len(mod.TOOLS) == 10
+    assert len(mod.TOOLS) == 16
     expected = {
         "mureo_strategy_get",
         "mureo_strategy_set",
@@ -68,10 +70,23 @@ def test_tools_module_exports_ten_tools() -> None:
         "mureo_state_action_log_append",
         "mureo_state_upsert_campaign",
         "mureo_state_report_set",
+        # #706 — the dashboard's own write-guarded surface, separate from the
+        # report summary an agent writes for whoever reads that report.
+        "mureo_state_display_set",
         "mureo_state_platform_metrics_set",
+        "mureo_state_platform_daily_set",
         "mureo_state_platform_not_collected_set",
+        "mureo_state_workspace_not_collected_set",
         "mureo_state_set_conversion_events",
         "mureo_outcome_evaluate",
+        # #758 phase 3 — the append-only reasoning trail, wired in as a
+        # partial of this family rather than a family of its own.
+        "mureo_decision_record",
+        # #758 phase 4b — the read side of the same story: one bounded
+        # query over action_log, the journal and the history/ archives.
+        "mureo_history_query",
+        # #848 — the ops history switch (settings section of STATE.json).
+        "mureo_state_settings_set",
     }
     assert {t.name for t in mod.TOOLS} == expected
 
@@ -172,6 +187,28 @@ async def test_strategy_set_backs_up_before_overwrite(cwd_to_tmp) -> None:
     backups = list(cwd_to_tmp.glob("STRATEGY.md.bak.*"))
     assert len(backups) == 1
     assert "old persona" in backups[0].read_text(encoding="utf-8")
+
+
+async def test_strategy_set_keeps_the_submitted_title(cwd_to_tmp) -> None:
+    """The operator's own title and preamble survive the round trip (#845)."""
+    mod = _import_tools()
+    md = "# Acme paid media\nIntro.\n\n## Persona\n30s\n"
+    result = await mod.handle_tool("mureo_strategy_set", {"markdown": md})
+    written = (cwd_to_tmp / "STRATEGY.md").read_text(encoding="utf-8")
+    assert written == md
+    assert json.loads(result[0].text)["markdown"] == md
+
+
+async def test_strategy_set_without_a_title_gets_the_default(cwd_to_tmp) -> None:
+    """A markdown that starts at a section is written under the default title,
+    even over a file that had its own title: the call is a full replacement."""
+    (cwd_to_tmp / "STRATEGY.md").write_text(
+        "# Old title\n\n## USP\nold\n", encoding="utf-8"
+    )
+    mod = _import_tools()
+    await mod.handle_tool("mureo_strategy_set", {"markdown": "## Persona\n30s\n"})
+    written = (cwd_to_tmp / "STRATEGY.md").read_text(encoding="utf-8")
+    assert written == "# Strategy\n\n## Persona\n30s\n"
 
 
 async def test_strategy_set_preserves_unknown_heading(cwd_to_tmp) -> None:
@@ -417,6 +454,53 @@ async def test_upsert_campaign_schema_offers_the_monthly_budget(cwd_to_tmp) -> N
     assert "monthly_budget" in campaign_schema["properties"]
 
 
+async def test_upsert_campaign_writes_the_campaign_type(cwd_to_tmp) -> None:
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_upsert_campaign")
+    campaign_schema = tool.inputSchema["properties"]["campaign"]
+    assert campaign_schema["properties"]["campaign_type"]["type"] == "string"
+
+    campaign = {
+        "campaign_id": "camp_t",
+        "campaign_name": "Brand",
+        "status": "ENABLED",
+        "campaign_type": "SEARCH",
+        "platform": "google_ads",
+        "account_id": "act_123",
+    }
+    result = await mod.handle_tool(
+        "mureo_state_upsert_campaign", {"campaign": campaign}
+    )
+
+    plat = json.loads(result[0].text)["platforms"]["google_ads"]
+    assert plat["campaigns"][0]["campaign_type"] == "SEARCH"
+
+
+async def test_a_metrics_only_upsert_keeps_the_campaign_type(cwd_to_tmp) -> None:
+    """The type is set once per campaign; a refresh that omits it keeps it."""
+    mod = _import_tools()
+    base = {
+        "campaign_id": "camp_t",
+        "campaign_name": "Leads",
+        "status": "ACTIVE",
+        "platform": "meta_ads",
+        "account_id": "act_123",
+    }
+    await mod.handle_tool(
+        "mureo_state_upsert_campaign",
+        {"campaign": {**base, "campaign_type": "OUTCOME_LEADS"}},
+    )
+
+    result = await mod.handle_tool(
+        "mureo_state_upsert_campaign",
+        {"campaign": {**base, "metrics": {"spend": 100.0}}},
+    )
+
+    snap = json.loads(result[0].text)["platforms"]["meta_ads"]["campaigns"][0]
+    assert snap["campaign_type"] == "OUTCOME_LEADS"
+    assert snap["metrics"]["spend"] == 100.0
+
+
 async def test_upsert_campaign_without_metrics_still_works(cwd_to_tmp) -> None:
     """Regression: an upsert with no ``metrics`` key still succeeds and the
     persisted snapshot carries no ``metrics`` field."""
@@ -508,12 +592,18 @@ async def test_report_set_requires_report_and_summary(cwd_to_tmp) -> None:
 
 
 def test_report_set_schema_enum_constrains_report() -> None:
-    """The tool's inputSchema constrains ``report`` to the three known kinds
-    so the dispatcher's schema pass (#277) rejects anything else."""
+    """The tool's inputSchema constrains ``report`` to the known kinds so the
+    dispatcher's schema pass (#277) rejects anything else.
+
+    WHICH kinds those are is the vocabulary's business — and that it covers
+    every kind a shipped skill instructs is pinned in
+    ``tests/test_report_kind_vocabulary.py`` (#671)."""
+    from mureo.core.report_kinds import REPORT_KINDS
+
     mod = _import_tools()
     tool = next(t for t in mod.TOOLS if t.name == "mureo_state_report_set")
     props = tool.inputSchema["properties"]
-    assert props["report"]["enum"] == ["daily", "weekly", "goal"]
+    assert props["report"]["enum"] == list(REPORT_KINDS)
     assert props["summary"]["type"] == "object"
     assert set(tool.inputSchema["required"]) == {"report", "summary"}
 
@@ -576,6 +666,98 @@ async def test_report_set_preserves_legacy_string_flags(cwd_to_tmp) -> None:
     )
     payload = json.loads(result[0].text)
     assert payload["reports"]["daily"]["flags"] == ["cpa_over_target"]
+
+
+async def test_report_set_refuses_a_narrative_over_the_bound(cwd_to_tmp) -> None:
+    """#662: the paragraph is refused at the tool boundary, and refusing
+    writes nothing — the stored report is not replaced by a truncated one."""
+    from mureo.core.report_summary import NARRATIVE_MAX_CHARS
+
+    initial = {
+        "version": "2",
+        "platforms": {},
+        "action_log": [],
+        "reports": {"daily": {"narrative": "Healthy."}},
+    }
+    state_path = cwd_to_tmp / "STATE.json"
+    state_path.write_text(json.dumps(initial), encoding="utf-8")
+    before = state_path.read_text(encoding="utf-8")
+    mod = _import_tools()
+    with pytest.raises(ValueError) as excinfo:
+        await mod.handle_tool(
+            "mureo_state_report_set",
+            {
+                "report": "daily",
+                "summary": {"narrative": "x" * (NARRATIVE_MAX_CHARS + 1)},
+            },
+        )
+    assert str(NARRATIVE_MAX_CHARS) in str(excinfo.value)
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+async def test_report_set_refuses_a_headline_figure_that_is_not_a_number(
+    cwd_to_tmp,
+) -> None:
+    """``"¥773,957"`` is written where the view reads figures and renders as
+    nothing — the same silent success #659 closed for metrics windows."""
+    initial = {"version": "2", "platforms": {}, "action_log": []}
+    state_path = cwd_to_tmp / "STATE.json"
+    state_path.write_text(json.dumps(initial), encoding="utf-8")
+    before = state_path.read_text(encoding="utf-8")
+    mod = _import_tools()
+    with pytest.raises(ValueError, match="spend"):
+        await mod.handle_tool(
+            "mureo_state_report_set",
+            {"report": "daily", "summary": {"totals": {"spend": "¥773,957"}}},
+        )
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+async def test_report_set_accepts_the_structured_report_it_asks_for(
+    cwd_to_tmp,
+) -> None:
+    """The shape the schema now instructs: figures in ``totals``, findings in
+    ``flags``, judgement and proposal in a short ``narrative``."""
+    initial = {"version": "2", "platforms": {}, "action_log": []}
+    (cwd_to_tmp / "STATE.json").write_text(json.dumps(initial), encoding="utf-8")
+    mod = _import_tools()
+    summary = {
+        "generated_at": "2026-07-10T09:00:00+09:00",
+        "period": "LAST_30_DAYS",
+        "totals": {"spend": 773957, "conversions": 50, "cpa": 15479, "ctr": 0.0466},
+        "flags": [
+            {"code": "goals_met"},
+            {
+                "code": "invalid_traffic_suspected",
+                "params": {"adspot": "4311492", "spend": 115740, "cv": 0},
+            },
+        ],
+        "narrative": (
+            "Healthy: both goals are met on the current trend. Proposing a "
+            "move to SCALE_EXPANSION and restarting the paused SP/PSW "
+            "adspots — neither applied yet."
+        ),
+    }
+    result = await mod.handle_tool(
+        "mureo_state_report_set", {"report": "daily", "summary": summary}
+    )
+    payload = json.loads(result[0].text)
+    stored = payload["reports"]["daily"]
+    assert stored["totals"] == summary["totals"]
+    assert stored["flags"][0]["code"] == "goals_met"
+    assert stored["narrative"] == summary["narrative"]
+
+
+def test_report_set_schema_tells_the_writer_where_each_part_goes() -> None:
+    """#659's lesson applied to a free-form object: no ``enum`` can constrain
+    prose, so the rule has to be in the description the model reads BEFORE it
+    calls — not only in the error it gets after."""
+    from mureo.core.report_summary import REPORT_SUMMARY_RULE
+
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_report_set")
+    description = tool.inputSchema["properties"]["summary"]["description"]
+    assert REPORT_SUMMARY_RULE in description
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +972,34 @@ def test_platform_metrics_schema_documents_tiktok_ads() -> None:
     assert "tiktok_ads" in platform["description"]
 
 
+def test_platform_metrics_schema_documents_period_end() -> None:
+    """#798 — the writing agent reads the schema and nothing else.
+
+    ``period_end`` is the one rollup field the server cannot fill in for the
+    caller (it needs the ad account's own timezone), so a schema that does not
+    name it is a field nobody will ever send. Both places a rollup is
+    described have to say it: the single ``totals`` object and the per-window
+    buckets the dashboard's period toggle reads.
+    """
+    schema = _metrics_schema()
+    assert "period_end" in schema["properties"]["totals"]["description"]
+    buckets = schema["properties"]["periods"]["properties"]
+    assert buckets, "the periods schema names no window"
+    for window, bucket in buckets.items():
+        assert "period_end" in bucket["description"], window
+
+
+def test_platform_metrics_description_says_the_server_cannot_derive_coverage() -> None:
+    """#798 — and it has to say WHY, next to the ``fetched_at`` sentence that
+    promises the server DOES fill that one in. Without the contrast a writer
+    reads "the server stamps the rest" and omits the coverage date."""
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_platform_metrics_set")
+    description = tool.description
+    assert "period_end" in description
+    assert "timezone" in description
+
+
 def test_platform_metrics_schema_constrains_non_empty_strings() -> None:
     """#534 — a bare ``{"type": "string"}`` accepts ``""``. An enum would
     reject a valid ``plugin:<dist>`` key, so the genuinely correct constraint
@@ -871,14 +1081,14 @@ async def test_platform_metrics_set_rejects_a_duplicate_account(cwd_to_tmp) -> N
         await mod.handle_tool(
             "mureo_state_platform_metrics_set",
             {
-                "platform": "plugin:mureo-logly-bridge",
+                "platform": "plugin:mureo-acme-bridge",
                 "account_id": "act_1",
                 "totals": {"spend": 2.0},
             },
         )
     message = str(exc.value)
     assert "meta_ads" in message
-    assert "plugin:mureo-logly-bridge" in message
+    assert "plugin:mureo-acme-bridge" in message
     assert "act_1" in message
 
 
@@ -898,21 +1108,21 @@ async def test_platform_metrics_set_rejects_an_invented_platform_key(
     monkeypatch.setattr(
         platform_guards,
         "_provider_entry_points",
-        lambda: (SimpleNamespace(name="logly_ads_context"),),
+        lambda: (SimpleNamespace(name="acme_ads_context"),),
     )
     mod = _import_tools()
     with pytest.raises(ValueError) as exc:
         await mod.handle_tool(
             "mureo_state_platform_metrics_set",
             {
-                "platform": "logly_ads",
+                "platform": "acme_ads",
                 "account_id": "act_1",
                 "totals": {"spend": 1.0},
             },
         )
     message = str(exc.value)
-    assert "logly_ads" in message
-    assert "logly_ads_context" in message
+    assert "acme_ads" in message
+    assert "acme_ads_context" in message
     assert "google_ads" in message
     assert not (cwd_to_tmp / "STATE.json").exists()
 
@@ -937,6 +1147,98 @@ async def test_platform_metrics_set_rejects_malformed_shapes(cwd_to_tmp) -> None
         await mod.handle_tool(
             "mureo_state_platform_metrics_set", {**base, "metrics_period": 30}
         )
+
+
+# ---------------------------------------------------------------------------
+# A placeholder account id is refused by the writers that need a real one (#793)
+# ---------------------------------------------------------------------------
+
+
+def _writer_arguments(tool_name: str, account_id: str) -> dict:
+    """A minimal valid call to one of the four id-requiring writers."""
+    if tool_name == "mureo_state_upsert_campaign":
+        return {
+            "campaign": {
+                "platform": "google_ads",
+                "account_id": account_id,
+                "campaign_id": "c1",
+                "campaign_name": "Brand",
+                "status": "ENABLED",
+            }
+        }
+    if tool_name == "mureo_state_platform_daily_set":
+        return {
+            "platform": "google_ads",
+            "account_id": account_id,
+            "days": {"2026-01-01": {"spend": 1.0}},
+        }
+    if tool_name == "mureo_state_set_conversion_events":
+        return {
+            "platform": "meta_ads",
+            "account_id": account_id,
+            "conversion_action_types": ["lead"],
+        }
+    return {
+        "platform": "google_ads",
+        "account_id": account_id,
+        "totals": {"spend": 1.0},
+    }
+
+
+#: The real id each writer's seeded entry already holds.
+_WRITER_REAL_IDS = {
+    "mureo_state_platform_metrics_set": "123",
+    "mureo_state_upsert_campaign": "123",
+    "mureo_state_platform_daily_set": "123",
+    "mureo_state_set_conversion_events": "act_5",
+}
+
+
+def _seed_known_accounts(root) -> bytes:
+    initial = {
+        "version": "2",
+        "platforms": {
+            "google_ads": {"account_id": "123"},
+            "meta_ads": {"account_id": "act_5"},
+        },
+    }
+    path = root / "STATE.json"
+    path.write_text(json.dumps(initial), encoding="utf-8")
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("tool_name", sorted(_WRITER_REAL_IDS))
+@pytest.mark.parametrize("placeholder", ["unknown", "act_N/A"])
+async def test_id_requiring_writers_refuse_a_placeholder_account_id(
+    cwd_to_tmp, tool_name: str, placeholder: str
+) -> None:
+    """#793 — a placeholder reads as *unknown*, so writing it through a tool
+    that carries collected figures would blank a known entry's id (and the
+    per-account override stops applying) or store an override that can never
+    match. Refused before any write, naming the value and the tool that
+    records an unresolvable account."""
+    before = _seed_known_accounts(cwd_to_tmp)
+    mod = _import_tools()
+    with pytest.raises(ValueError) as exc:
+        await mod.handle_tool(tool_name, _writer_arguments(tool_name, placeholder))
+    message = str(exc.value)
+    assert placeholder in message
+    assert "unknown" in message
+    assert "mureo_state_platform_not_collected_set" in message
+    assert (cwd_to_tmp / "STATE.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("tool_name", sorted(_WRITER_REAL_IDS))
+async def test_id_requiring_writers_still_take_a_real_account_id(
+    cwd_to_tmp, tool_name: str
+) -> None:
+    _seed_known_accounts(cwd_to_tmp)
+    mod = _import_tools()
+    real_id = _WRITER_REAL_IDS[tool_name]
+    result = await mod.handle_tool(tool_name, _writer_arguments(tool_name, real_id))
+    payload = json.loads(result[0].text)
+    platform = "meta_ads" if real_id.startswith("act_") else "google_ads"
+    assert payload["platforms"][platform]["account_id"] == real_id
 
 
 # ---------------------------------------------------------------------------
@@ -1187,6 +1489,140 @@ async def test_read_tool_descriptions_advertise_server_now(name: str) -> None:
     mod = _import_tools()
     tool = next(t for t in mod.TOOLS if t.name == name)
     assert "server_now" in tool.description
+
+
+# ---------------------------------------------------------------------------
+# #767 — the read tools name the STATE.json they read, and surface the
+# runtime's notices.
+#
+# Observed: an agency card ran /daily-check with cwd = the client workspace;
+# the next day the operator's own terminal (another directory) read another
+# STATE.json and reported "last check 11 days ago". Nothing in the response
+# said which file had been consulted, so the verdict was uncheckable.
+# ---------------------------------------------------------------------------
+
+
+def _inject_notices(monkeypatch, notices: tuple[str, ...]) -> None:
+    """Swap the cached ``RuntimeContext`` for one carrying ``notices``.
+
+    Same seam the workspace-routing test above uses — an alternate runtime
+    is the only thing that produces notices, so it has to be simulated."""
+    from mureo.core.runtime_context import RuntimeContext, default_runtime_context
+
+    base = default_runtime_context()
+    monkeypatch.setattr(
+        "mureo.core.runtime_context._cached_context",
+        RuntimeContext(
+            secret_store=base.secret_store,
+            state_store=base.state_store,
+            knowledge_store=base.knowledge_store,
+            throttle_store=base.throttle_store,
+            workspace_id=base.workspace_id,
+            notices=notices,
+        ),
+    )
+
+
+async def test_state_get_names_the_file_it_read(cwd_to_tmp) -> None:
+    (cwd_to_tmp / "STATE.json").write_text(
+        json.dumps({"version": "2", "platforms": {}, "action_log": []}),
+        encoding="utf-8",
+    )
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+    assert payload["path"] == str(cwd_to_tmp / "STATE.json")
+    assert payload["workspace_id"] == "default"
+    # Omitted when the runtime has none, so the default shape stays minimal.
+    assert "notices" not in payload
+
+
+async def test_state_get_names_the_file_when_it_is_absent(cwd_to_tmp) -> None:
+    """The empty-default branch is exactly where naming the file matters: a
+    missing STATE.json in the wrong directory is what reads as "no history"."""
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+    assert payload["path"] == str(cwd_to_tmp / "STATE.json")
+    assert payload["workspace_id"] == "default"
+    assert "notices" not in payload
+
+
+async def test_state_get_echoes_runtime_notices(cwd_to_tmp, monkeypatch) -> None:
+    _inject_notices(monkeypatch, ("hello",))
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+    assert payload["notices"] == ["hello"]
+
+
+async def test_strategy_get_names_the_workspace(cwd_to_tmp) -> None:
+    (cwd_to_tmp / "STRATEGY.md").write_text("# Strategy\n", encoding="utf-8")
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_strategy_get", {}))[0].text)
+    assert payload["path"] == str(cwd_to_tmp / "STRATEGY.md")
+    assert payload["workspace_id"] == "default"
+    assert "notices" not in payload
+
+
+async def test_strategy_get_names_the_workspace_when_absent(cwd_to_tmp) -> None:
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_strategy_get", {}))[0].text)
+    assert payload["exists"] is False
+    assert payload["path"] == str(cwd_to_tmp / "STRATEGY.md")
+    assert payload["workspace_id"] == "default"
+    assert "notices" not in payload
+
+
+async def test_strategy_get_echoes_runtime_notices(cwd_to_tmp, monkeypatch) -> None:
+    _inject_notices(monkeypatch, ("hello",))
+    mod = _import_tools()
+    payload = json.loads((await mod.handle_tool("mureo_strategy_get", {}))[0].text)
+    assert payload["notices"] == ["hello"]
+
+
+async def test_envelope_fields_are_not_persisted_by_a_later_write(
+    cwd_to_tmp, monkeypatch
+) -> None:
+    """Round-trip guard, same contract as ``server_now``: echo the whole read
+    response into STATE.json (what a Code-path bulk ``Write`` does), then let
+    any mureo write touch the file — none of the three envelope keys may
+    survive into the persisted document."""
+    _inject_notices(monkeypatch, ("hello",))
+    (cwd_to_tmp / "STATE.json").write_text(
+        json.dumps({"version": "2", "platforms": {}, "action_log": []}),
+        encoding="utf-8",
+    )
+    mod = _import_tools()
+    read = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+    assert {"path", "workspace_id", "notices"} <= read.keys()
+    (cwd_to_tmp / "STATE.json").write_text(json.dumps(read), encoding="utf-8")
+
+    await mod.handle_tool(
+        "mureo_state_report_set",
+        {
+            "report": "daily",
+            "summary": {
+                "generated_at": "2026-06-17T00:00:00+00:00",
+                "period": "2026-06-17",
+            },
+        },
+    )
+    await mod.handle_tool(
+        "mureo_state_action_log_append",
+        {"entry": {"action": "test", "platform": "google_ads"}},
+    )
+    on_disk = json.loads((cwd_to_tmp / "STATE.json").read_text(encoding="utf-8"))
+    for key in ("path", "workspace_id", "notices"):
+        assert key not in on_disk
+
+
+@pytest.mark.parametrize("name", ["mureo_state_get", "mureo_strategy_get"])
+async def test_read_tool_descriptions_advertise_the_file_they_read(
+    name: str,
+) -> None:
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == name)
+    assert "path" in tool.description
+    assert "workspace_id" in tool.description
+    assert "notices" in tool.description
 
 
 # ---------------------------------------------------------------------------
@@ -1594,6 +2030,15 @@ async def test_state_get_rejects_unknown_action_log_scope(cwd_to_tmp) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _evaluation_table() -> dict:
+    """A table as ``mureo_outcome_evaluate`` returns it (#889)."""
+    from mureo.analysis.expected_eval import build_evaluation
+
+    return build_evaluation(
+        {"cpa": 100}, {"cpa": 90}, (), window_from=None, window_to=None
+    ).table
+
+
 def _write_state_with_action_log(root, action_log) -> None:
     state = {
         "version": "2",
@@ -1672,10 +2117,11 @@ async def test_action_log_append_round_trips_evaluation_of(cwd_to_tmp) -> None:
         "mureo_state_action_log_append",
         {
             "entry": {
-                "action": "Evaluated budget change: regressed",
+                "action": "Outcome evaluated",
                 "platform": "google_ads",
                 "campaign_id": "c1",
                 "evaluation_of": 0,
+                "evaluation": _evaluation_table(),
             }
         },
     )
@@ -1731,10 +2177,10 @@ async def test_action_log_append_accepts_valid_index(cwd_to_tmp, field) -> None:
         ],
     )
     mod = _import_tools()
-    result = await mod.handle_tool(
-        "mureo_state_action_log_append",
-        {"entry": {"action": "record", "platform": "google_ads", field: 0}},
-    )
+    entry = {"action": "record", "platform": "google_ads", field: 0}
+    if field == "evaluation_of":
+        entry["evaluation"] = _evaluation_table()
+    result = await mod.handle_tool("mureo_state_action_log_append", {"entry": entry})
     payload = json.loads(result[0].text)
     assert payload["action_log"][1][field] == 0
 
@@ -1752,3 +2198,572 @@ def test_state_get_description_documents_index_field() -> None:
     mod = _import_tools()
     tool = next(t for t in mod.TOOLS if t.name == "mureo_state_get")
     assert "index" in tool.description
+
+
+# ---------------------------------------------------------------------------
+# mureo_state_display_set (#706)
+# ---------------------------------------------------------------------------
+
+
+async def test_display_set_persists_the_contract(cwd_to_tmp) -> None:
+    """The five sections are written into STATE.json ``display`` and
+    round-trip via a subsequent read."""
+    initial = {"version": "2", "platforms": {}, "action_log": []}
+    (cwd_to_tmp / "STATE.json").write_text(json.dumps(initial), encoding="utf-8")
+    mod = _import_tools()
+    result = await mod.handle_tool(
+        "mureo_state_display_set",
+        {
+            "source": "daily-check",
+            "nav_message": "CPA is over target — pause the two worst ad groups",
+            "highlights": [{"tone": "bad", "text": "CPA 12% over target"}],
+            "proposals": [{"title": "Pause two ad groups", "status": "proposed"}],
+            "breakdown": {
+                "campaigns": [
+                    {"name": "Brand Search", "spend": 42000, "state": "worsening"}
+                ]
+            },
+            "stated_values": [{"label": "CVR", "value": 0.021}],
+        },
+    )
+    payload = json.loads(result[0].text)
+    assert payload["display"]["highlights"] == [
+        {"tone": "bad", "text": "CPA 12% over target"}
+    ]
+
+    result2 = await mod.handle_tool("mureo_state_get", {})
+    payload2 = json.loads(result2[0].text)
+    assert payload2["display"]["stated_values"] == [{"label": "CVR", "value": 0.021}]
+
+
+async def test_display_set_refuses_prose_in_a_stated_value(cwd_to_tmp) -> None:
+    """The handler surfaces the guard's refusal as a tool error — the
+    dispatcher's schema pass cannot express "a number or a SHORT string"."""
+    mod = _import_tools()
+    with pytest.raises(ValueError, match="numeric column"):
+        await mod.handle_tool(
+            "mureo_state_display_set",
+            {
+                "source": "daily-check",
+                "stated_values": [
+                    {"label": "CPA", "value": "CPA is 12% over target this month"}
+                ],
+            },
+        )
+
+
+async def test_display_set_with_no_section_clears_the_contract(cwd_to_tmp) -> None:
+    """Nothing is required, and that is how a stale screen is taken down."""
+    mod = _import_tools()
+    await mod.handle_tool(
+        "mureo_state_display_set", {"source": "daily-check", "nav_message": "stale"}
+    )
+    result = await mod.handle_tool("mureo_state_display_set", {})
+    assert "display" not in json.loads(result[0].text)
+
+
+def test_display_set_schema_states_every_bound() -> None:
+    """The schema layer rejects an over-long value BEFORE the handler runs,
+    so the numbers have to be in the schema — and the REASON has to be in the
+    description the model read before calling (#659 / #660)."""
+    from mureo.core.display_contract import (
+        DISPLAY_CONTRACT_RULE,
+        HIGHLIGHT_TEXT_MAX_CHARS,
+        HIGHLIGHT_TONES,
+        HIGHLIGHTS_MAX_ITEMS,
+        NAV_MESSAGE_MAX_CHARS,
+        PROPOSAL_TITLE_MAX_CHARS,
+        STATED_VALUE_LABEL_MAX_CHARS,
+    )
+
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_display_set")
+    props = tool.inputSchema["properties"]
+    assert props["nav_message"]["maxLength"] == NAV_MESSAGE_MAX_CHARS
+    assert props["highlights"]["maxItems"] == HIGHLIGHTS_MAX_ITEMS
+    highlight = props["highlights"]["items"]["properties"]
+    assert highlight["tone"]["enum"] == list(HIGHLIGHT_TONES)
+    assert highlight["text"]["maxLength"] == HIGHLIGHT_TEXT_MAX_CHARS
+    proposal = props["proposals"]["items"]["properties"]
+    assert proposal["title"]["maxLength"] == PROPOSAL_TITLE_MAX_CHARS
+    stated = props["stated_values"]["items"]["properties"]
+    assert stated["label"]["maxLength"] == STATED_VALUE_LABEL_MAX_CHARS
+    # Nothing required: a call that states no section clears the contract.
+    assert tool.inputSchema["required"] == []
+    # …and the REASON rides on the tool description a model reads before it
+    # composes anything, not only in the refusal it gets afterwards.
+    assert DISPLAY_CONTRACT_RULE in tool.description
+
+
+def test_display_set_schema_declares_both_breakdown_tables() -> None:
+    """Both levels, with the same row shape — a second copy is how the two
+    would start disagreeing about what a row is."""
+    from mureo.core.display_contract import BREAKDOWN_STATES
+
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_display_set")
+    breakdown = tool.inputSchema["properties"]["breakdown"]
+    assert set(breakdown["properties"]) == {"campaigns", "adgroups"}
+    for level in ("campaigns", "adgroups"):
+        row = breakdown["properties"][level]["items"]
+        assert row["required"] == ["name"]
+        assert row["properties"]["state"]["enum"] == list(BREAKDOWN_STATES)
+        assert row["properties"]["spend"]["type"] == "number"
+
+
+async def test_action_log_append_stores_the_display_line(cwd_to_tmp) -> None:
+    mod = _import_tools()
+    result = await mod.handle_tool(
+        "mureo_state_action_log_append",
+        {
+            "entry": {
+                "action": "google_ads_budget_update",
+                "platform": "google_ads",
+                "summary": "x" * 400,
+                "display_title": "Raised the Brand budget",
+                "display_summary": "Capped every afternoon; +20% daily.",
+            }
+        },
+    )
+    entry = json.loads(result[0].text)["action_log"][0]
+    assert entry["display_title"] == "Raised the Brand budget"
+    # It ADDS a rendering and replaces nothing.
+    assert entry["summary"] == "x" * 400
+
+
+async def test_action_log_append_stores_an_explicit_reason(cwd_to_tmp) -> None:
+    """#758 phase 2 — a caller that knows its own rationale states it on the
+    entry, and that wins over whatever the dispatcher bound."""
+    mod = _import_tools()
+    result = await mod.handle_tool(
+        "mureo_state_action_log_append",
+        {
+            "entry": {
+                "action": "google_ads_budget_update",
+                "platform": "google_ads",
+                "reason": "CPA held under target for 14 days",
+            }
+        },
+    )
+    entry = json.loads(result[0].text)["action_log"][0]
+    assert entry["reason"] == "CPA held under target for 14 days"
+
+
+def test_action_log_schema_bounds_the_reason() -> None:
+    from mureo.core.actor import ACTION_REASON_MAX_CHARS
+
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_action_log_append")
+    entry = tool.inputSchema["properties"]["entry"]["properties"]
+    assert entry["reason"]["maxLength"] == ACTION_REASON_MAX_CHARS
+
+
+async def test_action_log_append_refuses_an_overlong_display_line(cwd_to_tmp) -> None:
+    mod = _import_tools()
+    with pytest.raises(ValueError, match="display_title"):
+        await mod.handle_tool(
+            "mureo_state_action_log_append",
+            {
+                "entry": {
+                    "action": "x",
+                    "platform": "google_ads",
+                    "display_title": "y" * 200,
+                }
+            },
+        )
+
+
+def test_action_log_schema_bounds_the_display_line() -> None:
+    """The bound fires at the dispatcher, so it has to be in the schema."""
+    from mureo.core.display_contract import (
+        ACTION_LOG_DISPLAY_RULE,
+        ACTION_LOG_DISPLAY_SUMMARY_MAX_CHARS,
+        ACTION_LOG_DISPLAY_TITLE_MAX_CHARS,
+    )
+
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_action_log_append")
+    entry = tool.inputSchema["properties"]["entry"]["properties"]
+    assert entry["display_title"]["maxLength"] == ACTION_LOG_DISPLAY_TITLE_MAX_CHARS
+    assert entry["display_summary"]["maxLength"] == ACTION_LOG_DISPLAY_SUMMARY_MAX_CHARS
+    for field in ("display_title", "display_summary"):
+        assert ACTION_LOG_DISPLAY_RULE in entry[field]["description"]
+
+
+# ---------------------------------------------------------------------------
+# ...and the path a real MCP client takes (#706)
+# ---------------------------------------------------------------------------
+#
+# Every test above calls ``tools_mureo_context.handle_tool`` directly, which
+# SKIPS the dispatcher's ``Draft202012Validator`` pass. So they can pin that
+# the bounds are written in the schema, and cannot pin that the schema
+# refuses anything — the #660-shaped gap: a constraint an agent is told about
+# and that nothing enforces reads exactly like one that works.
+#
+# These go through ``server.handle_call_tool``, the path a real client takes,
+# one case per class of constraint the schema layer owns.
+
+_DISPATCH_REFUSALS = [
+    # (case id, arguments, JSON-pointer-ish location, the constraint's wording)
+    (
+        "nav_message_over_the_bound",
+        {"nav_message": "x" * 81},
+        "nav_message",
+        "too long",
+    ),
+    (
+        "a_fourth_highlight",
+        {"highlights": [{"tone": "good", "text": f"h{i}"} for i in range(4)]},
+        "highlights",
+        "too long",
+    ),
+    (
+        "an_off_vocabulary_tone",
+        {"highlights": [{"tone": "critical", "text": "ok"}]},
+        "highlights/0/tone",
+        "is not one of",
+    ),
+    (
+        "a_third_breakdown_table",
+        {"breakdown": {"keywords": []}},
+        "breakdown",
+        "Additional properties are not allowed",
+    ),
+    (
+        "a_section_the_dashboard_does_not_read",
+        {"funnel": {"spend": 1}},
+        "(root)",
+        "Additional properties are not allowed",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "location", "wording"),
+    [case[1:] for case in _DISPATCH_REFUSALS],
+    ids=[case[0] for case in _DISPATCH_REFUSALS],
+)
+async def test_the_real_dispatch_path_refuses_the_display_contract(
+    cwd_to_tmp, arguments: dict, location: str, wording: str
+) -> None:
+    """What an MCP CLIENT actually observes — the schema fires, not the guard.
+
+    ``handle_call_tool`` schema-validates before any handler runs, so for
+    everything the JSON-Schema layer CAN express (a length, an item count, an
+    enum, a closed property set) mureo's own message is never reached. That
+    is the whole reason the bounds are duplicated into the schema, and it is
+    only true if something exercises this path.
+
+    Which layer refused is asserted, not assumed: the dispatcher's message has
+    its own shape (``Invalid arguments for <tool>: at '<where>'``), and every
+    refusal ``validate_display_contract`` raises ends with
+    ``DISPLAY_CONTRACT_RULE``. A test that only matched the field name would
+    stay green if the schema constraint were deleted and the handler caught it
+    one layer later — which is exactly the regression worth catching, because
+    by then the write has reached the handler.
+    """
+    from mureo.core.display_contract import DISPLAY_CONTRACT_RULE
+    from mureo.mcp import server as server_mod
+
+    with pytest.raises(ValueError) as exc:
+        # ``source`` is supplied here rather than in the table: it is required
+        # alongside any section (#706) and orthogonal to the bound under test,
+        # so a case added later cannot forget it and accidentally assert the
+        # attribution refusal instead of its own.
+        await server_mod.handle_call_tool(
+            "mureo_state_display_set", {"source": "daily-check", **arguments}
+        )
+
+    message = str(exc.value)
+    assert message.startswith(
+        f"Invalid arguments for mureo_state_display_set: at '{location}':"
+    ), f"not a schema-layer refusal: {message}"
+    assert wording in message
+    assert DISPLAY_CONTRACT_RULE not in message, (
+        "the handler ran — the schema constraint is missing, and the write "
+        "reached mureo's own guard instead of being stopped before it"
+    )
+    assert not (cwd_to_tmp / "STATE.json").exists()
+
+
+async def test_the_real_dispatch_path_writes_a_valid_contract(cwd_to_tmp) -> None:
+    """The control the refusals above need.
+
+    Without it they would all pass on a tool the dispatcher cannot route at
+    all — ``Unknown tool`` is a ``ValueError`` too, and a tool registered in
+    its family's ``TOOLS`` but unreachable from ``server`` would fail exactly
+    nowhere else in this suite.
+    """
+    from mureo.mcp import server as server_mod
+
+    await server_mod.handle_call_tool(
+        "mureo_state_display_set",
+        {
+            "source": "daily-check",
+            "nav_message": "Spend is on pace",
+            "highlights": [{"tone": "good", "text": "CPA under target"}],
+            "breakdown": {"campaigns": [{"name": "Brand", "spend": 42000}]},
+        },
+    )
+
+    stored = json.loads((cwd_to_tmp / "STATE.json").read_text(encoding="utf-8"))
+    assert stored["display"]["nav_message"] == "Spend is on pace"
+
+
+async def test_prose_in_a_stated_value_is_the_handler_guard_not_the_schema(
+    cwd_to_tmp,
+) -> None:
+    """The one bound JSON Schema cannot express, stated as such.
+
+    ``value`` is "a raw number, or a string of at most 12 characters" — two
+    types with a length rule on one of them, which no single keyword covers.
+    So this bound alone is owned by ``validate_display_contract``, and it
+    still fires on the real dispatch path. Asserted as the mirror image of
+    the cases above so the division of labour is pinned rather than implied.
+    """
+    from mureo.core.display_contract import DISPLAY_CONTRACT_RULE
+    from mureo.mcp import server as server_mod
+
+    with pytest.raises(ValueError) as exc:
+        await server_mod.handle_call_tool(
+            "mureo_state_display_set",
+            {
+                "source": "daily-check",
+                "stated_values": [
+                    {"label": "CPA", "value": "CPA is 12% over target this month"}
+                ],
+            },
+        )
+
+    message = str(exc.value)
+    assert not message.startswith("Invalid arguments for")
+    assert "numeric column" in message
+    assert DISPLAY_CONTRACT_RULE in message
+    assert not (cwd_to_tmp / "STATE.json").exists()
+
+
+async def test_the_real_dispatch_path_refuses_an_overlong_action_log_line(
+    cwd_to_tmp,
+) -> None:
+    """The action-log display line is a nested property, so its ``maxLength``
+    has to survive into the entry sub-schema to fire at all."""
+    from mureo.core.display_contract import ACTION_LOG_DISPLAY_RULE
+    from mureo.mcp import server as server_mod
+
+    with pytest.raises(ValueError) as exc:
+        await server_mod.handle_call_tool(
+            "mureo_state_action_log_append",
+            {
+                "entry": {
+                    "action": "google_ads_budget_update",
+                    "platform": "google_ads",
+                    "display_title": "y" * 200,
+                }
+            },
+        )
+
+    message = str(exc.value)
+    assert message.startswith(
+        "Invalid arguments for mureo_state_action_log_append: "
+        "at 'entry/display_title':"
+    ), f"not a schema-layer refusal: {message}"
+    assert "too long" in message
+    assert ACTION_LOG_DISPLAY_RULE not in message
+    assert not (cwd_to_tmp / "STATE.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Automatic observation closure (#758 phase 5)
+#
+# A past-due action_log entry whose outcome STATE.json already determines is
+# closed by ``mureo_state_get`` itself. What is pinned here is the handler
+# contract: the two response keys, the opt-out, the policy gate that decides
+# whether the write may happen at all, and that a broken closure never takes
+# the read down with it. The decision rules live in tests/test_auto_evaluation.
+# ---------------------------------------------------------------------------
+
+
+def _due_state(*, observation_due: str = "2026-07-20", fetched_at: str = "2026-07-27"):
+    return {
+        "version": "2",
+        "last_synced_at": "2026-07-27T09:00:00+09:00",
+        "platforms": {
+            "google_ads": {
+                "account_id": "acct-1",
+                "campaigns": [
+                    {
+                        "campaign_id": "camp_1",
+                        "campaign_name": "Brand",
+                        "status": "ENABLED",
+                        "metrics": {
+                            "cpa": 5000,
+                            "conversions": 100,
+                            "period": "LAST_30_DAYS",
+                            "fetched_at": fetched_at,
+                        },
+                    }
+                ],
+            }
+        },
+        "action_log": [
+            {
+                "timestamp": "2026-07-10T10:00:00+09:00",
+                "action": "google_ads_budget_update",
+                "platform": "google_ads",
+                "campaign_id": "camp_1",
+                "metrics_at_action": {"cpa": 10000, "conversions": 50},
+                "observation_due": observation_due,
+            }
+        ],
+    }
+
+
+def _write_due_state(root, **kwargs) -> None:
+    (root / "STATE.json").write_text(json.dumps(_due_state(**kwargs)), encoding="utf-8")
+
+
+async def test_state_get_closes_a_past_due_observation(
+    cwd_to_tmp, frozen_clock
+) -> None:
+    _write_due_state(cwd_to_tmp)
+    mod = _import_tools()
+
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+
+    assert payload["auto_evaluations"] == [
+        {
+            "index": 0,
+            "evaluation_index": 1,
+            "overall": "improved",
+            "summary": "Improved on cpa (primary).",
+        }
+    ]
+    assert payload["auto_evaluation_skipped"] == []
+    # The response carries the appended record, not a stale pre-closure log.
+    appended = payload["action_log"][1]
+    assert appended["action"] == "outcome_evaluated"
+    assert appended["evaluation_of"] == 0
+    assert appended["reason"].startswith("Automatic observation closure (improved)")
+    assert appended["session_id"]
+    stored = json.loads((cwd_to_tmp / "STATE.json").read_text(encoding="utf-8"))
+    assert len(stored["action_log"]) == 2
+
+
+async def test_the_closed_entry_is_gone_from_the_pending_scope(
+    cwd_to_tmp, frozen_clock
+) -> None:
+    _write_due_state(cwd_to_tmp)
+    mod = _import_tools()
+
+    result = await mod.handle_tool("mureo_state_get", {"action_log": "pending"})
+
+    payload = json.loads(result[0].text)
+    assert payload["auto_evaluations"][0]["index"] == 0
+    assert payload["action_log"] == []
+    assert payload["action_log_total"] == 2
+
+
+async def test_both_keys_are_present_when_nothing_is_due(
+    cwd_to_tmp, frozen_clock
+) -> None:
+    _write_due_state(cwd_to_tmp, observation_due="2026-09-30")
+    mod = _import_tools()
+
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+
+    assert payload["auto_evaluations"] == []
+    assert payload["auto_evaluation_skipped"] == []
+
+
+async def test_a_skipped_candidate_is_reported_with_its_reason(
+    cwd_to_tmp, frozen_clock
+) -> None:
+    _write_due_state(cwd_to_tmp, fetched_at="2026-07-15")
+    mod = _import_tools()
+
+    payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+
+    assert payload["auto_evaluations"] == []
+    assert payload["auto_evaluation_skipped"] == [
+        {"index": 0, "reason": "current_metrics_predate_window"}
+    ]
+
+
+async def test_auto_evaluate_false_omits_the_keys_and_writes_nothing(
+    cwd_to_tmp, frozen_clock
+) -> None:
+    _write_due_state(cwd_to_tmp)
+    before = (cwd_to_tmp / "STATE.json").read_bytes()
+    mod = _import_tools()
+
+    result = await mod.handle_tool("mureo_state_get", {"auto_evaluate": False})
+
+    payload = json.loads(result[0].text)
+    assert "auto_evaluations" not in payload
+    assert "auto_evaluation_skipped" not in payload
+    assert (cwd_to_tmp / "STATE.json").read_bytes() == before
+
+
+async def test_a_denying_policy_gate_skips_the_write(cwd_to_tmp, frozen_clock) -> None:
+    """A read-only host must not get a write through the read tool."""
+    from mureo.core.policy import PolicyDecision
+
+    class _ReadOnlyGate:
+        def evaluate(self, tool_name: str, arguments: dict) -> PolicyDecision:
+            if tool_name == "mureo_state_action_log_append":
+                return PolicyDecision(allowed=False, reason="read-only mode")
+            return PolicyDecision(allowed=True)
+
+    fake_ep = MagicMock()
+    fake_ep.name = "read_only_gate"
+    fake_ep.load.return_value = _ReadOnlyGate
+    _write_due_state(cwd_to_tmp)
+    before = (cwd_to_tmp / "STATE.json").read_bytes()
+    mod = _import_tools()
+
+    with patch(
+        "mureo.mcp.server._policy_gate_entry_points",
+        new=lambda: (fake_ep,),
+    ):
+        payload = json.loads((await mod.handle_tool("mureo_state_get", {}))[0].text)
+
+    assert payload["auto_evaluations"] == []
+    assert payload["auto_evaluation_skipped"] == [
+        {"index": 0, "reason": "write_denied: read-only mode"}
+    ]
+    assert (cwd_to_tmp / "STATE.json").read_bytes() == before
+
+
+async def test_a_failing_closure_degrades_to_an_error_field(
+    cwd_to_tmp, frozen_clock, monkeypatch, caplog
+) -> None:
+    from mureo.context import auto_evaluation
+
+    def _boom(**kwargs):
+        raise RuntimeError("scoring is broken")
+
+    monkeypatch.setattr(auto_evaluation, "evaluate_outcome", _boom)
+    _write_due_state(cwd_to_tmp)
+    before = (cwd_to_tmp / "STATE.json").read_bytes()
+    mod = _import_tools()
+
+    with caplog.at_level(logging.WARNING, logger="mureo.mcp._auto_evaluation_hook"):
+        result = await mod.handle_tool("mureo_state_get", {})
+
+    payload = json.loads(result[0].text)
+    assert payload["auto_evaluation_error"] == "RuntimeError: scoring is broken"
+    assert payload["auto_evaluations"] == []
+    # The read itself still answered with the document.
+    assert payload["platforms"]["google_ads"]["campaigns"][0]["campaign_id"] == "camp_1"
+    assert (cwd_to_tmp / "STATE.json").read_bytes() == before
+    # Class name only, no traceback (#865, #603).
+    assert "(RuntimeError)" in caplog.text
+    assert "scoring is broken" not in caplog.text
+
+
+def test_state_get_schema_carries_the_auto_evaluate_switch() -> None:
+    mod = _import_tools()
+    tool = next(t for t in mod.TOOLS if t.name == "mureo_state_get")
+    prop = tool.inputSchema["properties"]["auto_evaluate"]
+    assert prop["type"] == "boolean"
+    assert "default true" in prop["description"]

@@ -13,10 +13,12 @@ check to drift. One definition, imported by name.
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import functools
 import inspect
 import json
 import logging
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,13 +27,34 @@ if TYPE_CHECKING:
 
 from mcp.types import TextContent
 
+# Read through the module (not bound to a name here) so a monkeypatched
+# ``get_runtime_context`` is honoured at call time.
+from mureo.core import runtime_context
 from mureo.core.auth_failure import (
     AUTH_CAUSE_NO_CREDENTIALS,
-    AUTH_ERROR_STATUS,
     auth_failure_payload,
     classify_auth_exception,
-    is_auth_failure_payload,
 )
+
+# The envelope READER lives in ``mureo.core`` so the layers below this one
+# (rollback, the Amazon bridge) can use it without importing the server
+# (#863), and so does the envelope dict ``failure_payload``. Re-exported
+# here, the same objects, next to the ``TextContent`` writer below.
+from mureo.core.tool_failure import API_ERROR_CODE as API_ERROR_CODE
+from mureo.core.tool_failure import API_ERROR_PREFIX as API_ERROR_PREFIX
+from mureo.core.tool_failure import EXCLUSION_REFUSAL_CODE as EXCLUSION_REFUSAL_CODE
+from mureo.core.tool_failure import (
+    EXCLUSION_REFUSAL_PREFIX as EXCLUSION_REFUSAL_PREFIX,
+)
+from mureo.core.tool_failure import FAILURE_STATUSES as FAILURE_STATUSES
+from mureo.core.tool_failure import POLICY_REFUSAL_CODE as POLICY_REFUSAL_CODE
+from mureo.core.tool_failure import POLICY_REFUSAL_PREFIX as POLICY_REFUSAL_PREFIX
+from mureo.core.tool_failure import Failure as Failure
+from mureo.core.tool_failure import exception_text as exception_text
+from mureo.core.tool_failure import failure_of as failure_of
+from mureo.core.tool_failure import failure_payload as failure_payload
+from mureo.core.tool_failure import is_auth_error_result as is_auth_error_result
+from mureo.core.tool_failure import is_error_result as is_error_result
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +91,7 @@ async def _close_clients(bucket: list[Any]) -> None:
             result = close()
             if inspect.isawaitable(result):
                 await result
-        except Exception:  # noqa: BLE001 - cleanup must not mask the handler result
+        except Exception:  # noqa: BLE001 — cleanup must not mask the handler result
             logger.debug("client cleanup failed", exc_info=True)
 
 
@@ -133,11 +156,7 @@ def resolve_workspace_path(
       file inside the workspace that symlinks to ``/etc/passwd``
       resolves to the target and is correctly refused.
     """
-    # Lazy import: ``mureo.core.runtime_context`` pulls in the state layer,
-    # and ``_helpers`` is imported by every handler module at load time.
-    from mureo.core.runtime_context import get_runtime_context
-
-    store = get_runtime_context().state_store
+    store = runtime_context.get_runtime_context().state_store
     workspace = getattr(store, "workspace", Path.cwd()).resolve()
     raw = arguments.get("path")
     if not raw:
@@ -166,6 +185,45 @@ def resolve_workspace_path(
     return resolved
 
 
+def jsonable(value: Any) -> Any:
+    """Recursively convert a result model into JSON-native data.
+
+    Frozen dataclasses become dicts, enums become their ``.value``, and
+    tuples become lists — so the mixed ``tuple[dataclass, ...]`` /
+    nested-tuple shapes the models use serialize deterministically without
+    leaking ``repr`` artifacts.
+    """
+    if isinstance(value, Enum):
+        return value.value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: jsonable(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
+    if isinstance(value, (list, tuple)):
+        return [jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: jsonable(item) for key, item in value.items()}
+    return value
+
+
+def read_kept_as_empty(rendered: dict[str, Any]) -> dict[str, Any]:
+    """Return a rendered STATE.json with a kept non-list section read as empty.
+
+    A hand-written ``action_log`` / ``decisions`` that is not a list is kept
+    in the file and rendered back exactly as found (#882), so a reader that
+    counts or filters the section would fail on it. Here it reads the way an
+    empty section renders: ``action_log`` as ``[]``, ``decisions`` absent.
+    The file is untouched, and recording into it stays refused until it is
+    fixed by hand.
+    """
+    return {
+        key: [] if key == "action_log" and not isinstance(value, list) else value
+        for key, value in rendered.items()
+        if key != "decisions" or isinstance(value, list)
+    }
+
+
 def _json_result(data: Any) -> list[TextContent]:
     """Convert a result to a list of TextContent containing a JSON string."""
     return [TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
@@ -182,6 +240,22 @@ def _auth_error_result(cause: str, detail: str) -> list[TextContent]:
     return _json_result(auth_failure_payload(cause, detail))
 
 
+def _failure_result(
+    code: str, detail: str, /, *, refused: bool = False, **fields: Any
+) -> list[TextContent]:
+    """The one JSON envelope for a handler that returns a failure instead of raising (#862).
+
+    ``status`` is ``"refused"`` when mureo declined before touching the platform
+    and ``"error"`` otherwise; ``code`` is a stable snake_case identifier an
+    agent can branch on, ``detail`` the operator-readable text. ``fields`` ride
+    along beside the envelope (``findings``, ``plan`` ...) and never override it.
+    The dict is :func:`failure_payload`, built in ``mureo.core`` so the layers
+    below this one write the same envelope; this only wraps it.
+    :func:`failure_of` is the reader; keep the two in step.
+    """
+    return _json_result(failure_payload(code, detail, refused=refused, **fields))
+
+
 def _no_creds_result(msg: str) -> list[TextContent]:
     """Return a credentials-not-found error.
 
@@ -192,49 +266,6 @@ def _no_creds_result(msg: str) -> list[TextContent]:
     (#580).
     """
     return _auth_error_result(AUTH_CAUSE_NO_CREDENTIALS, msg)
-
-
-# The single prefix ``api_error_handler`` stamps onto a caught-exception
-# result. Detectors key off this exact string to recognise "the API call
-# failed but was returned as content instead of raised" — kept here, next to
-# the producer, as the one source of truth.
-API_ERROR_PREFIX = "API error:"
-
-
-def is_auth_error_result(result: list[Any] | None) -> bool:
-    """True if ``result`` is the :data:`AUTH_ERROR_STATUS` envelope (#580)."""
-    if not result:
-        return False
-    text = getattr(result[0], "text", "")
-    if not isinstance(text, str) or AUTH_ERROR_STATUS not in text:
-        return False
-    try:
-        return is_auth_failure_payload(json.loads(text))
-    except ValueError:
-        return False
-
-
-def is_error_result(result: list[Any] | None) -> bool:
-    """True if ``result`` is an :func:`api_error_handler` error envelope.
-
-    An ``api_error_handler``-wrapped mutation turns an API-level failure into
-    an ``"API error: ..."`` TextContent instead of raising. Detecting it lets
-    the dispatch paths skip recording an ``action_log`` entry for a mutation
-    that did not actually change platform state. Shared by the native
-    (:mod:`mureo.mcp.native_reversal`) and plugin (:mod:`mureo.mcp.server`)
-    promotion paths so both skip the identical envelope.
-
-    The auth-failure envelope counts too: a mutation refused for a missing
-    or rejected credential never reached the platform either, and recording
-    it would put a change that did not happen into ``action_log`` — with an
-    ``observation_due`` and a reversal plan for it (#580).
-    """
-    if not result:
-        return False
-    text = getattr(result[0], "text", "")
-    if isinstance(text, str) and text.startswith(API_ERROR_PREFIX):
-        return True
-    return is_auth_error_result(result)
 
 
 def api_error_handler(
@@ -253,17 +284,28 @@ def api_error_handler(
         except ValueError:
             # Re-raise errors such as missing required parameters for the caller to handle
             raise
-        except Exception as exc:
-            logger.exception("%s failed", func.__name__)
+        except Exception as exc:  # noqa: BLE001 — becomes the error result
+            # No traceback: it would print the exception's own text and its
+            # ``__cause__`` chain, which for a platform failure carry the
+            # request metadata (#603). The curated text is what the caller
+            # gets back.
+            logger.error(
+                "%s failed (%s): %s",
+                func.__name__,
+                type(exc).__name__,
+                exception_text(exc),
+            )
             # An auth failure is a different outcome, not a worse error: it
             # means this platform produced NO data, so a report built on the
             # platforms that did answer is partial. Flattening it into the
             # same untyped string as a quota error is what let an expired
             # token read as a quiet account (#580).
+            # Curated, never ``str(exc)``: see :func:`exception_text`.
+            detail = exception_text(exc)
             cause = classify_auth_exception(exc)
             if cause is not None:
-                return _auth_error_result(cause, str(exc))
-            return [TextContent(type="text", text=f"{API_ERROR_PREFIX} {exc}")]
+                return _auth_error_result(cause, detail)
+            return [TextContent(type="text", text=f"{API_ERROR_PREFIX} {detail}")]
         finally:
             bucket = _active_clients.get() or []
             _active_clients.reset(token)

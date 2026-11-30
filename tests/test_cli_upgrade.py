@@ -20,11 +20,14 @@ The unit-of-isolation is ``mureo.cli.upgrade_cmd``:
 * If ``python -m pip --version`` exits non-zero with ``No module named
   pip`` on stderr we bootstrap with ``ensurepip`` once and retry; any
   other failure is surfaced verbatim.
+* pip itself is upgraded before the packages (#910); a failed self-upgrade
+  is reported on stderr and the package upgrade still runs.
 * pip's exit code is propagated as the CLI exit code.
 """
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -57,6 +60,14 @@ class _FakeDist:
         return {"Name": self.name}
 
 
+def _is_package_install(cmd: list[str]) -> bool:
+    """True for the package ``pip install``, not the pip self-upgrade (#910).
+
+    Only the package install carries the ``--`` sentinel before its targets.
+    """
+    return "install" in cmd and "--" in cmd
+
+
 def _runner() -> CliRunner:
     return CliRunner()
 
@@ -79,7 +90,9 @@ def fake_distributions(monkeypatch: pytest.MonkeyPatch) -> Any:
     def _distributions() -> list[_FakeDist]:
         return state["dists"]
 
-    monkeypatch.setattr("mureo.cli.upgrade_cmd.metadata.distributions", _distributions)
+    monkeypatch.setattr(
+        "mureo.installed_packages.metadata.distributions", _distributions
+    )
     return _set
 
 
@@ -110,7 +123,9 @@ def test_upgrade_default_upgrades_mureo_self(fake_pip: MagicMock) -> None:
     result = _runner().invoke(_app(), ["upgrade"])
 
     assert result.exit_code == 0, result.stderr
-    install_calls = [c for c in fake_pip.call_args_list if "install" in c.args[0]]
+    install_calls = [
+        c for c in fake_pip.call_args_list if _is_package_install(c.args[0])
+    ]
     assert len(install_calls) == 1
     cmd = install_calls[0].args[0]
     assert cmd[:3] == [sys.executable, "-m", "pip"]
@@ -154,14 +169,14 @@ def test_every_pip_subprocess_forces_utf8_child_stdio(fake_pip: MagicMock) -> No
 
 
 def test_upgrade_named_package_with_version(fake_pip: MagicMock) -> None:
-    result = _runner().invoke(_app(), ["upgrade", "mureo-logly-bridge==1.2.3"])
+    result = _runner().invoke(_app(), ["upgrade", "mureo-acme-bridge==1.2.3"])
 
     assert result.exit_code == 0, result.stderr
     install_cmd = [
-        c.args[0] for c in fake_pip.call_args_list if "install" in c.args[0]
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
     ][0]
-    assert install_cmd[-1] == "mureo-logly-bridge==1.2.3"
-    assert install_cmd[install_cmd.index("--") + 1 :] == ["mureo-logly-bridge==1.2.3"]
+    assert install_cmd[-1] == "mureo-acme-bridge==1.2.3"
+    assert install_cmd[install_cmd.index("--") + 1 :] == ["mureo-acme-bridge==1.2.3"]
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +190,7 @@ def test_upgrade_all_discovers_mureo_and_mureo_prefixed(
     fake_distributions(
         [
             "mureo",
-            "Mureo-Logly-Bridge",  # case + separator variants must normalise
+            "Mureo-Acme-Bridge",  # case + separator variants must normalise
             "mureo_lineyahoo_bridge",
             "mureology",  # squatter — must NOT be picked up
             "mureoextras",  # squatter — must NOT be picked up
@@ -187,12 +202,12 @@ def test_upgrade_all_discovers_mureo_and_mureo_prefixed(
 
     assert result.exit_code == 0, result.stderr
     install_cmd = [
-        c.args[0] for c in fake_pip.call_args_list if "install" in c.args[0]
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
     ][0]
     targets = install_cmd[install_cmd.index("--") + 1 :]
     assert set(targets) == {
         "mureo",
-        "mureo-logly-bridge",
+        "mureo-acme-bridge",
         "mureo-lineyahoo-bridge",
     }
     # mureo itself must always be present and ideally first for readability.
@@ -206,7 +221,9 @@ def test_upgrade_all_invokes_pip_once_for_atomic_resolution(
 
     _runner().invoke(_app(), ["upgrade", "--all"])
 
-    install_calls = [c for c in fake_pip.call_args_list if "install" in c.args[0]]
+    install_calls = [
+        c for c in fake_pip.call_args_list if _is_package_install(c.args[0])
+    ]
     assert (
         len(install_calls) == 1
     ), "pip must be called once so resolver sees the full set"
@@ -293,7 +310,7 @@ def test_upgrade_bootstraps_pip_when_missing(fake_pip: MagicMock) -> None:
     assert len(ensurepip_calls) == 1
     assert ensurepip_calls[0][:3] == [sys.executable, "-m", "ensurepip"]
     # pip install must still run after the bootstrap, with the original target.
-    install_cmds = [c for c in calls if "install" in c and "ensurepip" not in c]
+    install_cmds = [c for c in calls if _is_package_install(c)]
     assert len(install_cmds) == 1
     assert install_cmds[0][-1] == "mureo"
     assert "--upgrade" in install_cmds[0]
@@ -333,7 +350,7 @@ def test_upgrade_propagates_pip_exit_code(fake_pip: MagicMock) -> None:
     def _side_effect(
         cmd: list[str], *_: Any, **__: Any
     ) -> subprocess.CompletedProcess[str]:
-        if "install" in cmd:
+        if _is_package_install(cmd):
             return subprocess.CompletedProcess(
                 cmd, returncode=42, stdout="", stderr="boom"
             )
@@ -344,6 +361,97 @@ def test_upgrade_propagates_pip_exit_code(fake_pip: MagicMock) -> None:
     result = _runner().invoke(_app(), ["upgrade"])
 
     assert result.exit_code == 42
+
+
+# ---------------------------------------------------------------------------
+# pip self-upgrade before the packages (#910)
+# ---------------------------------------------------------------------------
+
+
+_SELF_UPGRADE_CMD = [sys.executable, "-m", "pip", "install", "--upgrade", "pip"]
+
+
+def test_dry_run_prints_pip_self_upgrade_before_install(fake_pip: MagicMock) -> None:
+    result = _runner().invoke(_app(), ["upgrade", "--dry-run"])
+
+    assert result.exit_code == 0, result.stderr
+    assert fake_pip.call_args_list == []
+    lines = result.stdout.splitlines()
+    assert lines == [
+        shlex.join(_SELF_UPGRADE_CMD),
+        shlex.join(
+            [sys.executable, "-m", "pip", "install", "--upgrade", "--", "mureo"]
+        ),
+    ]
+
+
+def test_upgrade_self_upgrades_pip_before_installing_packages(
+    fake_pip: MagicMock,
+) -> None:
+    result = _runner().invoke(_app(), ["upgrade"])
+
+    assert result.exit_code == 0, result.stderr
+    install_cmds = [
+        c.args[0] for c in fake_pip.call_args_list if "install" in c.args[0]
+    ]
+    assert install_cmds == [
+        _SELF_UPGRADE_CMD,
+        [sys.executable, "-m", "pip", "install", "--upgrade", "--", "mureo"],
+    ]
+
+
+def test_failed_pip_self_upgrade_warns_and_still_installs(
+    fake_pip: MagicMock,
+) -> None:
+    def _side_effect(
+        cmd: list[str], *_: Any, **__: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd == _SELF_UPGRADE_CMD:
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="")
+        if _is_package_install(cmd):
+            return subprocess.CompletedProcess(cmd, returncode=3, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    fake_pip.side_effect = _side_effect
+
+    result = _runner().invoke(_app(), ["upgrade"])
+
+    assert (
+        "pip self-upgrade failed with exit code 1; "
+        "continuing with the installed pip." in result.stderr
+    )
+    assert [
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
+    ]
+    # The CLI exit code is the package install's, not the self-upgrade's.
+    assert result.exit_code == 3
+
+
+def test_pip_self_upgrade_oserror_warns_and_still_installs(
+    fake_pip: MagicMock,
+) -> None:
+    def _side_effect(
+        cmd: list[str], *_: Any, **__: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd == _SELF_UPGRADE_CMD:
+            raise OSError("no such executable")
+        if _is_package_install(cmd):
+            return subprocess.CompletedProcess(cmd, returncode=3, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    fake_pip.side_effect = _side_effect
+
+    result = _runner().invoke(_app(), ["upgrade"])
+
+    assert (
+        "pip self-upgrade failed with OSError; "
+        "continuing with the installed pip." in result.stderr
+    )
+    assert [
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
+    ]
+    # The CLI exit code is the package install's.
+    assert result.exit_code == 3
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +483,7 @@ def test_upgrade_all_always_includes_mureo_self(
 
     assert result.exit_code == 0, result.stderr
     install_cmd = [
-        c.args[0] for c in fake_pip.call_args_list if "install" in c.args[0]
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
     ][0]
     targets = install_cmd[install_cmd.index("--") + 1 :]
     assert targets[0] == "mureo"
@@ -391,7 +499,7 @@ def test_upgrade_all_dedups_case_and_separator_variants(
 
     assert result.exit_code == 0, result.stderr
     install_cmd = [
-        c.args[0] for c in fake_pip.call_args_list if "install" in c.args[0]
+        c.args[0] for c in fake_pip.call_args_list if _is_package_install(c.args[0])
     ][0]
     targets = install_cmd[install_cmd.index("--") + 1 :]
     # mureo (belt-and-braces) + exactly one mureo-foo, no duplicates.
@@ -539,7 +647,7 @@ def test_failed_upgrade_skips_post_upgrade_refresh(
     failed upgrade."""
 
     def _fail(cmd: list[str], *_: Any, **__: Any) -> subprocess.CompletedProcess[str]:
-        rc = 1 if "install" in cmd else 0
+        rc = 1 if _is_package_install(cmd) else 0
         return subprocess.CompletedProcess(cmd, returncode=rc, stdout="", stderr="x")
 
     fake_pip.side_effect = _fail
@@ -556,7 +664,7 @@ def test_refresh_deployed_skills_noop_when_no_skills_dir(
 
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     install = MagicMock()
-    monkeypatch.setattr("mureo.cli.setup_cmd.install_skills", install)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd.install_skills", install)
     upgrade_cmd._refresh_deployed_skills()
     install.assert_not_called()
 
@@ -571,7 +679,7 @@ def test_refresh_deployed_skills_recopies_when_dir_exists(
     skills.mkdir(parents=True)
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     install = MagicMock(return_value=(5, skills))
-    monkeypatch.setattr("mureo.cli.setup_cmd.install_skills", install)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd.install_skills", install)
     upgrade_cmd._refresh_deployed_skills()
     install.assert_called_once()
 
@@ -623,16 +731,19 @@ def test_refresh_credential_guard_upgrades_stale_claude_hooks(
 def test_refresh_credential_guard_upgrades_stale_codex_hooks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Tagged hooks in ~/.codex/hooks.json are upgraded too, including the
-    legacy top-level schema migration."""
+    """A pre-#393 ~/.codex/hooks.json (tagged hooks only in the top-level
+    list Codex never loads) gains the current guard in the nested
+    ``hooks.PreToolUse`` list on upgrade; the stranded top-level list is
+    left exactly as it was."""
     import json
 
     from mureo.cli import upgrade_cmd
 
+    stale_top_level = _STALE_GUARD_SETTINGS["hooks"]["PreToolUse"]
     hooks_file = tmp_path / ".codex" / "hooks.json"
     hooks_file.parent.mkdir(parents=True)
     hooks_file.write_text(
-        json.dumps({"PreToolUse": _STALE_GUARD_SETTINGS["hooks"]["PreToolUse"]}),
+        json.dumps({"PreToolUse": stale_top_level}),
         encoding="utf-8",
     )
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
@@ -640,12 +751,46 @@ def test_refresh_credential_guard_upgrades_stale_codex_hooks(
     upgrade_cmd._refresh_credential_guard()
 
     data = json.loads(hooks_file.read_text(encoding="utf-8"))
-    flat = json.dumps(data)
-    assert "sys.exit(1)" not in flat
-    assert "permissionDecision" in flat
-    # Migrated to the nested schema Codex actually loads.
-    assert "PreToolUse" not in data
-    assert data["hooks"]["PreToolUse"]
+    # The stranded top-level list is untouched (inert: Codex never loads it).
+    assert json.dumps(data["PreToolUse"]) == json.dumps(stale_top_level)
+    # The nested list Codex loads now carries the current guard.
+    nested = json.dumps(data["hooks"]["PreToolUse"])
+    assert nested.count("[mureo-credential-guard]") == 2
+    assert "permissionDecision" in nested
+    assert "sys.exit(1)" not in nested
+
+
+def test_refresh_credential_guard_respects_removal_after_stranded_upgrade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Once the nested list exists, a stranded pre-#393 top-level list no
+    longer counts as "installed": after the user removes the guard (nested
+    list emptied), a later upgrade must not reinstall it."""
+    import json
+
+    from mureo.cli import upgrade_cmd
+    from mureo.cli.setup_codex import remove_codex_credential_guard
+
+    stale_top_level = _STALE_GUARD_SETTINGS["hooks"]["PreToolUse"]
+    hooks_file = tmp_path / ".codex" / "hooks.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_text(json.dumps({"PreToolUse": stale_top_level}), "utf-8")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    upgrade_cmd._refresh_credential_guard()
+    data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    assert json.dumps(data["hooks"]["PreToolUse"]).count("[mureo-credential-guard]")
+
+    assert remove_codex_credential_guard() == hooks_file
+    after_remove = hooks_file.read_text(encoding="utf-8")
+    assert json.loads(after_remove)["hooks"]["PreToolUse"] == []
+
+    upgrade_cmd._refresh_credential_guard()
+
+    assert hooks_file.read_text(encoding="utf-8") == after_remove
+    data = json.loads(after_remove)
+    assert data["hooks"]["PreToolUse"] == []
+    assert json.dumps(data["PreToolUse"]) == json.dumps(stale_top_level)
 
 
 def test_refresh_credential_guard_never_force_installs(
@@ -741,7 +886,7 @@ def test_refresh_credential_guard_swallows_errors(
     def _boom() -> None:
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr("mureo.auth_setup.install_credential_guard", _boom)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd.install_credential_guard", _boom)
     # Must not raise.
     upgrade_cmd._refresh_credential_guard()
     assert "Credential-guard refresh skipped" in capsys.readouterr().err
@@ -750,7 +895,7 @@ def test_refresh_credential_guard_swallows_errors(
 def test_post_upgrade_refresh_includes_credential_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The wiring: _post_upgrade_refresh runs skills, guard, and service.
+    """The wiring: _post_upgrade_refresh runs skills, guard, service, report.
 
     Uses ``_REAL_POST_UPGRADE_REFRESH`` (captured at module import) because
     the autouse ``_no_real_post_upgrade`` fixture replaces the module
@@ -759,15 +904,145 @@ def test_post_upgrade_refresh_includes_credential_guard(
     skills = MagicMock()
     guard = MagicMock()
     service = MagicMock()
+    report = MagicMock()
     monkeypatch.setattr("mureo.cli.upgrade_cmd._refresh_deployed_skills", skills)
     monkeypatch.setattr("mureo.cli.upgrade_cmd._refresh_credential_guard", guard)
     monkeypatch.setattr("mureo.cli.upgrade_cmd._restart_managed_service", service)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd._report_skill_freshness", report)
 
     _REAL_POST_UPGRADE_REFRESH()
 
     skills.assert_called_once()
     guard.assert_called_once()
     service.assert_called_once()
+    report.assert_called_once()
+
+
+def _deploy_skills(dest: Path, version: str) -> None:
+    """Write every shipped skill into ``dest`` at ``version`` (#728)."""
+    from mureo.cli.skill_status import _shipped_skill_versions
+
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in _shipped_skill_versions():
+        (dest / name).mkdir(parents=True, exist_ok=True)
+        (dest / name / "SKILL.md").write_text(
+            f"---\nname: x\nmetadata:\n  version: {version}\n---\n",
+            encoding="utf-8",
+        )
+
+
+def test_report_skill_freshness_silent_without_a_skills_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No skills dir → nothing was deployed, so there is nothing to date."""
+    from mureo.cli import upgrade_cmd
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    upgrade_cmd._report_skill_freshness()
+    assert capsys.readouterr().out == ""
+
+
+def test_report_skill_freshness_names_the_stale_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#728 — the deployed copies are only rewritten by an install, so an
+    upgrade must say when they were left behind, and how to fix it."""
+    from mureo.cli import upgrade_cmd
+
+    _deploy_skills(tmp_path / ".claude" / "skills", "0.10.39")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    upgrade_cmd._report_skill_freshness()
+
+    out = capsys.readouterr().out
+    assert "Workflow skills: stale (0.10.39 installed," in out
+    assert "run: mureo setup claude-code --skip-auth" in out
+
+
+def test_report_skill_freshness_reports_the_codex_dir_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``_refresh_deployed_skills`` only rewrites ``~/.claude/skills``, so a
+    Codex install is the one most likely to be carrying old copies."""
+    from mureo.cli import upgrade_cmd
+
+    _deploy_skills(tmp_path / ".codex" / "skills", "0.10.39")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    upgrade_cmd._report_skill_freshness()
+
+    assert "run: mureo setup codex --skip-auth" in capsys.readouterr().out
+
+
+def test_report_skill_freshness_confirms_a_current_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mureo.cli import upgrade_cmd
+    from mureo.cli.skill_status import _shipped_skill_versions
+
+    dest = tmp_path / ".claude" / "skills"
+    dest.mkdir(parents=True)
+    for name, version in _shipped_skill_versions().items():
+        (dest / name).mkdir(parents=True)
+        (dest / name / "SKILL.md").write_text(
+            f"---\nname: x\nmetadata:\n  version: {version}\n---\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    upgrade_cmd._report_skill_freshness()
+
+    assert "Workflow skills: up to date" in capsys.readouterr().out
+
+
+def test_report_skill_freshness_flags_an_incomplete_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A half-deployed set is the same remedy, said with the same line."""
+    import shutil
+
+    from mureo.cli import upgrade_cmd
+    from mureo.cli.skill_status import _shipped_skill_versions
+
+    dest = tmp_path / ".claude" / "skills"
+    _deploy_skills(dest, "0.10.39")
+    shutil.rmtree(dest / sorted(_shipped_skill_versions())[0])
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    upgrade_cmd._report_skill_freshness()
+
+    out = capsys.readouterr().out
+    assert "Workflow skills: incomplete" in out
+    assert "run: mureo setup claude-code --skip-auth" in out
+
+
+def test_report_skill_freshness_never_fails_the_upgrade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Best-effort, like every other post-upgrade step — and, like them, it
+    names the failure on stderr.
+
+    A check that skipped in silence would be read as the "up to date" it did
+    not say: the whole point of the line is that a stale set is invisible
+    without it, so its absence must not look like good news.
+    """
+    from mureo.cli import upgrade_cmd
+
+    _deploy_skills(tmp_path / ".claude" / "skills", "0.10.39")
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    def _boom(_dir: Path) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("mureo.cli.upgrade_cmd.detect_workflow_skills", _boom)
+
+    upgrade_cmd._report_skill_freshness()  # must not raise
+
+    captured = capsys.readouterr()
+    assert (
+        "Workflow skills: could not check claude-code (RuntimeError)." in captured.err
+    )
+    assert captured.out == ""
 
 
 def test_restart_managed_service_noop_when_not_installed(
@@ -777,7 +1052,7 @@ def test_restart_managed_service_noop_when_not_installed(
 
     backend = MagicMock()
     backend.status.return_value = MagicMock(installed=False)
-    monkeypatch.setattr("mureo.cli.service_cmd._resolve_backend", lambda: backend)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd._resolve_backend", lambda: backend)
     upgrade_cmd._restart_managed_service()
     backend.restart.assert_not_called()
 
@@ -790,7 +1065,7 @@ def test_restart_managed_service_restarts_when_installed(
     backend = MagicMock()
     backend.status.return_value = MagicMock(installed=True)
     backend.restart.return_value = MagicMock(ok=True, message="restarted")
-    monkeypatch.setattr("mureo.cli.service_cmd._resolve_backend", lambda: backend)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd._resolve_backend", lambda: backend)
     upgrade_cmd._restart_managed_service()
     backend.restart.assert_called_once()
 
@@ -804,6 +1079,6 @@ def test_restart_managed_service_swallows_unsupported_platform(
     def _boom() -> None:
         raise RuntimeError("unsupported platform")
 
-    monkeypatch.setattr("mureo.cli.service_cmd._resolve_backend", _boom)
+    monkeypatch.setattr("mureo.cli.upgrade_cmd._resolve_backend", _boom)
     # Must not raise.
     upgrade_cmd._restart_managed_service()

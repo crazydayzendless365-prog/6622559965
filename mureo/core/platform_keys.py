@@ -14,10 +14,10 @@ Why the provider is part of the key (#537)
 ------------------------------------------
 #481 keyed on the distribution alone, which assumes a distribution ships
 exactly one platform. It does not have to:
-``mureo-lineyahoo-bridge`` registers ``line_ads``, ``yahoo_ads`` and
-``yahoo_ads_display``. Under the distribution-only key all three
+``mureo-lineyahoo-bridge`` registers ``yahoo_ads`` and
+``yahoo_ads_display``. Under the distribution-only key both
 canonicalise to ``plugin:mureo-lineyahoo-bridge``, so a writer that
-canonicalises correctly files three platforms' spend under one entry —
+canonicalises correctly files two platforms' spend under one entry —
 one platform's numbers recorded as another's — and the key cannot be
 resolved back to which platform it meant.
 
@@ -119,6 +119,16 @@ round-trips — not because both halves are forbidden from containing one.
 See this module's docstring.
 """
 
+ANALYTICS_ENTRY_POINT_GROUP: Final[str] = "mureo.analytics"
+"""The entry-point group analytics modules register under.
+
+Defined here rather than in :mod:`mureo.analytics.registry`, which
+re-exports it (#879): the write-time guard
+(:mod:`mureo.context.platform_guards`) enumerates this group to vouch for
+a plugin platform key, and loading ``mureo.analytics`` loads the built-in
+modules, which load :mod:`mureo.context.state` and so the guard itself.
+"""
+
 BUILTIN_PLATFORM_DISPLAY_NAMES: Final[Mapping[str, str]] = MappingProxyType(
     {
         "google_ads": "Google Ads",
@@ -213,8 +223,8 @@ def plugin_platform_parts(key: str) -> tuple[str, str]:
 
     ``"plugin:mureo-lineyahoo-bridge:yahoo_ads"`` →
     ``("mureo-lineyahoo-bridge", "yahoo_ads")``. The legacy short form
-    yields an empty provider: ``"plugin:mureo-logly-bridge"`` →
-    ``("mureo-logly-bridge", "")``. Any key that is not a plugin platform
+    yields an empty provider: ``"plugin:mureo-acme-bridge"`` →
+    ``("mureo-acme-bridge", "")``. Any key that is not a plugin platform
     key yields ``("", "")``.
 
     The split is on the FIRST separator after the prefix, so a provider
@@ -231,9 +241,9 @@ def plugin_platform_parts(key: str) -> tuple[str, str]:
 def plugin_distribution(key: str) -> str:
     """Return the distribution embedded in a plugin platform ``key``.
 
-    ``"plugin:mureo-logly-bridge"`` and
-    ``"plugin:mureo-logly-bridge:logly_ads_context"`` both yield
-    ``"mureo-logly-bridge"``. Any key that is not a plugin platform key
+    ``"plugin:mureo-acme-bridge"`` and
+    ``"plugin:mureo-acme-bridge:acme_ads_context"`` both yield
+    ``"mureo-acme-bridge"``. Any key that is not a plugin platform key
     (a built-in, a hosted connector, a bare ``"plugin:"``) yields ``""``
     — the caller decides what to do with a key that carries no
     distribution.
@@ -282,6 +292,7 @@ def plugin_platform_key_matches(key: str, distribution: str, provider: str) -> b
 
 
 __all__ = [
+    "ANALYTICS_ENTRY_POINT_GROUP",
     "BUILTIN_PLATFORM_DISPLAY_NAMES",
     "PLUGIN_PLATFORM_PREFIX",
     "PLUGIN_PLATFORM_SEPARATOR",

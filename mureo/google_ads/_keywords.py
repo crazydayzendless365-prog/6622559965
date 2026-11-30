@@ -17,7 +17,7 @@ from mureo.google_ads._enum_names import (
     KEYWORD_PLAN_COMPETITION_LEVEL_MAP,
     map_enum_name,
 )
-from mureo.google_ads.client import _wrap_mutate_error
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
 from mureo.google_ads.mappers import (
     map_keyword,
     map_keyword_quality_info,
@@ -99,7 +99,7 @@ class _KeywordsMixin:
             if len(text) > 80:
                 raise ValueError(
                     f"Keywords must be 80 characters or less: "
-                    f"'{text[:20]}...'（{len(text)} chars)"
+                    f"'{text[:20]}...' ({len(text)} chars)"
                 )
         agc_service = self._get_service("AdGroupCriterionService")
         operations = []
@@ -335,8 +335,9 @@ class _KeywordsMixin:
             ):
                 raise ValueError(
                     "Keyword suggestion requires Basic or Standard access. "
-                    "The current Developer Token has Explorer access and cannot use this feature. "
-                    "Please apply for access level upgrade from the Google Ads API Center."
+                    "This Google Cloud project's Google Ads API access level "
+                    "is Explorer/Test. Apply for a higher access level in "
+                    "Google Cloud Console (APIs & Services → Google Ads API)."
                 ) from exc
             detail = self._extract_error_detail(exc)
             logger.error("Keyword suggestion failed: %s", detail)

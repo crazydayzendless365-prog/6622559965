@@ -392,32 +392,41 @@ class TestStateFileErrorHandling:
 
     @pytest.mark.unit
     def test_parse_state_missing_required_field_campaign_id(self) -> None:
-        """Missing campaign_id raises ValueError."""
+        """Missing campaign_id reads as "" and stays absent on write (#881)."""
         data = {"campaigns": [{"campaign_name": "Test", "status": "ENABLED"}]}
-        with pytest.raises(ValueError, match="campaign_id"):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        assert doc.campaigns[0].campaign_id == ""
+        rendered = json.loads(render_state(doc))
+        assert rendered["campaigns"][0] == data["campaigns"][0]
 
     @pytest.mark.unit
     def test_parse_state_missing_required_field_campaign_name(self) -> None:
-        """Missing campaign_name raises ValueError."""
+        """Missing campaign_name reads as "" and stays absent on write (#881)."""
         data = {"campaigns": [{"campaign_id": "1", "status": "ENABLED"}]}
-        with pytest.raises(ValueError, match="campaign_name"):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        assert doc.campaigns[0].campaign_name == ""
+        rendered = json.loads(render_state(doc))
+        assert rendered["campaigns"][0] == data["campaigns"][0]
 
     @pytest.mark.unit
     def test_parse_state_missing_required_field_status(self) -> None:
-        """Missing status raises ValueError."""
+        """Missing status reads as "" and stays absent on write (#881)."""
         data = {"campaigns": [{"campaign_id": "1", "campaign_name": "Test"}]}
-        with pytest.raises(ValueError, match="status"):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        assert doc.campaigns[0].status == ""
+        rendered = json.loads(render_state(doc))
+        assert rendered["campaigns"][0] == data["campaigns"][0]
 
     @pytest.mark.unit
-    def test_parse_state_strict_false_skips_malformed_campaigns(self) -> None:
-        """``strict=False`` drops nonconforming campaign entries (top-level
-        AND per-platform) instead of raising, and preserves the rest of the
-        document. The read-only Reports view depends on this so a single
-        variant / hand-authored campaign cannot blank a whole STATE.json
-        whose platforms/totals/reports are perfectly readable."""
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_parse_state_keeps_malformed_campaigns_in_both_modes(
+        self, strict: bool
+    ) -> None:
+        """Both modes keep a nonconforming campaign entry (top-level AND
+        per-platform) with its missing required fields as "" (#881), and
+        preserve the rest of the document — so a single variant /
+        hand-authored campaign neither blanks a whole STATE.json in the
+        read-only Reports view nor blocks a write."""
         data = {
             "version": "2",
             "campaigns": [
@@ -425,7 +434,7 @@ class TestStateFileErrorHandling:
                 {"campaign_id": "ok", "campaign_name": "Good", "status": "ENABLED"},
             ],
             "platforms": {
-                "logly_ads_context": {
+                "acme_ads_context": {
                     "account_id": "acct-1",
                     "campaigns": [
                         {"campaign_id": "72804", "name": "E2E", "status": "paused"},
@@ -436,24 +445,36 @@ class TestStateFileErrorHandling:
             },
             "reports": {"daily": {"verdict": "Healthy"}},
         }
-        doc = parse_state(json.dumps(data), strict=False)
+        doc = parse_state(json.dumps(data), strict=strict)
 
-        # The one conforming top-level campaign survives; the variant is gone.
-        assert [c.campaign_id for c in doc.campaigns] == ["ok"]
-        # The platform's nonconforming campaign is dropped, the platform kept.
+        # Both top-level campaigns are read; the variant's fields are "".
+        assert [c.campaign_id for c in doc.campaigns] == ["", "ok"]
+        # The platform's nonconforming campaign is kept, the platform too.
         assert doc.platforms is not None
-        plat = doc.platforms["logly_ads_context"]
-        assert plat.campaigns == ()
+        plat = doc.platforms["acme_ads_context"]
+        assert [(c.campaign_id, c.campaign_name) for c in plat.campaigns] == [
+            ("72804", "")
+        ]
         assert plat.totals == {"spend": 8739.0}
         assert doc.reports == {"daily": {"verdict": "Healthy"}}
 
     @pytest.mark.unit
-    def test_parse_state_strict_true_is_default_and_still_raises(self) -> None:
-        """The default (strict) path is unchanged — the writer contract still
-        hard-fails on a nonconforming campaign."""
-        data = {"campaigns": [{"id": "x", "name": "variant"}]}
-        with pytest.raises(ValueError, match="campaign_id"):
-            parse_state(json.dumps(data))
+    def test_parse_state_keeps_a_top_level_campaigns_it_cannot_hold(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A top-level ``campaigns`` that is not a list of objects has no
+        enclosing entry to be kept in, so both modes keep it on the document
+        (#882) and the writers write it back as found — logging the section,
+        not the content. The read-only view still reads the object entry."""
+        data = {"campaigns": [{"id": "x", "name": "variant"}, "secret-ish note"]}
+        with caplog.at_level("DEBUG"):
+            doc = parse_state(json.dumps(data))
+            tolerant = parse_state(json.dumps(data), strict=False)
+        assert doc.campaigns == ()
+        assert doc.raw == tolerant.raw == {"campaigns": data["campaigns"]}
+        assert json.loads(render_state(doc))["campaigns"] == data["campaigns"]
+        assert "secret-ish" not in caplog.text
+        assert len(tolerant.campaigns) == 1
 
     @pytest.mark.unit
     def test_parse_state_strict_false_tolerates_missing_account_id(self) -> None:
@@ -479,13 +500,17 @@ class TestStateFileErrorHandling:
         assert doc.platforms is not None
         plat = doc.platforms["google_ads"]
         assert plat.account_id == ""  # defaulted, not crashed
-        assert plat.campaigns == ()  # `name`-variant campaign skipped (by design)
+        # The `name`-variant campaign is kept, its campaign_name read as "".
+        assert [c.campaign_name for c in plat.campaigns] == [""]
         assert plat.totals == {"spend": 180206.0}  # platform data still rendered
 
     @pytest.mark.unit
-    def test_parse_state_strict_true_raises_on_missing_account_id(self) -> None:
-        """The writer contract is preserved: a platform missing account_id
-        still raises under strict (the default)."""
+    def test_parse_state_strict_true_reads_missing_account_id_as_unknown(
+        self,
+    ) -> None:
+        """A platform missing account_id no longer blocks every write (#881):
+        the writer reads it as "" (unknown), exactly as the read-only view
+        does, and writes the entry back without inventing the key."""
         data = {
             "version": "2",
             "platforms": {
@@ -495,8 +520,12 @@ class TestStateFileErrorHandling:
                 }
             },
         }
-        with pytest.raises(KeyError, match="account_id"):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        assert doc.platforms is not None
+        assert doc.platforms["google_ads"].account_id == ""
+        assert doc == parse_state(json.dumps(data), strict=False)
+        rendered = json.loads(render_state(doc))
+        assert "account_id" not in rendered["platforms"]["google_ads"]
 
     @pytest.mark.unit
     def test_missing_account_id_logs_at_debug_not_warning(self, caplog) -> None:
@@ -507,7 +536,7 @@ class TestStateFileErrorHandling:
             "version": "2",
             "platforms": {"google_ads": {"campaigns": [], "totals": {"spend": 1.0}}},
         }
-        with caplog.at_level(logging.DEBUG, logger="mureo.context.state_codec"):
+        with caplog.at_level(logging.DEBUG, logger="mureo.context._platform_codec"):
             parse_state(json.dumps(data), strict=False)
         assert any(
             "missing 'account_id'" in r.message and r.levelno == logging.DEBUG
@@ -527,7 +556,9 @@ class TestStateFileErrorHandling:
         it is graceful degradation. Pin DEBUG so the noise never returns."""
         data = {
             "campaigns": [{"id": "x", "name": "variant, no campaign_id/_name"}],
-            "action_log": [{"summary": "legacy, no timestamp/action/platform"}],
+            # Not an object: the one action_log shape the tolerant view still
+            # skips (#859 keeps an entry that is merely missing fields).
+            "action_log": ["legacy, not an object"],
         }
         with caplog.at_level(logging.DEBUG, logger="mureo.context.state_codec"):
             parse_state(json.dumps(data), strict=False)
@@ -538,12 +569,14 @@ class TestStateFileErrorHandling:
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     @pytest.mark.unit
-    def test_parse_state_strict_false_skips_malformed_action_log(self) -> None:
-        """``strict=False`` drops action_log entries missing a required field
-        (timestamp / action / platform) instead of raising, and keeps the rest
-        of the document. The read-only Reports view relies on this — an old /
-        hand-authored entry written before those fields were required (e.g. one
-        with only a `summary`) must not blank a whole STATE.json."""
+    def test_parse_state_strict_false_keeps_action_log_missing_fields(
+        self,
+    ) -> None:
+        """``strict=False`` keeps an action_log entry missing a required field
+        (timestamp / action / platform) IN PLACE, with the missing fields read
+        as ``""`` (#859). Skipping it would shift every later index away from
+        the one the writer view reports, and ``rollback_of`` /
+        ``evaluation_of`` are positional."""
         data = {
             "version": "2",
             "action_log": [
@@ -559,19 +592,25 @@ class TestStateFileErrorHandling:
         }
         doc = parse_state(json.dumps(data), strict=False)
 
-        # The conforming entry survives; the field-less one is dropped.
-        assert [e.action for e in doc.action_log] == ["budget_update"]
+        # Both entries survive, in place; the field-less one reads as empty.
+        assert [e.action for e in doc.action_log] == ["", "budget_update"]
+        assert doc.action_log[0].timestamp == ""
+        assert doc.action_log[0].summary == "old entry, no timestamp/action/platform"
         assert doc.reports == {"daily": {"verdict": "Healthy"}}
 
     @pytest.mark.unit
-    def test_parse_state_strict_true_raises_on_action_log_missing_timestamp(
+    def test_parse_state_strict_true_keeps_action_log_missing_timestamp(
         self,
     ) -> None:
-        """The default (strict) path still hard-fails on an action_log entry
-        missing a required field — the writer contract is unchanged."""
+        """The strict (writer) path keeps an action_log entry missing a
+        required field instead of raising (#859): one hand-authored entry used
+        to block every write of the document. It is written back without the
+        key rather than with an invented one."""
         data = {"action_log": [{"action": "x", "platform": "google_ads"}]}
-        with pytest.raises(KeyError):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        assert doc.action_log[0].timestamp == ""
+        rendered = json.loads(render_state(doc))
+        assert rendered["action_log"] == [{"action": "x", "platform": "google_ads"}]
 
 
 class TestAtomicWrite:
@@ -617,7 +656,9 @@ class TestAtomicWrite:
 
         new_doc = StateDocument(version="1", customer_id="new")
         with (
-            patch("mureo.context.state.os.replace", side_effect=OSError("disk full")),
+            patch(
+                "mureo.context.state_io.os.replace", side_effect=OSError("disk full")
+            ),
             pytest.raises(OSError),
         ):
             write_state_file(fp, new_doc)
@@ -1189,6 +1230,264 @@ class TestAppendActionLog:
         updated = append_action_log(fp, entry)
         assert fp.exists()
         assert len(updated.action_log) == 1
+
+
+class TestActionLogRationaleAndActor:
+    """#758 phase 2: every ``action_log`` write carries WHY and WHO.
+
+    ``append_action_log`` is the one choke point all five recorders funnel
+    through, so stamping here is what makes the rationale and the writing
+    session's identity platform-agnostic — no recorder, tool schema or
+    plugin ABI has to know they exist.
+    """
+
+    @staticmethod
+    def _entry(**overrides: Any) -> ActionLogEntry:
+        fields: dict[str, Any] = {
+            "timestamp": "2026-09-19T09:00:00Z",
+            "action": "budget.update",
+            "platform": "google_ads",
+        }
+        fields.update(overrides)
+        return ActionLogEntry(**fields)
+
+    @pytest.mark.unit
+    def test_session_and_client_are_stamped_when_unset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mureo.core import actor
+
+        monkeypatch.setattr(actor, "_session", "sess-1")
+        monkeypatch.setattr(actor, "_client", "Claude Code/1.4.2")
+        fp = tmp_path / "STATE.json"
+        entry = append_action_log(fp, self._entry()).action_log[0]
+        assert entry.session_id == "sess-1"
+        assert entry.client == "Claude Code/1.4.2"
+
+    @pytest.mark.unit
+    def test_a_library_write_has_no_client(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from mureo.core import actor
+
+        monkeypatch.setattr(actor, "_session", "sess-1")
+        monkeypatch.setattr(actor, "_client", None)
+        entry = append_action_log(tmp_path / "STATE.json", self._entry()).action_log[0]
+        assert entry.client is None
+        assert entry.session_id == "sess-1"
+
+    @pytest.mark.unit
+    def test_an_explicit_identity_is_kept(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An imported or replayed entry names the session that made the
+        change, not the one replaying it."""
+        from mureo.core import actor
+
+        monkeypatch.setattr(actor, "_session", "sess-now")
+        monkeypatch.setattr(actor, "_client", "Claude Code/1.4.2")
+        entry = append_action_log(
+            tmp_path / "STATE.json",
+            self._entry(session_id="sess-then", client="Cursor/0.9"),
+        ).action_log[0]
+        assert entry.session_id == "sess-then"
+        assert entry.client == "Cursor/0.9"
+
+    @pytest.mark.unit
+    def test_reason_is_stamped_from_the_bound_call_rationale(
+        self, tmp_path: Path
+    ) -> None:
+        from mureo.core.actor import bind_call_reason
+
+        fp = tmp_path / "STATE.json"
+        with bind_call_reason("CPA is 3x target for 14 days"):
+            doc = append_action_log(fp, self._entry())
+        assert doc.action_log[0].reason == "CPA is 3x target for 14 days"
+        assert read_state_file(fp).action_log[0].reason == (
+            "CPA is 3x target for 14 days"
+        )
+
+    @pytest.mark.unit
+    def test_an_entry_reason_wins_over_the_bound_one(self, tmp_path: Path) -> None:
+        from mureo.core.actor import bind_call_reason
+
+        with bind_call_reason("the dispatcher's rationale"):
+            doc = append_action_log(
+                tmp_path / "STATE.json", self._entry(reason="the caller's own")
+            )
+        assert doc.action_log[0].reason == "the caller's own"
+
+    @pytest.mark.unit
+    def test_no_reason_anywhere_leaves_the_field_unset(self, tmp_path: Path) -> None:
+        doc = append_action_log(tmp_path / "STATE.json", self._entry())
+        assert doc.action_log[0].reason is None
+
+    @pytest.mark.unit
+    def test_an_over_long_reason_is_refused_and_the_file_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        from mureo.core.actor import ACTION_REASON_MAX_CHARS
+
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        before = fp.read_bytes()
+        with pytest.raises(ValueError, match="reason"):
+            append_action_log(
+                fp, self._entry(reason="x" * (ACTION_REASON_MAX_CHARS + 1))
+            )
+        assert fp.read_bytes() == before
+
+    @pytest.mark.unit
+    def test_an_over_long_bound_reason_is_refused_too(self, tmp_path: Path) -> None:
+        from mureo.core.actor import ACTION_REASON_MAX_CHARS, bind_call_reason
+
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        before = fp.read_bytes()
+        with (
+            bind_call_reason("y" * (ACTION_REASON_MAX_CHARS + 1)),
+            pytest.raises(ValueError, match="reason"),
+        ):
+            append_action_log(fp, self._entry())
+        assert fp.read_bytes() == before
+
+    @pytest.mark.unit
+    def test_the_three_fields_round_trip_through_the_codec(self) -> None:
+        doc = StateDocument(
+            version="2",
+            action_log=(
+                self._entry(
+                    reason="spend outran the plan",
+                    session_id="sess-1",
+                    client="Claude Code/1.4.2",
+                ),
+            ),
+        )
+        reparsed = parse_state(render_state(doc)).action_log[0]
+        assert reparsed.reason == "spend outran the plan"
+        assert reparsed.session_id == "sess-1"
+        assert reparsed.client == "Claude Code/1.4.2"
+
+    @pytest.mark.unit
+    def test_an_old_document_gains_none_of_the_three_keys(self) -> None:
+        """An entry written before #758 phase 2 round-trips byte-identically."""
+        doc = StateDocument(version="2", action_log=(self._entry(),))
+        rendered = json.loads(render_state(doc))["action_log"][0]
+        assert "reason" not in rendered
+        assert "session_id" not in rendered
+        assert "client" not in rendered
+
+    @pytest.mark.unit
+    def test_a_blank_reason_on_the_entry_reads_as_absent(self) -> None:
+        assert self._entry(reason="   ").reason is None
+
+    @pytest.mark.unit
+    def test_an_observed_change_does_not_inherit_the_call_rationale(
+        self, tmp_path: Path
+    ) -> None:
+        """A rationale explains a change mureo MADE.
+
+        An ``origin="external"`` entry is one mureo only read out of a
+        platform's change history. Stamping the importing call's reason on
+        it would file mureo's motive under somebody else's change -- the
+        same confusion #545 refuses for ``reversible_params``.
+        """
+        from mureo.core.actor import bind_call_reason
+
+        with bind_call_reason("polling before the daily check"):
+            doc = append_action_log(
+                tmp_path / "STATE.json",
+                self._entry(origin="external", external_id="google_ads|abc"),
+            )
+        assert doc.action_log[0].reason is None
+
+    @pytest.mark.unit
+    def test_an_observed_change_keeps_an_explicit_reason(self, tmp_path: Path) -> None:
+        """Only the FALLBACK is withheld: a caller stating the external
+        change's own reason is recording a fact, not mureo's motive."""
+        from mureo.core.actor import bind_call_reason
+
+        with bind_call_reason("polling before the daily check"):
+            doc = append_action_log(
+                tmp_path / "STATE.json",
+                self._entry(
+                    origin="external",
+                    external_id="google_ads|abc",
+                    reason="the operator raised the budget in the UI",
+                ),
+            )
+        assert doc.action_log[0].reason == "the operator raised the budget in the UI"
+
+    @pytest.mark.unit
+    def test_an_observed_change_still_names_the_writing_session(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``session_id`` documents the process that WROTE the entry, which
+        is true of an import too."""
+        from mureo.core import actor
+
+        monkeypatch.setattr(actor, "_session", "sess-import")
+        doc = append_action_log(
+            tmp_path / "STATE.json",
+            self._entry(origin="external", external_id="google_ads|abc"),
+        )
+        assert doc.action_log[0].session_id == "sess-import"
+
+    @pytest.mark.unit
+    def test_the_stored_reason_is_scrubbed(self, tmp_path: Path) -> None:
+        """One scrubbing boundary, so STATE.json cannot redact less than
+        JOURNAL.jsonl does."""
+        from mureo.core.actor import bind_call_reason
+
+        with bind_call_reason("retrying after api_key=SHHHTHISISSECRET failed"):
+            doc = append_action_log(tmp_path / "STATE.json", self._entry())
+        assert doc.action_log[0].reason == "retrying after api_key=*** failed"
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("field", ["reason", "session_id", "client"])
+    def test_a_non_string_identity_field_is_refused(self, field: str) -> None:
+        with pytest.raises(ValueError, match=f"{field} must be a string"):
+            self._entry(**{field: 123})
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("field", ["session_id", "client"])
+    def test_a_blank_identity_field_is_refused(self, field: str) -> None:
+        """Unlike ``reason``, a blank here is a broken write rather than
+        "nothing was said" -- matching ``batch_id`` and ``origin``."""
+        with pytest.raises(ValueError, match=f"{field} must be a non-empty string"):
+            self._entry(**{field: "  "})
+
+    @pytest.mark.unit
+    def test_a_document_with_a_non_string_reason_is_kept_opaque(
+        self, tmp_path: Path
+    ) -> None:
+        """A hand-edited STATE.json entry the dataclass refuses no longer
+        blocks the document (#859): the codec keeps it OPAQUE — only its
+        required keys are read — in both modes, and writes it back as found."""
+        fp = tmp_path / "STATE.json"
+        fp.write_text(
+            json.dumps(
+                {
+                    "version": "2",
+                    "action_log": [
+                        {
+                            "timestamp": "2026-09-19T09:00:00Z",
+                            "action": "a",
+                            "platform": "google_ads",
+                            "reason": 123,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        doc = read_state_file(fp)
+        assert len(doc.action_log) == 1
+        assert doc.action_log[0].reason is None
+        assert doc.action_log[0].raw is not None
+        assert doc.action_log[0].raw["reason"] == 123
+        assert read_state_file(fp, strict=False).action_log == doc.action_log
+        assert json.loads(render_state(doc))["action_log"][0]["reason"] == 123
 
 
 class TestSetReport:
@@ -1766,7 +2065,7 @@ class TestSetPlatformMetricsFetchedAt:
     ) -> None:
         """The read side deliberately relays an uninterpretable value rather
         than blanking it — it is the only clue to the writer that produced it
-        (see ``mureo.web.reports._platform_freshness``). Stamping over it here
+        (see ``mureo.web.report_freshness._platform_freshness``). Stamping over it here
         would throw that clue away before it ever reached the document."""
         fp = tmp_path / "STATE.json"
         write_state_file(fp, StateDocument(version="2"))
@@ -1904,6 +2203,136 @@ class TestSetPlatformMetricsFetchedAt:
         )
         assert totals == {"spend": 1.0}
         assert bucket == {"spend": 2.0}
+
+
+class TestSetPlatformMetricsPeriodEnd:
+    """The writer-supplied ``period_end`` (#798).
+
+    The last calendar date a rollup's figures cover, in the ad account's own
+    timezone. Unlike ``fetched_at`` the server does NOT derive it — it has no
+    reliable timezone for the account, and a coverage date silently off by one
+    is worse than no coverage date at all — so it round-trips exactly as the
+    caller wrote it, or is absent.
+    """
+
+    @pytest.mark.unit
+    def test_round_trips_a_supplied_period_end_per_window(self, tmp_path: Path) -> None:
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        doc = set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            totals={"spend": 1.0, "period_end": "2026-09-22"},
+            metrics_period="YESTERDAY",
+            periods={
+                "YESTERDAY": {"spend": 1.0, "period_end": "2026-09-22"},
+                "LAST_30_DAYS": {"spend": 30.0, "period_end": "2026-09-21"},
+            },
+        )
+        ps = doc.platforms["google_ads"]
+        assert ps.totals["period_end"] == "2026-09-22"
+        assert ps.periods["YESTERDAY"]["period_end"] == "2026-09-22"
+        # Each window states its OWN coverage — one is never copied onto
+        # another, which is the mislabelling this field exists to end.
+        assert ps.periods["LAST_30_DAYS"]["period_end"] == "2026-09-21"
+
+    @pytest.mark.unit
+    def test_survives_a_reread_from_disk(self, tmp_path: Path) -> None:
+        """It is stored, not merely returned: the dashboard reads the FILE."""
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            periods={"YESTERDAY": {"spend": 1.0, "period_end": "2026-09-22"}},
+        )
+        reread = read_state_file(fp)
+        assert (
+            reread.platforms["google_ads"].periods["YESTERDAY"]["period_end"]
+            == "2026-09-22"
+        )
+
+    @pytest.mark.unit
+    def test_the_server_never_derives_one(self, tmp_path: Path) -> None:
+        """A caller that says nothing about coverage gets nothing back.
+
+        Deriving "yesterday" from the write time would need the ad account's
+        timezone, which the server does not reliably have — and a date that is
+        silently off by one is worse than no date, because the read side would
+        then trust it. Contrast ``fetched_at``, which the server CAN answer
+        and does.
+        """
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        doc = set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            totals={"spend": 1.0},
+            periods={"YESTERDAY": {"spend": 1.0}},
+        )
+        ps = doc.platforms["google_ads"]
+        assert "period_end" not in ps.totals
+        assert "period_end" not in ps.periods["YESTERDAY"]
+        # …and the write time IS stamped, so the two are not confused.
+        assert ps.periods["YESTERDAY"]["fetched_at"] == doc.last_synced_at
+
+    @pytest.mark.unit
+    def test_a_value_that_is_not_a_date_is_stored_verbatim(
+        self, tmp_path: Path
+    ) -> None:
+        """No validation on the way in, exactly as ``fetched_at`` has none:
+        the read side treats an uninterpretable value as unknown and relays
+        it, because it is the only clue to the writer that produced it."""
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        doc = set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            periods={"YESTERDAY": {"spend": 1.0, "period_end": "yesterday"}},
+        )
+        assert (
+            doc.platforms["google_ads"].periods["YESTERDAY"]["period_end"]
+            == "yesterday"
+        )
+
+    @pytest.mark.unit
+    def test_a_window_a_prior_run_wrote_is_not_disturbed(self, tmp_path: Path) -> None:
+        """The merge-per-window semantics still hold with coverage on board:
+        a later run writing only YESTERDAY leaves the LAST_30_DAYS bucket —
+        figures, write time AND coverage — exactly as it found it."""
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        first = set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            periods={"LAST_30_DAYS": {"spend": 30.0, "period_end": "2026-09-20"}},
+        )
+        kept = dict(first.platforms["google_ads"].periods["LAST_30_DAYS"])
+
+        second = set_platform_metrics(
+            fp,
+            "google_ads",
+            "act_123",
+            periods={"YESTERDAY": {"spend": 1.0, "period_end": "2026-09-22"}},
+        )
+        periods = second.platforms["google_ads"].periods
+        assert periods["LAST_30_DAYS"] == kept
+        assert periods["YESTERDAY"]["period_end"] == "2026-09-22"
+
+    @pytest.mark.unit
+    def test_does_not_mutate_the_callers_bucket(self, tmp_path: Path) -> None:
+        """The stamp is a copy, so the caller's dict keeps exactly the keys it
+        had — including the coverage date it supplied."""
+        fp = tmp_path / "STATE.json"
+        write_state_file(fp, StateDocument(version="2"))
+        bucket = {"spend": 1.0, "period_end": "2026-09-22"}
+        set_platform_metrics(fp, "google_ads", "act_123", periods={"YESTERDAY": bucket})
+        assert bucket == {"spend": 1.0, "period_end": "2026-09-22"}
 
 
 class TestMutatorsPreserveReports:
@@ -2133,6 +2562,16 @@ class TestConversionActionTypesOverride:
         assert load_conversion_action_types("act_1", path=p) is None
         assert load_conversion_action_types("act_2", path=p) is None
 
+    def test_a_placeholder_account_id_never_matches(self, tmp_path: Path) -> None:
+        """#793 — an override keyed on a placeholder names no account, so it
+        must not be handed to a caller that asks with the same placeholder."""
+        from mureo.context.state import load_conversion_action_types
+
+        p = self._state_with_override(tmp_path, account_id="unknown")
+        assert load_conversion_action_types("unknown", path=p) is None
+        assert load_conversion_action_types("act_unknown", path=p) is None
+        assert load_conversion_action_types("act_1", path=p) is None
+
     def test_missing_stored_account_id_never_matches(self, tmp_path: Path) -> None:
         """#536 — the tolerant read path synthesizes ``""`` for a missing
         ``account_id``, which must be "unknown", never a join key."""
@@ -2196,11 +2635,11 @@ class TestDuplicateAccountEntryGuard:
         path = self._seed(tmp_path, "meta_ads", "act_1")
         with pytest.raises(ValueError) as exc:
             set_platform_metrics(
-                path, "plugin:mureo-logly-bridge", "act_1", totals={"spend": 2.0}
+                path, "plugin:mureo-acme-bridge", "act_1", totals={"spend": 2.0}
             )
         message = str(exc.value)
         # Names BOTH keys and the account so the operator can repair it.
-        assert "plugin:mureo-logly-bridge" in message
+        assert "plugin:mureo-acme-bridge" in message
         assert "meta_ads" in message
         assert "act_1" in message
         # Fail-before-write: no second entry landed.
@@ -2222,12 +2661,12 @@ class TestDuplicateAccountEntryGuard:
             path,
             StateDocument(
                 version="2",
-                platforms={"mureo-logly-bridge": PlatformState(account_id="act_1")},
+                platforms={"mureo-acme-bridge": PlatformState(account_id="act_1")},
             ),
         )
-        with pytest.raises(ValueError, match="mureo-logly-bridge"):
+        with pytest.raises(ValueError, match="mureo-acme-bridge"):
             set_platform_metrics(
-                path, "plugin:mureo-logly-bridge", "act_1", totals={"spend": 2.0}
+                path, "plugin:mureo-acme-bridge", "act_1", totals={"spend": 2.0}
             )
 
     def test_act_prefix_variants_are_the_same_account(self, tmp_path: Path) -> None:
@@ -2246,7 +2685,7 @@ class TestDuplicateAccountEntryGuard:
                     "version": "2",
                     "platforms": {
                         "meta_ads": {"account_id": "act_1", "campaigns": []},
-                        "plugin:mureo-logly-bridge": {
+                        "plugin:mureo-acme-bridge": {
                             "account_id": "act_1",
                             "campaigns": [],
                         },
@@ -2258,11 +2697,11 @@ class TestDuplicateAccountEntryGuard:
         doc = set_platform_metrics(path, "meta_ads", "act_1", totals={"spend": 9.0})
         assert doc.platforms["meta_ads"].totals["spend"] == 9.0
         doc = set_platform_metrics(
-            path, "plugin:mureo-logly-bridge", "act_1", totals={"spend": 8.0}
+            path, "plugin:mureo-acme-bridge", "act_1", totals={"spend": 8.0}
         )
-        assert doc.platforms["plugin:mureo-logly-bridge"].totals["spend"] == 8.0
+        assert doc.platforms["plugin:mureo-acme-bridge"].totals["spend"] == 8.0
         # Neither entry was deleted or merged — repair is the operator's call.
-        assert set(doc.platforms) == {"meta_ads", "plugin:mureo-logly-bridge"}
+        assert set(doc.platforms) == {"meta_ads", "plugin:mureo-acme-bridge"}
 
     def test_different_accounts_under_different_keys_are_fine(
         self, tmp_path: Path
@@ -2300,6 +2739,26 @@ class TestDuplicateAccountEntryGuard:
         doc = set_platform_metrics(path, "meta_ads", "", totals={"spend": 1.0})
         assert set(doc.platforms) == {"legacy", "meta_ads"}
 
+    def test_a_placeholder_account_id_never_joins(self, tmp_path: Path) -> None:
+        """#793 — ``"unknown"`` is a placeholder, not an ad account.
+
+        A second platform recording the same placeholder is not a second key
+        for one account, so the create-time guard must not refuse it.
+        """
+        path = self._seed(tmp_path, "google_ads", "unknown")
+        doc = set_platform_metrics(path, "meta_ads", "unknown", totals={"spend": 2.0})
+        assert set(doc.platforms) == {"google_ads", "meta_ads"}
+
+    def test_a_real_id_is_still_refused_beside_a_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        path = self._seed(tmp_path, "google_ads", "unknown")
+        set_platform_metrics(path, "meta_ads", "act_1", totals={"spend": 2.0})
+        with pytest.raises(ValueError, match="already stored under"):
+            set_platform_metrics(
+                path, "plugin:mureo-acme-bridge", "1", totals={"spend": 3.0}
+            )
+
     def test_upsert_campaign_shares_the_guard(self, tmp_path: Path) -> None:
         """Same key-only get-then-overwrite shape, same ingress."""
         path = self._seed(tmp_path, "meta_ads", "act_1")
@@ -2307,7 +2766,7 @@ class TestDuplicateAccountEntryGuard:
             upsert_campaign(
                 path,
                 CampaignSnapshot(campaign_id="c1", campaign_name="C1", status="ACTIVE"),
-                platform="plugin:mureo-logly-bridge",
+                platform="plugin:mureo-acme-bridge",
                 account_id="act_1",
             )
         assert set(read_state_file(path).platforms) == {"meta_ads"}
@@ -2318,7 +2777,7 @@ class TestDuplicateAccountEntryGuard:
         path = self._seed(tmp_path, "meta_ads", "act_1")
         with pytest.raises(ValueError, match="meta_ads"):
             set_conversion_action_types(
-                path, "plugin:mureo-logly-bridge", "act_1", ["lead"]
+                path, "plugin:mureo-acme-bridge", "act_1", ["lead"]
             )
         assert set(read_state_file(path).platforms) == {"meta_ads"}
 
@@ -2328,7 +2787,7 @@ class TestDuplicateAccountEntryGuard:
         while naming no provider (``"plugin:<dist>:"``, #537), are not
         usable keys."""
         path = tmp_path / "STATE.json"
-        for bad in ("", "   ", "plugin:", "plugin:mureo-logly-bridge:"):
+        for bad in ("", "   ", "plugin:", "plugin:mureo-acme-bridge:"):
             with pytest.raises(ValueError, match="platform"):
                 set_platform_metrics(path, bad, "act_1", totals={"spend": 1.0})
         assert not path.exists()
@@ -2337,9 +2796,9 @@ class TestDuplicateAccountEntryGuard:
         """The write path never rewrites the key the operator passed."""
         path = tmp_path / "STATE.json"
         doc = set_platform_metrics(
-            path, "plugin:mureo-logly-bridge", "act_1", totals={"spend": 1.0}
+            path, "plugin:mureo-acme-bridge", "act_1", totals={"spend": 1.0}
         )
-        assert set(doc.platforms) == {"plugin:mureo-logly-bridge"}
+        assert set(doc.platforms) == {"plugin:mureo-acme-bridge"}
 
     def test_the_per_provider_key_is_accepted_and_written_verbatim(
         self, tmp_path: Path
@@ -2380,12 +2839,12 @@ class TestDuplicateAccountEntryGuard:
         """
         path = tmp_path / "STATE.json"
         set_platform_metrics(
-            path, "plugin:mureo-logly-bridge", "act_1", totals={"spend": 1.0}
+            path, "plugin:mureo-acme-bridge", "act_1", totals={"spend": 1.0}
         )
-        with pytest.raises(ValueError, match="plugin:mureo-logly-bridge"):
+        with pytest.raises(ValueError, match="plugin:mureo-acme-bridge"):
             set_platform_metrics(
                 path,
-                "plugin:mureo-logly-bridge:logly_ads_context",
+                "plugin:mureo-acme-bridge:acme_ads_context",
                 "act_1",
                 totals={"spend": 1.0},
             )
@@ -2468,6 +2927,37 @@ class TestDuplicateAccountEntryGuard:
         (group,) = duplicate_account_entries(doc.platforms)
         assert group.platform_keys == ("google_ads", "legacy")
 
+    def test_stamping_an_id_onto_a_placeholder_entry_is_the_same_repair_path(
+        self, tmp_path: Path
+    ) -> None:
+        """#793 — a stored placeholder is an unknown entry, so branch (3).
+
+        Before the fold, ``"unknown"`` was read as an id, so writing ``"5"``
+        onto it while ``meta_ads`` held ``act_5`` was refused as a re-point.
+        It now takes the idless-entry path above: the entry claimed no
+        account, stamping one on cannot create a real-world duplicate, and
+        allowing it is what makes an existing one visible to the join.
+        """
+        path = tmp_path / "STATE.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "version": "2",
+                    "platforms": {
+                        "google_ads": {"account_id": "unknown"},
+                        "meta_ads": {"account_id": "act_5"},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        doc = set_platform_metrics(path, "google_ads", "5", totals={"spend": 1.0})
+        assert doc.platforms["google_ads"].account_id == "5"
+        from mureo.context.platform_accounts import duplicate_account_entries
+
+        (group,) = duplicate_account_entries(doc.platforms)
+        assert group.platform_keys == ("google_ads", "meta_ads")
+
     def test_upsert_campaign_rejects_a_repoint(self, tmp_path: Path) -> None:
         path = tmp_path / "STATE.json"
         set_platform_metrics(path, "google_ads", "act_2", totals={"spend": 1.0})
@@ -2545,8 +3035,8 @@ class TestDuplicateAccountEntryGuard:
 def _pin_installed_platforms(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
     """Pin which plugin platforms the environment reports as installed.
 
-    Every test below pins this. The developer machine that reported #609 has
-    real bridges installed (``logly_ads_context``, ``yahoo_ads``, …), so a test
+    Every test below pins this. A developer machine may have real bridges
+    installed (``acme_ads_context``, ``yahoo_ads``, …), so a test
     that leaned on the ambient environment would pass for a reason it did not
     assert — and would flip on a machine with no plugins.
     """
@@ -2558,9 +3048,9 @@ def _pin_installed_platforms(monkeypatch: pytest.MonkeyPatch, *names: str) -> No
 class TestUnknownPlatformKeyGuard:
     """#609 — an agent can no longer invent a platform key mureo then stores.
 
-    The observed failure: an agent wrote LOGLY snapshots under ``logly_ads``
-    while the bridge's provider is ``logly_ads_context``. Both keys carried the
-    same ad account, so the reporting view summed them.
+    The failure this stops: an agent writes ACME snapshots under ``acme_ads``
+    while the bridge's provider is ``acme_ads_context``. Both keys carry the
+    same ad account, so the reporting view sums them.
 
     Refusing is create-only, exactly like every other key check here: a
     document that ALREADY carries a bad key has to stay writable or the
@@ -2572,15 +3062,15 @@ class TestUnknownPlatformKeyGuard:
     ) -> None:
         """And the message names the key plus what WOULD have been accepted,
         so the agent's next attempt is correct rather than a second guess."""
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
         with pytest.raises(ValueError) as exc:
-            set_platform_metrics(path, "logly_ads", "act_1", totals={"spend": 1.0})
+            set_platform_metrics(path, "acme_ads", "act_1", totals={"spend": 1.0})
         message = str(exc.value)
-        assert "logly_ads" in message
+        assert "acme_ads" in message
         # The three accepted vocabularies are all named.
         assert "google_ads" in message  # a built-in
-        assert "logly_ads_context" in message  # an installed provider
+        assert "acme_ads_context" in message  # an installed provider
         assert "plugin:" in message  # the canonical plugin key form
         # Fail-before-write: nothing landed.
         assert not path.exists()
@@ -2588,26 +3078,26 @@ class TestUnknownPlatformKeyGuard:
     def test_an_installed_providers_name_is_accepted(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
         doc = set_platform_metrics(
-            path, "logly_ads_context", "act_1", totals={"spend": 1.0}
+            path, "acme_ads_context", "act_1", totals={"spend": 1.0}
         )
-        assert set(doc.platforms) == {"logly_ads_context"}
+        assert set(doc.platforms) == {"acme_ads_context"}
 
-    def test_the_logly_incident(
+    def test_the_acme_incident(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The reported case, pinned end to end: the invented key is refused,
+        """The invented-key case, pinned end to end: the invented key is refused,
         the real provider name is accepted, and one account keeps one key."""
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
-        with pytest.raises(ValueError, match="logly_ads"):
-            set_platform_metrics(path, "logly_ads", "act_1", totals={"spend": 1.0})
+        with pytest.raises(ValueError, match="acme_ads"):
+            set_platform_metrics(path, "acme_ads", "act_1", totals={"spend": 1.0})
         doc = set_platform_metrics(
-            path, "logly_ads_context", "act_1", totals={"spend": 1.0}
+            path, "acme_ads_context", "act_1", totals={"spend": 1.0}
         )
-        assert set(doc.platforms) == {"logly_ads_context"}
+        assert set(doc.platforms) == {"acme_ads_context"}
 
     def test_a_builtin_is_accepted_with_no_plugin_installed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2631,9 +3121,9 @@ class TestUnknownPlatformKeyGuard:
         name that IS installed on the reporting machine is refused."""
         _pin_installed_platforms(monkeypatch)
         path = tmp_path / "STATE.json"
-        with pytest.raises(ValueError, match="logly_ads_context"):
+        with pytest.raises(ValueError, match="acme_ads_context"):
             set_platform_metrics(
-                path, "logly_ads_context", "act_1", totals={"spend": 1.0}
+                path, "acme_ads_context", "act_1", totals={"spend": 1.0}
             )
 
     def test_a_canonical_plugin_key_is_accepted_when_nothing_is_installed(
@@ -2646,57 +3136,57 @@ class TestUnknownPlatformKeyGuard:
         path = tmp_path / "STATE.json"
         doc = set_platform_metrics(
             path,
-            "plugin:mureo-logly-bridge:logly_ads_context",
+            "plugin:mureo-acme-bridge:acme_ads_context",
             "act_1",
             totals={"spend": 1.0},
         )
-        assert set(doc.platforms) == {"plugin:mureo-logly-bridge:logly_ads_context"}
+        assert set(doc.platforms) == {"plugin:mureo-acme-bridge:acme_ads_context"}
 
     def test_uninstalling_a_provider_does_not_strand_its_entries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Create-only means an existing entry keeps taking writes after its
         bridge is uninstalled — otherwise `pip uninstall` freezes the state."""
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
-        set_platform_metrics(path, "logly_ads_context", "act_1", totals={"spend": 1.0})
+        set_platform_metrics(path, "acme_ads_context", "act_1", totals={"spend": 1.0})
         _pin_installed_platforms(monkeypatch)
         doc = set_platform_metrics(
-            path, "logly_ads_context", "act_1", totals={"spend": 2.0}
+            path, "acme_ads_context", "act_1", totals={"spend": 2.0}
         )
-        assert doc.platforms["logly_ads_context"].totals["spend"] == 2.0
+        assert doc.platforms["acme_ads_context"].totals["spend"] == 2.0
 
     def test_an_existing_unknown_key_stays_writable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The repair path: the operator holding the bad key must be able to
         keep syncing it (and to re-point it) while they decide what to do."""
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
         path.write_text(
             json.dumps(
-                {"version": "2", "platforms": {"logly_ads": {"account_id": "act_1"}}}
+                {"version": "2", "platforms": {"acme_ads": {"account_id": "act_1"}}}
             ),
             encoding="utf-8",
         )
-        doc = set_platform_metrics(path, "logly_ads", "act_1", totals={"spend": 1.0})
-        assert doc.platforms["logly_ads"].totals["spend"] == 1.0
+        doc = set_platform_metrics(path, "acme_ads", "act_1", totals={"spend": 1.0})
+        assert doc.platforms["acme_ads"].totals["spend"] == 1.0
 
     def test_a_whole_document_write_carrying_an_unknown_key_still_lands(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Detection, not enforcement, on the whole-document funnel — a
         restore / import / digest sync must never be blocked by this check."""
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
         write_state_file(
             path,
             StateDocument(
                 version="2",
-                platforms={"logly_ads": PlatformState(account_id="act_1")},
+                platforms={"acme_ads": PlatformState(account_id="act_1")},
             ),
         )
-        assert set(read_state_file(path).platforms) == {"logly_ads"}
+        assert set(read_state_file(path).platforms) == {"acme_ads"}
 
     def test_an_unreadable_plugin_environment_fails_open(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -2714,21 +3204,21 @@ class TestUnknownPlatformKeyGuard:
             caplog.at_level(logging.WARNING, logger="mureo.context.platform_guards"),
         ):
             doc = set_platform_metrics(
-                path, "logly_ads_context", "act_1", totals={"spend": 1.0}
+                path, "acme_ads_context", "act_1", totals={"spend": 1.0}
             )
-        assert set(doc.platforms) == {"logly_ads_context"}
+        assert set(doc.platforms) == {"acme_ads_context"}
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
     def test_upsert_campaign_shares_the_guard(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
-        with pytest.raises(ValueError, match="logly_ads"):
+        with pytest.raises(ValueError, match="acme_ads"):
             upsert_campaign(
                 path,
                 CampaignSnapshot(campaign_id="c1", campaign_name="C1", status="ACTIVE"),
-                platform="logly_ads",
+                platform="acme_ads",
                 account_id="act_1",
             )
         assert not path.exists()
@@ -2738,10 +3228,10 @@ class TestUnknownPlatformKeyGuard:
     ) -> None:
         from mureo.context.state import set_conversion_action_types
 
-        _pin_installed_platforms(monkeypatch, "logly_ads_context")
+        _pin_installed_platforms(monkeypatch, "acme_ads_context")
         path = tmp_path / "STATE.json"
-        with pytest.raises(ValueError, match="logly_ads"):
-            set_conversion_action_types(path, "logly_ads", "act_1", ["lead"])
+        with pytest.raises(ValueError, match="acme_ads"):
+            set_conversion_action_types(path, "acme_ads", "act_1", ["lead"])
         assert not path.exists()
 
 
@@ -2767,7 +3257,7 @@ class TestWholeDocumentDuplicateWarning:
             version="2",
             platforms={
                 "meta_ads": PlatformState(account_id="act_1"),
-                "plugin:mureo-logly-bridge": PlatformState(account_id="1"),
+                "plugin:mureo-acme-bridge": PlatformState(account_id="1"),
             },
         )
 
@@ -2783,7 +3273,7 @@ class TestWholeDocumentDuplicateWarning:
         (record,) = [r for r in caplog.records if r.levelno == logging.WARNING]
         message = record.getMessage()
         assert "meta_ads" in message
-        assert "plugin:mureo-logly-bridge" in message
+        assert "plugin:mureo-acme-bridge" in message
         assert "act_1" in message
 
     def test_the_write_still_happens(self, tmp_path: Path) -> None:
@@ -2792,7 +3282,7 @@ class TestWholeDocumentDuplicateWarning:
         write_state_file(path, self._duplicated_doc())
         assert set(read_state_file(path).platforms) == {
             "meta_ads",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
         }
 
     def test_warns_once_per_process_per_group(
@@ -2874,7 +3364,7 @@ class TestWholeDocumentDuplicateWarning:
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         """The observed producer writes a whole document through the store."""
-        from mureo.core.state_store import FilesystemStateStore
+        from mureo.context.state_store import FilesystemStateStore
 
         store = FilesystemStateStore(workspace=tmp_path)
         with caplog.at_level(logging.WARNING, logger="mureo.context.platform_guards"):
@@ -2882,7 +3372,7 @@ class TestWholeDocumentDuplicateWarning:
         assert [r for r in caplog.records if r.levelno == logging.WARNING]
         assert set(store.read_state().platforms) == {
             "meta_ads",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
         }
 
 
@@ -3009,7 +3499,9 @@ class TestAdState:
         assert rendered == legacy
 
     @pytest.mark.unit
-    def test_parse_ads_requires_ad_id(self) -> None:
+    def test_parse_ads_reads_a_missing_ad_id_as_empty(self) -> None:
+        """An ad without ``ad_id`` no longer blocks a write (#881): it reads
+        as "" — matching no fetched ad — and is written back as found."""
         data = {
             "version": "2",
             "campaigns": [
@@ -3021,13 +3513,17 @@ class TestAdState:
                 }
             ],
         }
-        with pytest.raises(ValueError, match="ad_id"):
-            parse_state(json.dumps(data))
+        doc = parse_state(json.dumps(data))
+        ads = doc.campaigns[0].ads
+        assert ads is not None
+        assert ads[0].ad_id == ""
+        rendered = json.loads(render_state(doc))
+        assert rendered["campaigns"][0]["ads"] == [{"name": "no id"}]
 
     @pytest.mark.unit
-    def test_parse_ads_tolerant_mode_skips_malformed_entry(self) -> None:
+    def test_parse_ads_tolerant_mode_keeps_malformed_entry(self) -> None:
         """The read-only Reports view must not blank a whole document over a
-        single hand-authored ad entry."""
+        single hand-authored ad entry, and builds it as the writer does."""
         data = {
             "version": "2",
             "campaigns": [
@@ -3042,7 +3538,8 @@ class TestAdState:
         doc = parse_state(json.dumps(data), strict=False)
         ads = doc.campaigns[0].ads
         assert ads is not None
-        assert [a.ad_id for a in ads] == ["ad_ok"]
+        assert [a.ad_id for a in ads] == ["", "ad_ok"]
+        assert doc == parse_state(json.dumps(data), strict=True)
 
     @pytest.mark.unit
     def test_action_log_entry_carries_ad_id(self) -> None:

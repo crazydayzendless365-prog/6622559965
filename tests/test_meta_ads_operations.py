@@ -14,9 +14,10 @@ import pytest
 
 from mureo.meta_ads._ad_sets import AdSetsMixin
 from mureo.meta_ads._ads import AdsMixin
-from mureo.meta_ads._analysis import AnalysisMixin, _extract_cv, _safe_float
+from mureo.meta_ads._analysis import AnalysisMixin, _extract_cv
 from mureo.meta_ads._audiences import AudiencesMixin
 from mureo.meta_ads._campaigns import CampaignsMixin
+from mureo.meta_ads._conversion_count import _safe_float
 from mureo.meta_ads._creatives import CreativesMixin
 from mureo.meta_ads._insights import InsightsMixin
 from mureo.meta_ads._pixels import PixelsMixin
@@ -454,7 +455,7 @@ class TestClientListPages:
             if path == "/biz1/owned_pages":
                 return {
                     "data": [
-                        # Same id as p1 — the overlap the reviewer flagged.
+                        # Same id as p1 — the overlap under test.
                         {"id": "p1", "name": "Shared Page", "category": "Business"},
                         {"id": "p3", "name": "Business Only"},
                     ]
@@ -1048,15 +1049,23 @@ class TestAudiencesMixin:
         assert spec["origin_audience_id"] == "source1"
         assert spec["ratio"] == 0.05
         assert spec["country"] == "JP"
+        assert "location_spec" not in spec
 
     @pytest.mark.asyncio
     async def test_create_lookalike_audience_multi_country(self, client) -> None:
+        """Several countries travel as ``location_spec``, never as ``country``.
+
+        ``lookalike_spec.country`` is a single ISO code. Meta began enforcing
+        the subfield types in v24.0 (all versions since 2026-01-06), so a list
+        there is now rejected instead of quietly ignored (#770).
+        """
         await client.create_lookalike_audience(
             "Lookalike2", "source1", ["JP", "US"], 0.10, starting_ratio=0.02
         )
         data = client._post.call_args[0][1]
         spec = json.loads(data["lookalike_spec"])
-        assert spec["country"] == ["JP", "US"]
+        assert "country" not in spec
+        assert spec["location_spec"] == {"geo_locations": {"countries": ["JP", "US"]}}
         assert spec["starting_ratio"] == 0.02
 
 

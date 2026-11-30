@@ -3,8 +3,8 @@
 This module defines the runtime-checkable :class:`BaseProvider` Protocol
 that every mureo provider plugin (built-in ``google_ads``, ``meta_ads``,
 and third-party plugins discovered via entry points) must satisfy. It is
-the second foundational layer of the provider abstraction (Issue #89,
-P1-02), built on top of :mod:`mureo.core.providers.capabilities`.
+the second foundational layer of the provider abstraction (Issue #89),
+built on top of :mod:`mureo.core.providers.capabilities`.
 
 Foundation rule
 ---------------
@@ -90,7 +90,7 @@ class BaseProvider(Protocol):
 
     * ``account_credential_fields: tuple[AccountCredentialField, ...]``
       — declares the per-account credential fields the provider needs
-      (e.g., Google Ads ``customer_id``, Meta Ads ``ad_account_id``).
+      (e.g., Google Ads ``customer_id``, Meta Ads ``account_id``).
       Tooling that introspects providers (the ``mureo providers …``
       CLI, configuration wizards, plugin authoring docs) reads this
       via :func:`mureo.core.providers.get_account_credential_fields`
@@ -107,8 +107,16 @@ class BaseProvider(Protocol):
       chain as the per-field ``display_name_i18n`` from #186). Providers
       that omit it keep the bare ``display_name`` in every locale, so
       this is fully backward-compatible. Example: a Yahoo! JAPAN Ads
-      bridge can show ``Yahoo! JAPAN 広告（検索）`` under a ``ja`` locale
-      while keeping ``Yahoo! JAPAN Ads (Search)`` as the ``en`` default.
+      bridge can show its Japanese name ("Yahoo! JAPAN Ads (Search)"
+      written in Japanese) under a ``ja`` locale while keeping
+      ``Yahoo! JAPAN Ads (Search)`` as the ``en`` default.
+
+    * ``serves_platform: str`` — names the built-in platform
+      (``google_ads`` / ``meta_ads`` / ``search_console``) the provider
+      serves through its own credentials section, read via :func:`mureo.core.providers.get_serves_platform`.
+      The configure UI then shows that platform as configured and offers
+      the provider as a connection choice. Providers that omit it are
+      unaffected.
     """
 
     name: str

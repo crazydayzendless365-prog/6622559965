@@ -6,13 +6,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
-from importlib import resources
 from pathlib import Path
 
 import typer
 
+# Read through the module (not bound to names here) so monkeypatched
+# wizard steps are honoured at call time.
+from mureo import auth_setup
+from mureo.cli import _skill_paths
 from mureo.cli._tty import confirm_or_default, is_tty
+from mureo.cli.native_skills import install_native_skills
+from mureo.cli.setup_codex import (
+    install_codex_credential_guard,
+    install_codex_mcp_config,
+    install_codex_skills,
+)
+from mureo.cli.setup_gemini import install_gemini_extension
 
 setup_app = typer.Typer(name="setup", help="Set up mureo for AI agent environments")
 
@@ -53,33 +64,6 @@ def _warn_unused_ads_flags(
         )
 
 
-def _get_data_path(subdir: str) -> Path:
-    """Resolve the path to bundled data files.
-
-    Works both in development (source tree) and after pip install
-    (package data).
-    """
-    # Try importlib.resources first (pip install)
-    try:
-        ref = resources.files("mureo") / "_data" / subdir
-        # Materialize to a real path
-        with resources.as_file(ref) as p:
-            if p.exists():
-                return Path(p)
-    except (TypeError, FileNotFoundError):
-        pass
-
-    # Fallback: source tree layout
-    pkg_root = Path(__file__).parent.parent
-    data_path = pkg_root / "_data" / subdir
-    if data_path.exists():
-        return data_path
-
-    raise FileNotFoundError(
-        f"Bundled data not found: {subdir}. " f"Ensure mureo is installed correctly."
-    )
-
-
 def install_skills(target_dir: Path | None = None) -> tuple[int, Path]:
     """Copy skill directories to the target directory.
 
@@ -92,37 +76,22 @@ def install_skills(target_dir: Path | None = None) -> tuple[int, Path]:
     dest = target_dir or (Path.home() / ".claude" / "skills")
     dest.mkdir(parents=True, exist_ok=True)
 
-    src = _get_data_path("skills")
+    src = _skill_paths.get_data_path("skills")
     count = 0
     for skill_dir in sorted(src.iterdir()):
         if skill_dir.is_dir() and (skill_dir / "SKILL.md").exists():
             dest_skill = dest / skill_dir.name
-            _replace_dest(dest_skill)
+            _skill_paths.replace_dest(dest_skill)
             shutil.copytree(skill_dir, dest_skill)
             count += 1
 
     return count, dest
 
 
-def _replace_dest(path: Path) -> None:
-    """Remove ``path`` in preparation for ``shutil.copytree``.
-
-    ``shutil.rmtree`` refuses symlinks by design (to avoid nuking the
-    link's target). A developer who has symlinked a bundled skill dir
-    at their own dev copy would otherwise crash re-running setup with
-    ``OSError: Cannot call rmtree on a symbolic link``. Unlink the
-    symlink itself and leave the target intact.
-    """
-    if path.is_symlink():
-        path.unlink()
-    elif path.exists():
-        shutil.rmtree(path)
-
-
 def remove_skills(target_dir: Path | None = None) -> tuple[int, Path]:
     """Remove bundle-driven skill directories from ``target_dir``.
 
-    The allow-list is derived from ``_get_data_path("skills")`` — only
+    The allow-list is derived from ``_skill_paths.get_data_path("skills")`` — only
     bundle children that contain a ``SKILL.md`` are eligible for removal.
     User-installed skills outside that allow-list (including ones that
     coincidentally share the ``_mureo-`` prefix) are NEVER touched.
@@ -130,12 +99,12 @@ def remove_skills(target_dir: Path | None = None) -> tuple[int, Path]:
     Idempotent: a second call on an already-cleaned directory returns
     ``(0, target_dir)``. A missing destination directory is a graceful
     no-op. A missing bundle source (rare — broken install) is also a
-    graceful no-op (planner HANDOFF L172 — "bundle dir absent at import
-    resolution → graceful skip").
+    graceful no-op ("bundle dir absent at import resolution → graceful
+    skip").
 
     Symlinks in ``target_dir`` are ``unlink``-ed rather than ``rmtree``-ed
     so the dev copy at the link's target is preserved (mirrors
-    ``_replace_dest``).
+    ``_skill_paths.replace_dest``).
 
     Args:
         target_dir: Destination directory. Defaults to ``~/.claude/skills``.
@@ -146,7 +115,7 @@ def remove_skills(target_dir: Path | None = None) -> tuple[int, Path]:
     dest = target_dir or (Path.home() / ".claude" / "skills")
 
     try:
-        src = _get_data_path("skills")
+        src = _skill_paths.get_data_path("skills")
     except FileNotFoundError:
         return 0, dest
 
@@ -181,8 +150,6 @@ def _deploy_plugin_native_skills(dest: Path) -> None:
     rest, printing a one-line note instead.
     """
     try:
-        from mureo.cli.native_skills import install_native_skills
-
         count, _ = install_native_skills(dest)
         if count:
             typer.echo(f"  {count} plugin native skills installed to {dest}")
@@ -221,8 +188,6 @@ def setup_claude_code(
     4. Workflow commands installation
     5. Skills installation
     """
-    import asyncio
-
     typer.echo("=== mureo Setup for Claude Code ===\n")
 
     # 1. Authentication
@@ -241,28 +206,20 @@ def setup_claude_code(
         )
 
         if google:
-            from mureo.auth_setup import setup_google_ads
-
-            asyncio.run(setup_google_ads())
+            asyncio.run(auth_setup.setup_google_ads())
 
         if meta:
-            from mureo.auth_setup import setup_meta_ads
-
-            asyncio.run(setup_meta_ads())
+            asyncio.run(auth_setup.setup_meta_ads())
 
     # 2. MCP configuration
-    from mureo.auth_setup import install_mcp_config
-
-    mcp_result = install_mcp_config(scope="global")
+    mcp_result = auth_setup.install_mcp_config(scope="global")
     if mcp_result is not None:
         typer.echo(f"MCP configuration added: {mcp_result}")
     else:
         typer.echo("MCP configuration already exists.")
 
     # 3. Credential guard
-    from mureo.auth_setup import install_credential_guard
-
-    guard_result = install_credential_guard()
+    guard_result = auth_setup.install_credential_guard()
     if guard_result is not None:
         typer.echo(f"Credential guard installed: {guard_result}")
     else:
@@ -308,8 +265,6 @@ def setup_cursor(
     Cursor supports MCP but does not support slash commands,
     skills, or PreToolUse hooks.
     """
-    import asyncio
-
     typer.echo("=== mureo Setup for Cursor ===\n")
 
     should_skip, banner = _should_skip_auth(skip_auth)
@@ -327,23 +282,17 @@ def setup_cursor(
         )
 
         if google:
-            from mureo.auth_setup import setup_google_ads
-
-            asyncio.run(setup_google_ads())
+            asyncio.run(auth_setup.setup_google_ads())
 
         if meta:
-            from mureo.auth_setup import setup_meta_ads
-
-            asyncio.run(setup_meta_ads())
+            asyncio.run(auth_setup.setup_meta_ads())
 
     if not google and not meta and not should_skip:
         typer.echo("Setup skipped.")
         return
 
     # MCP config for Cursor (.cursor/mcp.json)
-    from mureo.auth_setup import install_mcp_config
-
-    result = install_mcp_config(scope="project")
+    result = auth_setup.install_mcp_config(scope="project")
     if result is not None:
         typer.echo(f"\nMCP config written to {result}")
     else:
@@ -378,18 +327,9 @@ def setup_codex(
 
     Runs the full setup flow (MCP + credential guard + workflow command
     skills + shared skills) in ``~/.codex/``. Mirrors the Claude Code
-    setup layer-for-layer, except that workflow commands are installed
-    as Codex skills (invoked with ``$<command>`` or via ``/skills``)
-    because Codex CLI 0.117.0+ no longer surfaces ``~/.codex/prompts/``.
+    setup layer-for-layer; workflow commands are installed as Codex
+    skills (invoked with ``$<command>`` or via ``/skills``).
     """
-    import asyncio
-
-    from mureo.cli.setup_codex import (
-        install_codex_credential_guard,
-        install_codex_mcp_config,
-        install_codex_skills,
-    )
-
     typer.echo("=== mureo Setup for Codex CLI ===\n")
 
     should_skip, banner = _should_skip_auth(skip_auth)
@@ -407,14 +347,10 @@ def setup_codex(
         )
 
         if google:
-            from mureo.auth_setup import setup_google_ads
-
-            asyncio.run(setup_google_ads())
+            asyncio.run(auth_setup.setup_google_ads())
 
         if meta:
-            from mureo.auth_setup import setup_meta_ads
-
-            asyncio.run(setup_meta_ads())
+            asyncio.run(auth_setup.setup_meta_ads())
 
     mcp_result = install_codex_mcp_config()
     if mcp_result is not None:
@@ -473,10 +409,6 @@ def setup_gemini(
     PreToolUse hook surface or the ``.md`` command format mureo bundles,
     so neither is installed here.
     """
-    import asyncio
-
-    from mureo.cli.setup_gemini import install_gemini_extension
-
     typer.echo("=== mureo Setup for Gemini CLI ===\n")
 
     should_skip, banner = _should_skip_auth(skip_auth)
@@ -493,14 +425,10 @@ def setup_gemini(
         )
 
         if google:
-            from mureo.auth_setup import setup_google_ads
-
-            asyncio.run(setup_google_ads())
+            asyncio.run(auth_setup.setup_google_ads())
 
         if meta:
-            from mureo.auth_setup import setup_meta_ads
-
-            asyncio.run(setup_meta_ads())
+            asyncio.run(auth_setup.setup_meta_ads())
 
     manifest = install_gemini_extension()
     typer.echo(f"\nGemini extension manifest written to {manifest}")

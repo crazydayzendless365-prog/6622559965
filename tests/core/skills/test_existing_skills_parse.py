@@ -1,18 +1,14 @@
 """Regression tests — every shipped ``skills/*/SKILL.md`` parses cleanly.
 
-These tests guard the contract that the parser (P1-08) accepts every
+These tests guard the contract that the parser accepts every
 SKILL.md currently shipped at the repository root under ``skills/``.
 None of the in-tree files declare a ``capabilities`` block in
 Phase 1, so every parsed entry must report empty capability frozensets.
 This sentinel catches accidental drift if someone adds ``capabilities``
-without going through the dedicated migration PR (planner tracks this
-as a follow-up P1-09).
+without going through a dedicated migration PR.
 
 Marks: every test is ``@pytest.mark.integration`` — touches the real
 on-disk SKILL.md files shipped with the repo.
-
-NOTE: the parser import is expected to FAIL during the RED phase — the
-module ``mureo.core.skills.parser`` does not exist yet.
 """
 
 from __future__ import annotations
@@ -21,7 +17,10 @@ from pathlib import Path
 
 import pytest
 
-from mureo.core.skills.parser import parse_skill_md  # noqa: E402 — RED-phase
+from mureo.core.skills.parser import (
+    MAX_SKILL_FILE_BYTES,
+    parse_skill_md,
+)
 
 # Repo root is three parents above this test file:
 # tests/core/skills/test_existing_skills_parse.py
@@ -67,7 +66,7 @@ def test_shipped_skill_md_parses(skill_path: Path) -> None:
     ids=[p.parent.name for p in _SHIPPED_SKILL_FILES],
 )
 def test_shipped_skill_md_has_no_capabilities_yet(skill_path: Path) -> None:
-    """Sentinel — until the P1-09 migration PR lands, no shipped
+    """Sentinel — until a capabilities migration PR lands, no shipped
     SKILL.md should declare ``capabilities``. If this assertion ever
     starts failing, route the change through the dedicated migration PR
     instead of bundling it with parser changes.
@@ -77,12 +76,12 @@ def test_shipped_skill_md_has_no_capabilities_yet(skill_path: Path) -> None:
     assert entry.required_capabilities == frozenset(), (
         f"{skill_path.parent.name}: unexpected required_capabilities "
         f"{entry.required_capabilities!r} — content drift, route through "
-        "the P1-09 frontmatter-migration PR"
+        "a dedicated capabilities migration PR"
     )
     assert entry.advisory_mode_capabilities == frozenset(), (
         f"{skill_path.parent.name}: unexpected advisory_mode_capabilities "
         f"{entry.advisory_mode_capabilities!r} — content drift, route through "
-        "the P1-09 frontmatter-migration PR"
+        "a dedicated capabilities migration PR"
     )
 
 
@@ -112,4 +111,24 @@ def test_shipped_skill_md_metadata_captured_in_extra(skill_path: Path) -> None:
         f"{skill_path.parent.name}: expected a top-level 'metadata' key "
         f"in extra (forward-compat preservation), got keys "
         f"{sorted(entry.extra.keys())}"
+    )
+
+
+@pytest.mark.parametrize(
+    "skill_path",
+    _SHIPPED_SKILL_FILES,
+    ids=[p.parent.name for p in _SHIPPED_SKILL_FILES],
+)
+def test_shipped_skill_md_fits_the_size_limit_with_crlf(skill_path: Path) -> None:
+    """A Windows checkout turns every LF into CRLF; the file must still parse.
+
+    The parser rejects files over :data:`MAX_SKILL_FILE_BYTES` before reading
+    them, so a file that fits only with LF line endings fails on Windows CI
+    alone. Checked here so the overrun shows up on every platform.
+    """
+    data = skill_path.read_bytes()
+    crlf_size = len(data) + data.count(b"\n") - data.count(b"\r\n")
+    assert crlf_size <= MAX_SKILL_FILE_BYTES, (
+        f"{skill_path.parent.name}/SKILL.md is {crlf_size} bytes with CRLF line "
+        f"endings; the limit is {MAX_SKILL_FILE_BYTES}"
     )

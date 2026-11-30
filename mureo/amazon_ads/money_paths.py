@@ -13,10 +13,11 @@ declarations for this surface itself: the table below maps a bridged tool name
 to the exact nested paths its ``inputSchema`` carries money at, fed through the
 same :class:`~mureo.policy.declarations.BudgetDeclaration` /
 :class:`~mureo.policy.declarations.BidDeclaration` registry a plugin uses (see
-``mureo.mcp.server._register_bridged_money_declarations``), and enforced by the
-one built-in gate. The result is exact enforcement on the known surface,
-best-effort on everything else — an Amazon tool that is NOT in this table keeps
-the pattern fallback, so a newly added one still gets a cap rather than none.
+``mureo.mcp._plugin_declarations._register_bridged_money_declarations``), and
+enforced by the one built-in gate. The result is exact enforcement on the known
+surface, best-effort on everything else — an Amazon tool that is NOT in this
+table keeps the pattern fallback, so a newly added one still gets a cap rather
+than none.
 
 Provenance, and why that matters
 --------------------------------
@@ -167,15 +168,23 @@ BID_PATHS: dict[str, tuple[str, ...]] = {
 
 
 def _budget_declaration(specs: tuple[str, ...]) -> BudgetDeclaration:
-    """One tool's budget declaration — the same paths on both cap channels."""
+    """One tool's budget declaration — the same paths on both cap channels.
+
+    This table is mureo's, written from a manifest snapshot, so the scan keeps
+    running under it (``scan_floor``).
+    """
     paths = ArgumentPaths.parse(*specs)
-    return BudgetDeclaration(daily_key=paths, lifetime_key=paths)
+    return BudgetDeclaration(daily_key=paths, lifetime_key=paths, scan_floor=True)
 
 
 def _bid_declaration(specs: tuple[str, ...]) -> BidDeclaration:
-    """One tool's bid declaration — the same paths on both cap channels."""
+    """One tool's bid declaration — the same paths on both cap channels.
+
+    This table is mureo's, written from a manifest snapshot, so the scan keeps
+    running under it (``scan_floor``).
+    """
     paths = ArgumentPaths.parse(*specs)
-    return BidDeclaration(bid_amount_key=paths, cpc_bid_key=paths)
+    return BidDeclaration(bid_amount_key=paths, cpc_bid_key=paths, scan_floor=True)
 
 
 #: Full bridged tool name → declaration, ready for the gate's registry.

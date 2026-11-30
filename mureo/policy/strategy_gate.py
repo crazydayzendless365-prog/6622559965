@@ -31,11 +31,11 @@ Three ways a budget/bid reaches a cap
    below (``daily_budget``, ``amount_micros``, ``bid_amount``,
    ``cpc_bid_micros``, …).
 2. An **exact declaration** (:mod:`mureo.policy.declarations`) — a plugin
-   names the keys its tools carry, in standard MCP metadata; or, for a
-   bridged surface that cannot carry metadata at all, mureo names the exact
-   nested PATHS itself (:class:`~mureo.policy.declarations.ArgumentPaths`,
-   #527). Authoritative: it REPLACES the built-in scan for the channels it
-   covers.
+   names the keys **or nested paths**
+   (:class:`~mureo.policy.declarations.ArgumentPaths`, #868) its tools carry,
+   in standard MCP metadata; or, for a bridged surface that cannot carry
+   metadata at all, mureo names the exact nested PATHS itself (#527).
+   Authoritative: it REPLACES the built-in scan for the channels it covers.
 3. The **pattern fallback** (:mod:`mureo.policy.pattern_scan`) — for a
    registered MUTATING plugin tool that declared nothing, budget-shaped and
    bid-shaped argument keys are read heuristically (recursively, micros-aware)
@@ -47,32 +47,44 @@ it can miss a budget spelled without the word (and it can over-block a
 budget-named field that is not a proposal). It exists because a bridged tool
 surface — someone else's tool definitions, forwarded verbatim — declares
 nothing of its own, and "no declaration" must not mean "no cap" where real
-money moves. A **flat-key declaration takes precedence**: for a channel that
-has one, the scan is not consulted — the plugin owns the argument names of
-tools it authors itself.
+money moves. A **plugin's declaration takes precedence**, flat key or path:
+for a channel that has one, the scan is not consulted — the plugin owns its
+tool schema and ships tests for it, so a declaration that stops matching is a
+plugin bug that its own tests catch.
 
-A **PATH declaration is different, and deliberately so** (#527): it raises the
-FLOOR rather than replacing the scan. mureo writes those paths for a surface
-it does not own, from a manifest snapshot, so whenever a family is declared by
-path the scan runs too and the larger figure per channel wins — however much
-the declaration resolved. The invariant is *never check less than the scan
-alone would have checked*: several declared tools carry two independent money
-fields in one channel, so a rule like "suppress the scan once the declaration
-resolves something" let a drifted SIBLING field go completely unchecked. See
-:func:`~mureo.policy.declarations.raise_to_scan_floor`. What a path
-declaration buys — exactness in the deny message, a DENY on an unreadable
-declared leaf, drift visibility — needs no suppression to work.
+A **declaration with ``scan_floor`` is different, and deliberately so**
+(#527): it raises the FLOOR rather than replacing the scan. Only mureo's own
+table sets it — paths mureo writes against a manifest snapshot it does not
+control — so for that table the scan runs too and the larger figure
+per channel wins, however much the declaration resolved; a plugin's path does
+not get the floor. The invariant for the table is *never check less than the
+scan alone would have checked*: several declared tools carry two independent
+money fields in one channel, so a rule like "suppress the scan once the
+declaration resolves something" let a drifted SIBLING field go completely
+unchecked. See :func:`~mureo.policy.declarations.raise_to_scan_floor`. What
+such a declaration buys — exactness in the deny message, a DENY on an
+unreadable declared leaf, drift visibility — needs no suppression to work.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 import time
-from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from mureo.context.strategy import parse_strategy
+from mureo.core import runtime_context
 from mureo.core.policy import PolicyDecision
+
+# The unit layer (#783): Meta's write tools carry money in the account
+# currency's MINOR units while every cap below is in currency units, so the
+# operator's declared ``currency`` becomes a divisor — and the deny messages
+# get a format that survives a figure with cents.
+from mureo.policy.currency_units import (
+    _amount,
+    minor_unit_divisor,
+)
 
 # The channel-resolution layer — "what does this call propose?" — lives in
 # another sibling (:mod:`mureo.policy.declaration_resolution`), split out for
@@ -101,7 +113,7 @@ from mureo.policy.declaration_resolution import (
 # (:mod:`mureo.policy.declarations`), split out to keep this module within the
 # project file-size budget. It is re-imported here — and listed in ``__all__``
 # below — so that ``mureo.policy.strategy_gate`` stays a stable import path:
-# the sibling bridges, mureo-pro, and the test-suite import several of these
+# the sibling bridges, out-of-tree packages, and the test-suite import several of these
 # names from here, so every symbol that used to live in this module must keep
 # resolving from it.
 from mureo.policy.declarations import (
@@ -120,6 +132,19 @@ from mureo.policy.declarations import (
     reset_bid_declarations,
     reset_budget_declarations,
     reset_read_only_hints,
+)
+
+# The ``## Guardrails`` parser (#879) lives in a sibling that imports nothing
+# from ``mureo.context``, so the monthly-budget reader can share it without a
+# cycle. Re-exported here for the same import-path reason as the declarations
+# above.
+from mureo.policy.guardrails import (
+    GUARDRAILS_BULLET_RE,
+    GUARDRAILS_HEADING,
+    Guardrails,
+    guardrail_bullets,
+    guardrails_from_entries,
+    parse_guardrails,
 )
 
 # The learning-period pre-flight (#548) — "is this change reset-triggering,
@@ -144,9 +169,10 @@ logger = logging.getLogger(__name__)
 # Stable import surface of this module. Membership here marks the re-exported
 # declaration names above as an explicit re-export (mypy ``--strict``'s
 # ``no_implicit_reexport``) and documents the API the downstream bridges,
-# mureo-pro, and the test-suite depend on. The three ``_``-prefixed registry
+# out-of-tree packages, and the test-suite depend on. The three ``_``-prefixed registry
 # names are included deliberately: the test-suite imports them from this path.
 __all__ = [
+    "GUARDRAILS_BULLET_RE",
     "GUARDRAILS_HEADING",
     "Guardrails",
     "LearningPreflight",
@@ -155,6 +181,7 @@ __all__ = [
     "load_preflight",
     "evaluate_guardrails",
     "guardrails_from_strategy_text",
+    "guardrail_bullets",
     "load_guardrails",
     "parse_guardrails",
     "ArgumentPaths",
@@ -230,185 +257,9 @@ def _scan_exhausted_reason(unreadable_key: str, what: str) -> str:
     return _SCAN_EXHAUSTED_REASON.format(cause=cause, what=what)
 
 
-# The (case-insensitive) STRATEGY.md section that carries machine-readable
-# hard rules. Unrecognized by strategy.py's section map, so it round-trips as
-# a raw-heading entry titled "Guardrails".
-GUARDRAILS_HEADING = "guardrails"
-
-
-_BULLET_RE = re.compile(r"^\s*[-*]\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$")
-
-
-@dataclass(frozen=True)
-class Guardrails:
-    """Machine-readable hard rules parsed from STRATEGY.md ``## Guardrails``."""
-
-    max_daily_budget_per_campaign: float | None = None
-    max_daily_budget_increase_pct: float | None = None
-    max_total_daily_budget: float | None = None
-    max_lifetime_budget_per_campaign: float | None = None
-    #: Bid caps. Distinct from budgets: a bid is a per-auction ceiling, not a
-    #: spend budget, so it gets its own cap. ``max_bid_amount_per_ad_set`` is
-    #: in account-currency MINOR units — identical to Meta's ``bid_amount``
-    #: argument (yen for JPY, cents for USD). ``max_cpc_bid_per_ad_group`` is in
-    #: account-currency units — Google's ``cpc_bid_micros`` is converted from
-    #: micros before comparison, mirroring the budget-micros convention.
-    max_bid_amount_per_ad_set: float | None = None
-    max_cpc_bid_per_ad_group: float | None = None
-    blocked_operations: frozenset[str] = field(default_factory=frozenset)
-    #: Learning-period reset refusals (#548). ``block_learning_resets``
-    #: refuses every change mureo classifies as restarting an automated bid
-    #: strategy's learning period. ``block_learning_resets_during_incident``
-    #: refuses one only when the campaign is not positively known to be out
-    #: of a learning period — the "stop stacking resets on an unstable
-    #: campaign" rule, which therefore also fires when the state is unknown.
-    #: Both default off, so the gate stays fail-open.
-    block_learning_resets: bool = False
-    block_learning_resets_during_incident: bool = False
-    #: Delivery-impact rules for bulk exclusions / blocks / negative
-    #: keywords (#547). Enforced by the dispatcher pre-flight
-    #: (:mod:`mureo.mcp.exclusion_preflight`) rather than by this gate: the
-    #: check needs one AWAITED platform read of the account's own recent
-    #: delivery, and the ``PolicyGate`` v1 contract is synchronous and
-    #: must stay pure and fast. They are parsed here so ``## Guardrails``
-    #: stays one vocabulary with one parser. Resolved against their
-    #: defaults by
-    #: :func:`mureo.analysis.exclusion_impact.exclusion_impact_rules`.
-    max_delivery_share_removed_pct: float | None = None
-    max_cumulative_delivery_share_removed_pct: float | None = None
-    exclusion_impact_window_days: int | None = None
-    exclusion_impact_metrics: tuple[str, ...] = ()
-    block_exclusions_without_impact_data: bool = False
-
-    def is_empty(self) -> bool:
-        """True when THIS gate has nothing to enforce.
-
-        Deliberately blind to the ``exclusion_impact_*`` fields: they are
-        enforced by the dispatcher pre-flight, not here, and counting them
-        would switch on this gate's budget/bid scan — including the
-        best-effort pattern fallback and its fail-closed deny on an
-        exhausted scan — for an operator who wrote only an exclusion rule
-        and no money cap at all.
-        """
-        return (
-            self.max_daily_budget_per_campaign is None
-            and self.max_daily_budget_increase_pct is None
-            and self.max_total_daily_budget is None
-            and self.max_lifetime_budget_per_campaign is None
-            and self.max_bid_amount_per_ad_set is None
-            and self.max_cpc_bid_per_ad_group is None
-            and not self.blocked_operations
-            and not self.block_learning_resets
-            and not self.block_learning_resets_during_incident
-        )
-
-
-def _to_float(value: str) -> float | None:
-    try:
-        return float(value.replace(",", "").replace("_", "").strip())
-    except (ValueError, AttributeError):
-        return None
-
-
-def _to_int(value: str) -> int | None:
-    """Whole-number bullet value, or ``None`` when it is not one.
-
-    A fractional day count is dropped rather than truncated: silently
-    turning ``30.5`` into ``30`` would report a window the operator did not
-    write.
-    """
-    number = _to_float(value)
-    if number is None or number != int(number):
-        return None
-    return int(number)
-
-
-#: Accepted spellings of "on" for a boolean guardrail. Anything else — including
-#: a typo — reads as OFF, matching the numeric rules' "a malformed value drops
-#: that one rule" behaviour rather than silently enabling a refusal.
-_TRUE_WORDS = frozenset({"true", "yes", "on", "1"})
-
-
-def _to_bool(value: str) -> bool:
-    return value.strip().lower() in _TRUE_WORDS
-
-
-def _to_metrics(value: str) -> tuple[str, ...]:
-    """``impressions, cost`` → ``("impressions", "cost")``, order preserved.
-
-    Unknown names are dropped by
-    :func:`~mureo.analysis.exclusion_impact.exclusion_impact_rules`, which
-    owns the metric vocabulary; parsing stays a pure split so this module
-    keeps no import on the analysis package.
-    """
-    return tuple(item.strip().lower() for item in value.split(",") if item.strip())
-
-
-def _bullets(content: str) -> dict[str, str]:
-    """``- key: value`` bullets of a section body, last occurrence winning."""
-    found: dict[str, str] = {}
-    for line in content.splitlines():
-        match = _BULLET_RE.match(line)
-        if match is not None:
-            found[match.group(1).lower()] = match.group(2).strip()
-    return found
-
-
-def parse_guardrails(content: str) -> Guardrails:
-    """Parse the body of a ``## Guardrails`` section into :class:`Guardrails`.
-
-    Recognizes ``- key: value`` bullets. Unknown keys are ignored (forward
-    compatibility). A malformed numeric value drops that one rule rather than
-    failing the whole parse.
-    """
-    bullets = _bullets(content)
-
-    def number(key: str) -> float | None:
-        raw = bullets.get(key)
-        return None if raw is None else _to_float(raw)
-
-    window_raw = bullets.get("exclusion_impact_window_days")
-    return Guardrails(
-        max_daily_budget_per_campaign=number("max_daily_budget_per_campaign"),
-        max_daily_budget_increase_pct=number("max_daily_budget_increase_pct"),
-        max_total_daily_budget=number("max_total_daily_budget"),
-        max_lifetime_budget_per_campaign=number("max_lifetime_budget_per_campaign"),
-        max_bid_amount_per_ad_set=number("max_bid_amount_per_ad_set"),
-        max_cpc_bid_per_ad_group=number("max_cpc_bid_per_ad_group"),
-        blocked_operations=frozenset(
-            op.strip()
-            for op in bullets.get("blocked_operations", "").split(",")
-            if op.strip()
-        ),
-        max_delivery_share_removed_pct=number("max_delivery_share_removed_pct"),
-        max_cumulative_delivery_share_removed_pct=number(
-            "max_cumulative_delivery_share_removed_pct"
-        ),
-        exclusion_impact_window_days=(
-            None if window_raw is None else _to_int(window_raw)
-        ),
-        exclusion_impact_metrics=_to_metrics(
-            bullets.get("exclusion_impact_metrics", "")
-        ),
-        block_exclusions_without_impact_data=_to_bool(
-            bullets.get("block_exclusions_without_impact_data", "")
-        ),
-        block_learning_resets=_to_bool(bullets.get("block_learning_resets", "")),
-        block_learning_resets_during_incident=_to_bool(
-            bullets.get("block_learning_resets_during_incident", "")
-        ),
-    )
-
-
 def guardrails_from_strategy_text(text: str) -> Guardrails:
     """Extract guardrails from full STRATEGY.md text (empty if no section)."""
-    # Imported here to keep the pure decision logic above import-light.
-    from mureo.context.strategy import parse_strategy
-
-    for entry in parse_strategy(text):
-        if entry.title.strip().lower() == GUARDRAILS_HEADING:
-            return parse_guardrails(entry.content)
-    return Guardrails()
+    return guardrails_from_entries(parse_strategy(text))
 
 
 def evaluate_guardrails(
@@ -453,6 +304,14 @@ def evaluate_guardrails(
     switch the bid fallback off (or vice versa). Default ``False`` ⇒ every
     existing caller is byte-identical.
 
+    ``guardrails.currency`` (#783) is the unit the caps are written in. It
+    turns Meta's minor-unit ``daily_budget`` / ``lifetime_budget`` /
+    ``bid_amount`` into currency units before any comparison, so a EUR/USD
+    account's caps mean what they say — and so ``max_daily_budget_increase_pct``
+    finally compares like with like, since ``current_daily_budget`` is currency
+    units by mureo's convention. Absent ⇒ Meta amounts are compared as minor
+    units, exactly as before.
+
     ``learning`` (#548) is the pre-flight answer for this call — is the change
     reset-triggering, and is the campaign already in a learning period. Only
     the two ``block_learning_resets*`` rules consult it, and omitting it (the
@@ -480,8 +339,15 @@ def evaluate_guardrails(
             ),
         )
 
+    # #783: the caps are in the account's currency units, and Meta's write
+    # tools carry minor units. Resolved once, from the operator's declared
+    # ``currency``, and handed to both families so they cannot drift.
+    divisor = minor_unit_divisor(tool_name, guardrails.currency)
     inputs = _budget_inputs(
-        arguments, budget_declaration, pattern_fallback=pattern_fallback
+        arguments,
+        budget_declaration,
+        pattern_fallback=pattern_fallback,
+        minor_unit_divisor=divisor,
     )
     if inputs.unreadable_key is not None:
         # Fail CLOSED: the operator wrote a cap and the tool's declared
@@ -511,8 +377,8 @@ def evaluate_guardrails(
             return PolicyDecision(
                 allowed=False,
                 reason=(
-                    f"Proposed daily budget {proposed:,.0f} exceeds the "
-                    f"STRATEGY.md Guardrails cap of {cap:,.0f} "
+                    f"Proposed daily budget {_amount(proposed)} exceeds the "
+                    f"STRATEGY.md Guardrails cap of {_amount(cap)} "
                     f"(max_daily_budget_per_campaign)."
                 ),
             )
@@ -527,8 +393,9 @@ def evaluate_guardrails(
                         allowed=False,
                         reason=(
                             f"Proposed daily budget raises spend {increase_pct:.0f}% "
-                            f"({current:,.0f} → {proposed:,.0f}), over the STRATEGY.md "
-                            f"Guardrails limit of {pct_cap:.0f}% "
+                            f"({_amount(current)} → {_amount(proposed)}), over "
+                            f"the STRATEGY.md Guardrails limit of "
+                            f"{pct_cap:.0f}% "
                             f"(max_daily_budget_increase_pct)."
                         ),
                     )
@@ -548,7 +415,7 @@ def evaluate_guardrails(
                     allowed=False,
                     reason=(
                         f"Proposed daily budget raises spend from 0 to "
-                        f"{proposed:,.0f}, an unbounded increase from a zero "
+                        f"{_amount(proposed)}, an unbounded increase from a zero "
                         f"baseline that the {pct_cap:.0f}% STRATEGY.md Guardrails "
                         f"limit (max_daily_budget_increase_pct) cannot bound. "
                         f"Refusing it."
@@ -559,16 +426,17 @@ def evaluate_guardrails(
     # budgets, so they get their own cap rather than reusing the daily one.
     # Without this, a lifetime-budget mutation would sidestep every budget
     # guardrail the operator wrote (#367). Covers Meta's ``lifetime_budget``
-    # (minor units) and Google's CUSTOM_PERIOD ``total_amount_micros``
-    # (micros → currency units), mirroring the daily micros handling (#366).
+    # (minor units → currency units through ``currency``, #783) and Google's
+    # CUSTOM_PERIOD ``total_amount_micros`` (micros → currency units),
+    # mirroring the daily micros handling (#366).
     lifetime = inputs.lifetime
     lifetime_cap = guardrails.max_lifetime_budget_per_campaign
     if lifetime_cap is not None and lifetime is not None and lifetime > lifetime_cap:
         return PolicyDecision(
             allowed=False,
             reason=(
-                f"Proposed lifetime budget {lifetime:,.0f} exceeds the "
-                f"STRATEGY.md Guardrails cap of {lifetime_cap:,.0f} "
+                f"Proposed lifetime budget {_amount(lifetime)} exceeds the "
+                f"STRATEGY.md Guardrails cap of {_amount(lifetime_cap)} "
                 f"(max_lifetime_budget_per_campaign)."
             ),
         )
@@ -579,8 +447,8 @@ def evaluate_guardrails(
         return PolicyDecision(
             allowed=False,
             reason=(
-                f"Projected total daily budget {total:,.0f} exceeds the "
-                f"STRATEGY.md Guardrails cap of {total_cap:,.0f} "
+                f"Projected total daily budget {_amount(total)} exceeds the "
+                f"STRATEGY.md Guardrails cap of {_amount(total_cap)} "
                 f"(max_total_daily_budget)."
             ),
         )
@@ -592,7 +460,12 @@ def evaluate_guardrails(
     # saturated to inf, or a bare NaN/Infinity the wire allows) fails CLOSED
     # here, before any ``bid > cap`` comparison where ``nan > cap`` (False)
     # would silently defeat the cap.
-    bids = _bid_inputs(arguments, bid_declaration, pattern_fallback=pattern_fallback)
+    bids = _bid_inputs(
+        arguments,
+        bid_declaration,
+        pattern_fallback=pattern_fallback,
+        minor_unit_divisor=divisor,
+    )
     if bids.unreadable_key is not None:
         if is_scan_exhausted(bids.unreadable_key):
             return PolicyDecision(
@@ -614,8 +487,8 @@ def evaluate_guardrails(
         return PolicyDecision(
             allowed=False,
             reason=(
-                f"Proposed bid amount {bid:,.0f} exceeds the "
-                f"STRATEGY.md Guardrails cap of {bid_cap:,.0f} "
+                f"Proposed bid amount {_amount(bid)} exceeds the "
+                f"STRATEGY.md Guardrails cap of {_amount(bid_cap)} "
                 f"(max_bid_amount_per_ad_set)."
             ),
         )
@@ -626,8 +499,8 @@ def evaluate_guardrails(
         return PolicyDecision(
             allowed=False,
             reason=(
-                f"Proposed CPC bid {cpc_bid:,.0f} exceeds the "
-                f"STRATEGY.md Guardrails cap of {cpc_cap:,.0f} "
+                f"Proposed CPC bid {_amount(cpc_bid)} exceeds the "
+                f"STRATEGY.md Guardrails cap of {_amount(cpc_cap)} "
                 f"(max_cpc_bid_per_ad_group)."
             ),
         )
@@ -646,12 +519,8 @@ _cache: dict[str, tuple[float, Guardrails]] = {}
 
 def _resolve_strategy_path() -> Any:
     """Best-effort STRATEGY.md path for the active workspace (or None)."""
-    from pathlib import Path
-
     try:
-        from mureo.core.runtime_context import get_runtime_context
-
-        store = get_runtime_context().state_store
+        store = runtime_context.get_runtime_context().state_store
         strategy_path = getattr(store, "strategy_path", None)
         if strategy_path is not None:
             return Path(strategy_path)

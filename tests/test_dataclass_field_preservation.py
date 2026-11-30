@@ -66,6 +66,7 @@ Neither substitutes for the other.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from json import loads as parse_json
 from pathlib import Path
 from typing import Any
 
@@ -73,24 +74,45 @@ import pytest
 
 from mureo.analysis.anomaly_detector import CampaignMetrics
 from mureo.analytics.builtin._live_clients import _merge_campaign_metrics
+from mureo.context._platform_codec import (
+    ad_state_to_dict,
+    parse_ad,
+    parse_campaign,
+    parse_platform,
+    platform_state_to_dict,
+    snapshot_to_dict,
+)
+from mureo.context.approval import ApprovalRef
+from mureo.context.decisions import DecisionRecord
+from mureo.context.expected import ExpectedEffect
 from mureo.context.models import (
     EXTERNAL_ORIGIN,
     ActionLogEntry,
     AdState,
     BatchRecord,
     CampaignSnapshot,
+    DisplayBreakdown,
+    DisplayBreakdownRow,
+    DisplayContract,
+    DisplayHighlight,
+    DisplayProposal,
+    DisplayStatedValue,
     PlatformState,
     StateDocument,
 )
+from mureo.context.settings import WorkspaceSettings
 from mureo.context.state import (
     append_action_log,
     parse_state,
     read_state_file,
     render_state,
     set_conversion_action_types,
+    set_display,
+    set_platform_daily,
     set_platform_metrics,
     set_platform_not_collected,
     set_report,
+    set_workspace_not_collected,
     upsert_campaign,
     write_state_file,
 )
@@ -138,6 +160,131 @@ _ACTION_LOG_FIELD_VALUES: dict[str, Any] = {
     "origin": EXTERNAL_ORIGIN,
     "external_id": "google_ads|customers/1/changeEvents/abc",
     "occurred_at": "2026-08-05T09:14:00+09:00",
+    "display_title": "Raised the Brand budget",
+    "display_summary": "Brand Search was capped every afternoon; +20% daily.",
+    # #758 phase 2 — the rationale and the writing session. Set explicitly
+    # here, because ``append_action_log`` only STAMPS an identity that is
+    # missing: an explicit one is kept, which is what this guard checks.
+    "reason": "Brand Search hit its cap every afternoon for nine days.",
+    "session_id": "0123456789abcdef0123456789abcdef",
+    "client": "Claude Code/1.4.2",
+    # #848 — ops history: the decision this change carried out, and the
+    # stored evaluation table on an ``outcome_evaluated`` record.
+    "decision_id": "dec-20260808T093000-a1b2c3d4",
+    "evaluation": {
+        "overall": "improved",
+        "basis": "expected",
+        "noise_pct": 10.0,
+        "window": {"from": "2026-08-08", "to": "2026-08-22"},
+        "metrics": [
+            {
+                "metric": "cpa",
+                "before": 5200.0,
+                "after": 4300.0,
+                "delta_pct": -17.3,
+                "verdict": "improved",
+                "note": "expected down; -17.3%",
+                "role": "primary",
+            }
+        ],
+    },
+    "applied_params": {"budget_id": "b1", "amount": 12000},
+    "approval": ApprovalRef(
+        reference="REQ-entry-1",
+        approved_by="Entry Approver",
+        approved_at="2026-04-01T09:00:00+09:00",
+    ),
+}
+
+
+def _with_raw(values: dict[str, Any]) -> dict[str, Any]:
+    """``values`` plus a ``raw`` that is a fixed point of the codec (#859).
+
+    ``raw`` is not an independent field the way the others are: the parser
+    sets it to the WHOLE on-disk dict whenever that dict carries a key the
+    codec does not know. So the distinctive value here is the entry exactly
+    as rendered, plus one unknown key — the shape a round trip produces.
+    A codec that stopped keeping ``raw`` (it comes back ``None``) or stopped
+    re-emitting unknown keys (the marker is lost, so ``raw`` comes back
+    ``None``) fails the same equality the other fields are held to.
+    """
+    rendered = parse_json(
+        render_state(StateDocument(action_log=(ActionLogEntry(**values),)))
+    )["action_log"][0]
+    return {**values, "raw": {**rendered, "raw_marker": "raw-value"}}
+
+
+_ACTION_LOG_FIELD_VALUES = _with_raw(_ACTION_LOG_FIELD_VALUES)
+
+
+def _with_codec_raw(
+    model: type, values: dict[str, Any], to_dict: Any, parse: Any, marker: str
+) -> dict[str, Any]:
+    """``values`` plus a ``raw`` fixed point, as :func:`_with_raw` (#881).
+
+    For the platform / campaign / ad entries: the entry rendered by its own
+    codec half plus an unknown key, read back by the other half — so ``raw``
+    is exactly what a round trip stores (the codec keeps only what it reads
+    back). Built bottom-up, so a nested entry's ``raw`` is part of its
+    parent's rendered shape exactly as a round trip produces it.
+    """
+    entry = parse({**to_dict(model(**values)), "raw_marker": marker})
+    return {**values, "raw": entry.raw}
+
+
+_AD_STATE_FIELD_VALUES = _with_codec_raw(
+    AdState, _AD_STATE_FIELD_VALUES, ad_state_to_dict, parse_ad, "ad-raw"
+)
+
+#: One distinctive value per display model (#706). The nested maps exist for
+#: the same reason as ``AdState``'s: a model the codec touches and this test
+#: leaves at its defaults is a model whose loss compares equal to itself.
+_DISPLAY_HIGHLIGHT_FIELD_VALUES: dict[str, Any] = {
+    "tone": "watch",
+    "text": "CPA 12% over target",
+}
+
+_DISPLAY_PROPOSAL_FIELD_VALUES: dict[str, Any] = {
+    "title": "Pause two ad groups",
+    "body": "Both are 3x target CPA with no conversions in 14 days.",
+    "status": "proposed",
+    "date": "2026-08-08",
+}
+
+_DISPLAY_BREAKDOWN_ROW_FIELD_VALUES: dict[str, Any] = {
+    "name": "Brand Search",
+    "spend": 42000.0,
+    "mcpa": 5200.0,
+    "target_cpa": 4500.0,
+    "state": "worsening",
+    "note": "capped every afternoon",
+}
+
+_DISPLAY_BREAKDOWN_FIELD_VALUES: dict[str, Any] = {
+    "campaigns": (DisplayBreakdownRow(**_DISPLAY_BREAKDOWN_ROW_FIELD_VALUES),),
+    "adgroups": (
+        DisplayBreakdownRow(
+            **{**_DISPLAY_BREAKDOWN_ROW_FIELD_VALUES, "name": "Brand — exact"}
+        ),
+    ),
+}
+
+_DISPLAY_STATED_VALUE_FIELD_VALUES: dict[str, Any] = {
+    "label": "CVR",
+    "value": 0.0021,
+}
+
+_DISPLAY_FIELD_VALUES: dict[str, Any] = {
+    # Attribution (#706): who drew this screen and when. ``generated_at`` is
+    # server-stamped on the write path, but the codec must still carry
+    # whatever is on disk, so the fixture states one.
+    "source": "daily-check",
+    "generated_at": "2026-08-08T09:30:00+09:00",
+    "nav_message": "CPA is over target — pause the two worst ad groups",
+    "highlights": (DisplayHighlight(**_DISPLAY_HIGHLIGHT_FIELD_VALUES),),
+    "proposals": (DisplayProposal(**_DISPLAY_PROPOSAL_FIELD_VALUES),),
+    "breakdown": DisplayBreakdown(**_DISPLAY_BREAKDOWN_FIELD_VALUES),
+    "stated_values": (DisplayStatedValue(**_DISPLAY_STATED_VALUE_FIELD_VALUES),),
 }
 
 #: One distinctive value per :class:`BatchRecord` field (#549).
@@ -148,6 +295,57 @@ _BATCH_FIELD_VALUES: dict[str, Any] = {
     "ended_at": "2026-08-08T09:41:00+09:00",
 }
 
+#: One distinctive value per :class:`DecisionRecord` field (#758 phase 3).
+_DECISION_FIELD_VALUES: dict[str, Any] = {
+    "decision_id": "dec-20260808T093000-a1b2c3d4",
+    "recorded_at": "2026-08-08T09:30:00+09:00",
+    "status": "adopted",
+    "title": "Pause the losing ad groups",
+    "rationale": "CPA ran 3x target for 14 days at 40 conversions.",
+    "metrics": {"cpa_7d": 5200, "conversions_7d": 45},
+    "platform": _PLATFORM,
+    "campaign_id": "C-1",
+    "entity_type": "ad_group",
+    "entity_id": "AG-9",
+    "related_actions": (0,),
+    "supersedes": "dec-20260807T101500-0f0f0f0f",
+    "batch_id": "B-20260808-093000-a1b2",
+    "session_id": "sess-decision",
+    "client": "claude-code/1.2",
+    "expected": (
+        ExpectedEffect(metric="cpa", direction="down", target=4500, horizon_days=14),
+    ),
+    "applied_params": {"budget_id": "b1", "amount": 12000},
+    "journal_call_id": "call-0123456789abcdef",
+    "journal_tool": "google_ads_budget_update",
+    "approval": ApprovalRef(
+        reference="REQ-decision-1",
+        approved_by="Decision Approver",
+        approved_at="2026-04-02",
+    ),
+}
+
+#: A stored decision record the model refuses (an unknown ``status``), kept
+#: OPAQUE with this dict as its ``raw`` (#882). ``raw`` cannot sit beside the
+#: other distinctive values on one record — a record with ``raw`` is never
+#: read — so it is covered by a second record carried in ``decisions``.
+_OPAQUE_DECISION_RAW: dict[str, Any] = {
+    "decision_id": "dec-opaque-hand-written",
+    "status": "maybe-later",
+    "raw_marker": "decision-raw",
+}
+_OPAQUE_DECISION = DecisionRecord(
+    decision_id="dec-opaque-hand-written",
+    recorded_at="",
+    status="",
+    title="",
+    rationale="",
+    raw=_OPAQUE_DECISION_RAW,
+)
+
+#: One distinctive value per :class:`WorkspaceSettings` field (#848).
+_SETTINGS_FIELD_VALUES: dict[str, Any] = {"ops_history_enabled": True}
+
 #: One distinctive value per :class:`CampaignSnapshot` field, minus the id the
 #: caller varies.
 _CAMPAIGN_FIELD_VALUES: dict[str, Any] = {
@@ -156,6 +354,7 @@ _CAMPAIGN_FIELD_VALUES: dict[str, Any] = {
     "status": "ENABLED",
     "bidding_strategy_type": "TARGET_CPA",
     "bidding_details": {"target_cpa": 5000},
+    "campaign_type": "SEARCH",
     "daily_budget": 12000.0,
     "monthly_budget": 360000.0,
     "device_targeting": ({"device": "MOBILE", "modifier": 1.2},),
@@ -164,6 +363,13 @@ _CAMPAIGN_FIELD_VALUES: dict[str, Any] = {
     "metrics": {"spend": 4200.0, "clicks": 310},
     "ads": (AdState(**_AD_STATE_FIELD_VALUES),),
 }
+_CAMPAIGN_FIELD_VALUES = _with_codec_raw(
+    CampaignSnapshot,
+    _CAMPAIGN_FIELD_VALUES,
+    snapshot_to_dict,
+    parse_campaign,
+    "campaign-raw",
+)
 
 
 def _campaign(campaign_id: str = "C-1") -> CampaignSnapshot:
@@ -177,12 +383,21 @@ _PLATFORM_FIELD_VALUES: dict[str, Any] = {
     "totals": {"spend": 4200.0, "conversions": 12},
     "metrics_period": "LAST_30_DAYS",
     "periods": {"LAST_30_DAYS": {"spend": 4200.0}},
+    "daily": {"2026-08-07": {"spend": 140.0, "clicks": 11}},
     "conversion_action_types": ("offsite_conversion.custom.42",),
     "not_collected": {
         "attempted_at": "2026-08-08T09:00:00+09:00",
         "reason": "the Meta access token expired",
     },
 }
+
+_PLATFORM_FIELD_VALUES = _with_codec_raw(
+    PlatformState,
+    _PLATFORM_FIELD_VALUES,
+    platform_state_to_dict,
+    lambda entry: parse_platform(_PLATFORM, entry),
+    "platform-raw",
+)
 
 #: One distinctive value per :class:`StateDocument` field.
 _DOCUMENT_FIELD_VALUES: dict[str, Any] = {
@@ -193,7 +408,23 @@ _DOCUMENT_FIELD_VALUES: dict[str, Any] = {
     "platforms": {_PLATFORM: PlatformState(**_PLATFORM_FIELD_VALUES)},
     "action_log": (ActionLogEntry(**_ACTION_LOG_FIELD_VALUES),),
     "reports": {"daily": {"narrative": "healthy"}},
+    "workspace_not_collected": {
+        "attempted_at": "2026-08-08T08:00:00+09:00",
+        "reason": "the credentials file could not be read",
+    },
     "batches": (BatchRecord(**_BATCH_FIELD_VALUES),),
+    "display": DisplayContract(**_DISPLAY_FIELD_VALUES),
+    "decisions": (DecisionRecord(**_DECISION_FIELD_VALUES), _OPAQUE_DECISION),
+    "settings": WorkspaceSettings(**_SETTINGS_FIELD_VALUES),
+    # #882: a platform value the model cannot hold — the whole ``platforms``
+    # object is kept, as written. The one ``raw`` shape that survives beside
+    # a populated ``platforms``.
+    "raw": {
+        "platforms": {
+            _PLATFORM: platform_state_to_dict(PlatformState(**_PLATFORM_FIELD_VALUES)),
+            "kept-platform": "a hand-written note",
+        }
+    },
 }
 
 #: Every model the STATE.json codec maps, with the map that must cover it.
@@ -206,6 +437,14 @@ _CODEC_MODELS: tuple[tuple[type, dict[str, Any]], ...] = (
     (CampaignSnapshot, _CAMPAIGN_FIELD_VALUES),
     (AdState, _AD_STATE_FIELD_VALUES),
     (BatchRecord, _BATCH_FIELD_VALUES),
+    (DisplayContract, _DISPLAY_FIELD_VALUES),
+    (DisplayHighlight, _DISPLAY_HIGHLIGHT_FIELD_VALUES),
+    (DisplayProposal, _DISPLAY_PROPOSAL_FIELD_VALUES),
+    (DisplayBreakdown, _DISPLAY_BREAKDOWN_FIELD_VALUES),
+    (DisplayBreakdownRow, _DISPLAY_BREAKDOWN_ROW_FIELD_VALUES),
+    (DisplayStatedValue, _DISPLAY_STATED_VALUE_FIELD_VALUES),
+    (DecisionRecord, {**_DECISION_FIELD_VALUES, "raw": _OPAQUE_DECISION_RAW}),
+    (WorkspaceSettings, _SETTINGS_FIELD_VALUES),
 )
 
 
@@ -310,10 +549,38 @@ class TestDocumentLevelPreservation:
         assert after.reports is not None
         assert after.reports["daily"] == {"narrative": "healthy"}
 
+    def test_set_display(self, seeded: tuple[Path, StateDocument]) -> None:
+        """The display contract is replaced; nothing else in the document is.
+
+        Notably ``reports`` — the two sections answer different questions for
+        different readers, and a write of one must never disturb the other.
+        """
+        path, before = seeded
+        after = set_display(path, source="daily-check", nav_message="Spend is on pace")
+        _assert_document_preserved(before, after, changed={"last_synced_at", "display"})
+        assert after.display is not None
+        assert after.display.nav_message == "Spend is on pace"
+        # The whole section is what this call states — the sections it did
+        # NOT name are absent, not inherited from the seeded contract.
+        assert after.display.highlights == ()
+        assert after.display.stated_values == ()
+        # …and the screen says who drew it, with a server-stamped age.
+        assert after.display.source == "daily-check"
+        assert after.display.generated_at == after.last_synced_at
+
     def test_set_platform_metrics(self, seeded: tuple[Path, StateDocument]) -> None:
         path, before = seeded
         after = set_platform_metrics(
             path, _PLATFORM, _ACCOUNT, periods={"YESTERDAY": {"spend": 100.0}}
+        )
+        _assert_document_preserved(
+            before, after, changed={"last_synced_at", "platforms"}
+        )
+
+    def test_set_platform_daily(self, seeded: tuple[Path, StateDocument]) -> None:
+        path, before = seeded
+        after = set_platform_daily(
+            path, _PLATFORM, _ACCOUNT, days={"2026-08-06": {"spend": 100.0}}
         )
         _assert_document_preserved(
             before, after, changed={"last_synced_at", "platforms"}
@@ -340,6 +607,20 @@ class TestDocumentLevelPreservation:
         # just-synced on the strength of nothing having been collected.
         _assert_document_preserved(before, after, changed={"platforms"})
         assert after.last_synced_at == before.last_synced_at
+
+    def test_set_workspace_not_collected(
+        self, seeded: tuple[Path, StateDocument]
+    ) -> None:
+        path, before = seeded
+        after = set_workspace_not_collected(path, reason="the collection never ran")
+        # One field, and ``last_synced_at`` is not among them for the same
+        # reason as above: a collection that failed is not a sync. The
+        # PER-PLATFORM notes are not among them either — the two record
+        # different failures and neither implies the other.
+        _assert_document_preserved(before, after, changed={"workspace_not_collected"})
+        assert after.last_synced_at == before.last_synced_at
+        assert after.workspace_not_collected is not None
+        assert after.workspace_not_collected["reason"] == "the collection never ran"
 
 
 @pytest.mark.unit
@@ -387,6 +668,24 @@ class TestPlatformLevelPreservation:
         assert merged["YESTERDAY"]["spend"] == 100.0
         # A None argument means "leave as it was", not "clear it".
         assert self._platform(after).totals == _PLATFORM_FIELD_VALUES["totals"]
+
+    def test_daily_write_keeps_every_window_rollup(
+        self, seeded: tuple[Path, StateDocument]
+    ) -> None:
+        path, before = seeded
+        after = set_platform_daily(
+            path, _PLATFORM, _ACCOUNT, days={"2026-08-06": {"spend": 100.0}}
+        )
+        _assert_platform_preserved(
+            self._platform(before), self._platform(after), changed={"daily"}
+        )
+        # ``daily`` merges per DATE key, so the day already stored survives —
+        # down to its absent fetched_at, since the stamp lands only on the
+        # buckets a write actually supplies.
+        merged = self._platform(after).daily
+        assert merged is not None
+        assert merged["2026-08-07"] == {"spend": 140.0, "clicks": 11}
+        assert merged["2026-08-06"]["spend"] == 100.0
 
     def test_conversion_override_write_keeps_everything_else(
         self, seeded: tuple[Path, StateDocument]
@@ -673,7 +972,7 @@ class TestCodecRoundTrip:
         """#545 adds three fields to this codec pair — the gap closes first.
 
         Declaring a field in ``_CODEC_COVERAGE`` while wiring neither half of
-        ``_parse_action_log_entry`` / ``_action_log_entry_to_dict`` passes the
+        ``parse_action_log_entry`` / ``action_log_entry_to_dict`` passes the
         import-time check, because that check asserts declaration only. It is
         this assertion that catches the loss — but only because every field in
         the fixture carries a distinctive NON-DEFAULT value, so a dropped one
@@ -690,7 +989,7 @@ class TestCodecRoundTrip:
             ), (
                 f"action_log field {field.name!r} did not survive the round "
                 "trip — naming it in _CODEC_COVERAGE is not enough, BOTH "
-                "_parse_action_log_entry and _action_log_entry_to_dict must "
+                "parse_action_log_entry and action_log_entry_to_dict must "
                 "handle it."
             )
 
@@ -707,7 +1006,27 @@ class TestCodecRoundTrip:
                 original_ads[0], field.name
             ), (
                 f"ads[] field {field.name!r} did not survive the round trip — "
-                "check BOTH _parse_ad and _ad_state_to_dict."
+                "check BOTH _platform_codec.parse_ad and .ad_state_to_dict."
+            )
+
+    def test_every_display_field_survives_render_and_parse(self) -> None:
+        """The contract is five sections deep and gets the same guard (#706).
+
+        Driven off ``dataclasses.fields`` at every level, so a field added to
+        any of the six display models is checked here without this test being
+        edited — the halves it needs are in ``mureo.context.display_codec``,
+        which ``state_codec._CODEC_COVERAGE`` still names.
+        """
+        _assert_every_codec_model_covered()
+        doc = StateDocument(**_DOCUMENT_FIELD_VALUES)
+        restored = parse_state(render_state(doc))
+        assert restored.display is not None and doc.display is not None
+        for field in fields(DisplayContract):
+            assert getattr(restored.display, field.name) == getattr(
+                doc.display, field.name
+            ), (
+                f"display field {field.name!r} did not survive the round trip "
+                "— check BOTH halves in mureo.context.display_codec."
             )
 
     def test_every_campaign_field_survives_render_and_parse(self) -> None:
@@ -719,7 +1038,7 @@ class TestCodecRoundTrip:
                 doc.campaigns[0], field.name
             ), (
                 f"campaign field {field.name!r} did not survive the round trip "
-                "— check BOTH _parse_campaign and _snapshot_to_dict."
+                "— check BOTH _platform_codec.parse_campaign and .snapshot_to_dict."
             )
 
     def test_round_trip_through_disk(self, tmp_path: Path) -> None:

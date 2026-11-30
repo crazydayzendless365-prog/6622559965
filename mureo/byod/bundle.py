@@ -12,11 +12,13 @@ Pipeline:
         ▼
   openpyxl ``Workbook``
         │
-        └─ GoogleAdsAdapter →  ``~/.mureo/byod/google_ads/``
+        ├─ GoogleAdsWorkbookAdapter →  ``~/.mureo/byod/google_ads/``
+        └─ MetaAdsWorkbookAdapter   →  ``~/.mureo/byod/meta_ads/``
 
-GA4 and Search Console BYOD paths were removed in Phase 1 of the
-BYOD redesign — those platforms remain accessible via the existing
-Live API OAuth path. Meta Ads BYOD will land in a follow-up.
+Each adapter claims the workbook by header signature (``has_tab``); the
+two are registered in ``_BUNDLE_ADAPTERS``. GA4 and Search Console BYOD
+paths were removed in Phase 1 of the BYOD redesign — those platforms
+remain accessible via the existing Live API OAuth path.
 
 Manifest update is atomic. Either the dispatched platform's section is
 written to ``manifest.json`` together with on-disk files, or nothing
@@ -26,17 +28,20 @@ is.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
+import secrets
 import shutil
-from datetime import datetime, timezone
+import zipfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mureo.byod.adapters.google_ads import (
-    GoogleAdsAdapter,
+    GoogleAdsWorkbookAdapter,
     UnsupportedFormatError,
 )
 from mureo.byod.adapters.meta_ads import (
-    MetaAdsAdapter,
+    MetaAdsWorkbookAdapter,
 )
 from mureo.byod.adapters.meta_ads import (
     UnsupportedFormatError as _MetaUnsupportedFormatError,
@@ -47,10 +52,9 @@ from mureo.byod.runtime import (
     read_manifest,
     write_manifest,
 )
+from mureo.core.clock import server_now_iso
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from openpyxl.workbook.workbook import Workbook
 
 logger = logging.getLogger(__name__)
@@ -64,25 +68,17 @@ class BundleImportError(RuntimeError):
 # is checked, and the adapter is dispatched only when its required tab
 # is present.
 _BUNDLE_ADAPTERS: list[tuple[str, type[Any]]] = [
-    ("google_ads", GoogleAdsAdapter),
-    ("meta_ads", MetaAdsAdapter),
+    ("google_ads", GoogleAdsWorkbookAdapter),
+    ("meta_ads", MetaAdsWorkbookAdapter),
 ]
-
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
 def _short_token() -> str:
     """Short random suffix for backup directory names."""
-    import secrets
-
     return secrets.token_hex(4)
 
 
 def _sha256_file(path: Path) -> str:
-    import hashlib
-
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
@@ -106,15 +102,16 @@ def _load_workbook(src: Path) -> Workbook:
     here so the user sees the real cause.
     """
     try:
-        from openpyxl import load_workbook
-        from openpyxl.utils.exceptions import InvalidFileException
+        # Startup cost (~67 ms CPU): openpyxl is deferred to the first bundle import (#863).
+        from openpyxl import load_workbook  # noqa: PLC0415 — startup cost (#863)
+        from openpyxl.utils.exceptions import (  # noqa: PLC0415 — startup cost (#863)
+            InvalidFileException,
+        )
     except ImportError as exc:
         raise BundleImportError(
             "openpyxl is required for bundle import. "
             "Install with: pip install 'openpyxl>=3.1,<4'"
         ) from exc
-
-    import zipfile
 
     size = src.stat().st_size
     if size > _MAX_BUNDLE_BYTES:
@@ -161,9 +158,7 @@ def import_bundle(
             dispatched adapter fails after partial files have been
             written (a rollback is attempted before re-raising).
     """
-    from pathlib import Path as _Path
-
-    src = _Path(src).expanduser().resolve()
+    src = Path(src).expanduser().resolve()
     if not src.is_file():
         raise BundleImportError(f"{src}: file not found")
 
@@ -245,7 +240,7 @@ def import_bundle(
                     "campaigns": result.campaigns,
                     "ad_groups": result.ad_groups,
                     "source_format": result.source_format,
-                    "imported_at": _now_iso(),
+                    "imported_at": server_now_iso(),
                     "source_file_sha256": src_sha,
                     "source_filename": src.name,
                 }
@@ -304,7 +299,7 @@ def import_bundle(
                         cleanup_exc,
                     )
 
-        manifest["imported_on"] = _now_iso()
+        manifest["imported_on"] = server_now_iso()
         write_manifest(manifest)
         return results
     finally:
@@ -316,6 +311,6 @@ def import_bundle(
 def _empty_manifest() -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
-        "imported_on": _now_iso(),
+        "imported_on": server_now_iso(),
         "platforms": {},
     }

@@ -19,6 +19,8 @@ and which are not, see [ABI-stability.md](./ABI-stability.md).
 1. [Introduction](#1-introduction)
 2. [Quick start: a minimal plugin](#2-quick-start-a-minimal-plugin)
 3. [Provider Protocols](#3-provider-protocols)
+   - [Reusing the built-in handlers with your own credentials](#reusing-the-built-in-handlers-with-your-own-credentials)
+   - [Mirroring a built-in surface under a namespaced prefix](#mirroring-a-built-in-surface-under-a-namespaced-prefix)
 4. [Capabilities](#4-capabilities)
 5. [Models: frozen dataclasses and enums](#5-models-frozen-dataclasses-and-enums)
 6. [Skill matching](#6-skill-matching)
@@ -63,7 +65,7 @@ A plugin is, in the smallest case, a Python package that:
   its `pyproject.toml`.
 
 That is enough to be discovered by `mureo discover_providers()` and
-matched against the 16 built-in skills.
+matched against the built-in skills.
 
 ### What a plugin can do (and cannot do, in Phase 1)
 
@@ -76,6 +78,12 @@ Phase 1 in scope:
   against provider capabilities.
 - Plug into the deterministic skill ↔ provider matcher (three-bucket
   classification: `executable` / `advisory_only` / `unavailable`).
+- Supply a change feed via the `mureo.change_feeds` entry-points group,
+  so changes made outside mureo on your platform are imported into
+  `action_log`; see
+  [change-import.md](./change-import.md#the-abi-hook--adding-a-change-feed).
+- Supply an image provider via the `mureo.image_providers` entry-points
+  group; see [creative-studio.md](./creative-studio.md#provider-keys-bring-your-own).
 
 Phase 1 explicitly **out of scope** (will land in later phases — your
 plugin should not depend on them):
@@ -261,13 +269,24 @@ Defined in `mureo.core.providers.base`. Three class attributes:
 | Attribute | Type | Contract |
 |---|---|---|
 | `name` | `str` | Snake_case identifier matching `^[a-z][a-z0-9_]*$`. Used as registry key and skill-frontmatter token. |
-| `display_name` | `str` | Non-empty human-readable label (CLI output, error messages). |
+| `display_name` | `str` | Non-empty human-readable label (CLI output, error messages, and the platform label on the Reports card — see below). |
 | `capabilities` | `frozenset[Capability]` | The capabilities the provider declares it can serve. Must be a `frozenset` (not `set`) so it is hashable and cannot be mutated. |
 
 These should be **class attributes** (not instance attributes) so the
 registry and skill matcher can introspect them without instantiating
 the provider. `validate_provider()` and `register_provider_class()`
 both look them up on the class via `getattr`.
+
+The configure UI's Reports card labels your platform with `display_name`,
+stripped and followed by ` (plugin)` (`display_name = "ACME Search-X"` →
+`ACME Search-X (plugin)`), so declare it with the casing you want operators
+to read. It is honoured for the canonical `plugin:<distribution>:<provider>`
+key when the registered provider came from that distribution, and for the
+bare provider name. The label is read from the classes discovery already
+loaded; when your provider is not loaded in the rendering process, the key
+names another distribution, the key is the legacy `plugin:<distribution>`
+form, or `display_name` is blank, the label is derived from the key as
+before (`acme_search_x` → `Acme Search X (plugin)`).
 
 `BaseProvider` declares no methods. Phase 1 keeps it minimal so
 adding required methods later cannot break installed plugins — new
@@ -276,10 +295,11 @@ behaviour goes into secondary Protocols.
 ### Declaring per-account credential fields (optional)
 
 Providers often need identifiers that vary per platform account —
-Google Ads `customer_id`, Meta Ads `ad_account_id`, an analytics
+Google Ads `customer_id`, Meta Ads `account_id`, an analytics
 product's `advertiser_id`. These are distinct from operator-shared
-OAuth credentials (developer tokens, refresh tokens) which typically
-apply to every account on the same platform.
+OAuth credentials (client secrets and refresh tokens; for Google
+Ads also the optional legacy developer token) which typically apply
+to every account on the same platform.
 
 Declare them via the optional `account_credential_fields` class
 attribute so introspection tooling — the `mureo providers …` CLI,
@@ -351,8 +371,8 @@ keep loading without modification, but a malformed declaration
 time so the failure surfaces near the plugin, not deep inside the
 consuming UI.
 
-OAuth-level / operator-shared credentials (developer token, app
-secret, refresh token) intentionally do NOT live here —
+OAuth-level / operator-shared credentials (OAuth client secret,
+refresh token, app secret) intentionally do NOT live here —
 `account_credential_fields` is for the per-account slice only.
 
 #### Multiple account-level fields
@@ -400,8 +420,12 @@ Two patterns worth noting in the example:
 - **Cross-reference**: the optional field's description points to where
   the value comes from — for Google Ads, the `parent_id` returned by
   `mureo.google_ads.list_accessible_accounts` for child accounts
-  reached via MCC traversal. Surfacing this in the description lets
-  tooling auto-populate the field from a discovery call.
+  reached via MCC traversal (each row also carries `id`, `name` — `None`
+  when the account has none — plus `is_manager`, `level` and
+  `status`; the call raises `GoogleAdsAccountListError` when the
+  listing itself fails, and an empty list means "no accounts").
+  Surfacing this in the description lets tooling auto-populate the
+  field from a discovery call.
 
 #### Secret per-account fields
 
@@ -415,6 +439,11 @@ use the flag to:
   conventionally means "keep the existing value").
 - Choose tighter storage permissions, typically `0o600`, when the
   value lands in a file rather than an injected `SecretStore`.
+
+In `mureo configure` (the **Connection credentials** tabs and the setup
+wizard's cards), each secret field shows ✓ Configured / ✗ Not set next to its
+name, so you can tell whether a value is stored even though the input
+is always empty.
 
 ```python
 account_credential_fields = (
@@ -434,15 +463,612 @@ account_credential_fields = (
 
 The OSS-shipped `GoogleAdsAdapter` and `MetaAdsAdapter` do **not**
 use `secret=True` — their per-account fields are public identifiers
-(`customer_id`, `ad_account_id`, `login_customer_id`); the sensitive
+(`customer_id`, `account_id`, `login_customer_id`); the sensitive
 material (refresh tokens, system user tokens) is operator-shared and
 lives in the `SecretStore` base layer, not in
 `account_credential_fields`. Use `secret=True` when the per-account
 slice itself is the secret.
 
+For a provider that declares an `AccountOAuthConfig`, the configure UI's
+Authenticate button follows the same convention as Save: a declared field the
+form leaves blank (typically the client secret, which is never pre-filled)
+reuses the value already stored in the provider's credentials section, so an
+operator or installer that pre-populates the client id and secret does not
+need to retype them. The `target_field` token is never taken from storage, and
+Authenticate still fails with `client_credentials_missing` when either client
+credential is blank and not stored.
+
+#### Callback URL (`callback_port`, `callback_hint`)
+
+The OAuth card asks the operator for the loopback callback URL the consent
+flow redirects back to. Two `AccountOAuthConfig` attributes shape that input:
+
+- `callback_port` (default `None`): a fixed loopback port. When set, the
+  input is pre-filled with `http://127.0.0.1:<callback_port><callback_path>`,
+  for an authorization server that only accepts an exact, pre-registered
+  `redirect_uri`. The operator can still edit it.
+- `callback_hint` (default `None`): the text shown under the input. When
+  unset, the configure UI shows its generic hint, which tells the operator to
+  register that exact URL as the redirect/callback URI in the provider's
+  developer console. Set your own text when that advice does not apply, or
+  `""` to show no hint at all. The text is rendered as plain text, not
+  markup. `callback_hint_i18n` localises it with the same
+  `i18n[locale] → i18n["en"] → callback_hint` chain as field labels; it is
+  only used when `callback_hint` is a non-empty string.
+
+The typical case for `callback_hint` is a brokered flow: the authorization
+server redirects to an intermediate server's own registered callback, and
+that server forwards the result to the operator's loopback URL. The
+operator has nothing to register, so the generic hint would send them to a
+developer console they do not have:
+
+```python
+account_oauth = AccountOAuthConfig(
+    authorize_url="https://broker.example.com/oauth/authorize",
+    token_url="https://broker.example.com/oauth/token",
+    client_id_field="client_id",
+    client_secret_field="client_secret",
+    target_field="refresh_token",
+    callback_hint=(
+        "The sign-in service handles the provider-side redirect. "
+        "You do not need to register this URL; click Authenticate."
+    ),
+    callback_hint_i18n={"ja": "..."},
+)
+```
+
+#### Token request headers (`token_headers`)
+
+`token_headers` (default `()`) is a tuple of `(name, value)` pairs sent as
+extra HTTP headers on the authorization-code exchange the configure wizard
+performs against `token_url` — for example an installation identifier a
+brokering token endpoint requires. That exchange and the revocation at
+`revoke_url` (below) are the only requests that send them; a provider that
+refreshes tokens itself must send them in its own requests. Nothing is added
+to the authorize URL.
+
+`account_oauth` is read from the provider **class**, so the values are fixed
+when the plugin module is imported; they cannot be computed per run. Do not
+put secrets here: the value lives in plugin code and is sent to the token
+endpoint on every exchange. It is not written to logs or failure messages.
+
+Names must be RFC 7230 tokens, must not be one the token request sets itself
+(`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`, `Connection`,
+`Authorization`, `Cookie`) and must not repeat case-insensitively; values must
+be non-empty visible ASCII with no leading or trailing whitespace.
+`get_account_oauth_config` and the exchange itself reject anything else.
+
+```python
+import os
+
+from mureo.core.providers import AccountOAuthConfig
+
+# Read once, when the plugin module is imported.
+INSTALLATION_ID = os.environ.get("EXAMPLE_INSTALLATION_ID", "unset")
+
+
+class ExampleProvider:
+    ...
+    account_oauth = AccountOAuthConfig(
+        authorize_url="https://broker.example.com/oauth/authorize",
+        token_url="https://broker.example.com/oauth/token",
+        client_id_field="client_id",
+        client_secret_field="client_secret",
+        target_field="refresh_token",
+        token_headers=(("X-Installation-Id", INSTALLATION_ID),),
+    )
+```
+
+#### Token revocation (`revoke_url`)
+
+`revoke_url` (default `None`) is the provider's RFC 7009 token revocation
+endpoint (#970). When it is unset, mureo never revokes anything. When it is
+set, mureo revokes the token stored in `target_field` at two moments:
+
+- **Re-authentication.** When the authorization-code callback obtains a new
+  token and a different one is already stored, the new token is saved first
+  and the replaced one is revoked after it, so replacing a token does not
+  leave the old one working, and a save that fails does not leave the
+  provider with no working token. The replaced token is revoked with the
+  client id and secret stored beside it (the ones it was issued to); when the
+  section does not hold both, with the ones submitted for this
+  authentication.
+- **Disconnect.** The OAuth card shows a Disconnect button once a token is
+  stored. It calls `POST /api/credentials/plugins/<provider>/disconnect`,
+  which revokes the stored token and then removes the provider's whole
+  section from `~/.mureo/credentials.json`. The route also works for a
+  provider without `revoke_url` (or without `account_oauth`): it only removes
+  the section. It answers `{"status": "ok"}` when a section was removed and
+  `{"status": "noop"}` when nothing was stored. A provider that derived other
+  files from the token can remove them in its
+  [`on_oauth_disconnected`](#post-disconnect-hook-on_oauth_disconnected) hook.
+
+```python
+account_oauth = AccountOAuthConfig(
+    authorize_url="https://broker.example.com/oauth/authorize",
+    token_url="https://broker.example.com/oauth/token",
+    client_id_field="client_id",
+    client_secret_field="client_secret",
+    target_field="refresh_token",
+    revoke_url="https://broker.example.com/oauth/revoke",
+)
+```
+
+The request is a form-encoded `POST` of `token=<stored token>`, with the
+client id and secret presented as `token_auth_style` says (HTTP Basic, or
+`client_id` / `client_secret` form fields for `"body"`) and the same
+`token_headers` as the code exchange. On Disconnect the client id and secret
+are read from the stored section; when they are missing the token is not
+revoked, which is logged, and the section is removed anyway. Disconnect
+copies `credentials.json` to `credentials.json.bak` before rewriting it.
+
+HTTP 200 counts as revoked, and so does HTTP 400 with
+`{"error": "invalid_token"}` (the token was already revoked or has expired).
+Any other outcome (another status, a network error, a body that is not
+JSON) is logged once as a WARNING naming the provider and never blocks the
+save or the removal. The token, the client secret, the headers and the
+response body are never logged.
+
+Both revocations run synchronously inside the request, with the same
+30-second timeout as the code exchange, so an endpoint that hangs delays the
+callback's redirect or the Disconnect response by up to that long.
+
+Some authorization servers revoke every token of the same grant when one of
+them is revoked. If re-authenticating with such a server returns a token from
+the grant already stored, revoking the replaced token also revokes the new
+one. A provider whose server behaves that way should not declare
+`revoke_url` unless re-authentication always issues a new grant.
+
+`revoke_url` gets the checks `token_url` gets: it must be an `https://` URL
+with a host and no whitespace or control characters. `get_account_oauth_config`
+rejects anything else (`TypeError` for a value that is not a `str`,
+`ValueError` otherwise), so Authenticate and Disconnect answer
+`400 invalid_oauth_config` for such a provider.
+
+`token_auth_style`, which the code exchange and both revocations share, takes
+exactly `"basic"` (the default) or `"body"`; nothing is normalised, so
+`"Body"` or `"client_secret_post"` is not accepted. `get_account_oauth_config`
+rejects any other value (`TypeError` for a value that is not a `str`,
+`ValueError` otherwise) instead of presenting the client id and secret as
+HTTP Basic: the dashboard leaves that provider's credentials card out, with
+a WARNING naming the provider, and Authenticate and Disconnect answer
+`400 invalid_oauth_config`.
+
+#### Post-auth account picker (`list_oauth_accounts`)
+
+A provider whose `AccountOAuthConfig` names an `accounts_field` can also
+expose a `list_oauth_accounts(credentials)` hook (sync or async). After
+consent, the configure UI calls
+`GET /api/credentials/plugins/<provider>/accounts` and renders one radio
+per returned account, writing the chosen id into `accounts_field`. The
+hook receives the provider's stored credentials section, so it can read
+the token it just obtained under `target_field`.
+
+Return one mapping per reachable account:
+
+```python
+@staticmethod
+def list_oauth_accounts(credentials: dict[str, str]) -> list[dict[str, object]]:
+    return [
+        {"id": "act_1", "name": "Brand JP", "currency": "JPY",
+         "business": {"id": "b1", "name": "Brand Holdings"}},
+        {"id": "act_2"},  # no name — rendered as the id alone
+    ]
+```
+
+- `id` is required. A row without a usable one is dropped.
+- `name` is optional. It reaches the picker as `null` when the plugin
+  gives none — mureo does **not** substitute the id, so an unnamed
+  account is not shown as if it were named after its own id.
+- **Any other JSON-serialisable key is passed through unchanged**, nested
+  objects included. Two accounts called "Brand" are told apart by what
+  you return beside the name, so return it. A value that cannot be
+  JSON-encoded is dropped from its row (the row itself is kept) rather
+  than failing the whole listing.
+
+#### Post-persist hook (`on_oauth_persisted`)
+
+A provider with an `account_oauth` declaration can also expose an
+`on_oauth_persisted(credentials, *, credentials_path)` hook to derive
+secondary credential material from the token at the moment it lands — a
+file another tool reads, or a sibling provider's section that an
+environment variable points at.
+
+- **When it fires.** Once, after the authorization-code callback has
+  written the obtained token into the provider's section, and before the
+  wizard redirects to `/done`. Only that callback calls it: a plain Save of
+  the form obtains no token and does not.
+- **What it receives.** `credentials` is a read-only mapping of the
+  section just written (your form values plus the token under
+  `target_field`). `credentials_path` is the `credentials.json` the
+  wizard wrote to; write any sibling section through
+  `FilesystemSecretStore(path=credentials_path)` so it lands in the same
+  store as the token.
+- **Shape.** A plain function, `staticmethod` or `classmethod`, sync or
+  `async` (the wizard awaits a coroutine result). mureo reads it with
+  `get_oauth_persist_hook(provider)`, which returns `None` when the
+  attribute is absent or not callable.
+- **Failure.** A hook that raises does not undo the save. The wizard logs
+  a warning that names the provider and the exception class (never the
+  values or the exception text) and still redirects to `/done`. The
+  operator sees no error in the browser, and the only retry is to
+  authenticate again, so keep the hook idempotent: re-authenticating must
+  overwrite whatever an earlier run left behind.
+- **It holds the token.** `credentials` carries the token the wizard just
+  stored. Never log it, never put it in an exception message, and create
+  any file you derive from it with owner-only permissions from the first
+  byte, as the example below does.
+
+```python
+import os
+from collections.abc import Mapping
+from pathlib import Path
+
+from mureo.core.secret_store import FilesystemSecretStore
+
+
+class ExampleProvider:
+    ...
+
+    @staticmethod
+    def on_oauth_persisted(
+        credentials: Mapping[str, str], *, credentials_path: Path
+    ) -> None:
+        derived = derive_credential(credentials["refresh_token"])  # your logic
+        target = credentials_path.parent / "example_derived.json"
+        # Owner-only from creation: no window with default permissions.
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(derived)
+        FilesystemSecretStore(path=credentials_path).save(
+            "example_sibling", {"credentials_file": str(target)}
+        )
+```
+
+#### Post-disconnect hook (`on_oauth_disconnected`)
+
+The counterpart of `on_oauth_persisted` (#985). A provider that derived
+files or a sibling section from its token can expose an
+`on_oauth_disconnected(*, credentials_path)` hook to remove them again when
+the operator disconnects the provider, so nothing derived from a removed
+token is left behind.
+
+- **When it fires.** Once per Disconnect, after the revocation attempt and
+  after the provider's section has been removed from `credentials.json`. It
+  fires for a provider without `revoke_url` (or without `account_oauth`)
+  too, since the route removes the section for those as well. It does not
+  fire when nothing was stored (the route answers `{"status": "noop"}`).
+- **What it receives.** Only `credentials_path`, the `credentials.json` the
+  section was removed from; delete any sibling section through
+  `FilesystemSecretStore(path=credentials_path)`. The section is already
+  gone, so the hook receives no credentials.
+- **Shape.** A plain function, `staticmethod` or `classmethod`, sync or
+  `async` (Disconnect awaits a coroutine result). mureo reads it with
+  `get_oauth_disconnect_hook(provider)`, which returns `None` when the
+  attribute is absent or not callable. The hook is read from the provider
+  class, never an instance, so an instance method (one that takes `self`)
+  cannot be called. It runs synchronously inside the
+  Disconnect request with no timeout, so it must not block on the network
+  indefinitely.
+- **Failure.** A hook that raises does not undo or fail the Disconnect. mureo
+  logs one warning that names the provider and the exception class (never
+  the exception text), and the route still answers `{"status": "ok"}`. Keep
+  the hook idempotent: a file or section that is already missing is not an
+  error.
+
+```python
+class ExampleProvider:
+    ...
+
+    @staticmethod
+    def on_oauth_disconnected(*, credentials_path: Path) -> None:
+        (credentials_path.parent / "example_derived.json").unlink(missing_ok=True)
+        FilesystemSecretStore(path=credentials_path).delete("example_sibling")
+```
+
+#### Standing in for a built-in platform (`serves_platform`)
+
+A provider whose credentials section is what makes one of mureo's built-in
+platforms work (for example, a provider that holds its own Google OAuth
+credentials and refresh token for Google Ads) can say so with the optional
+`serves_platform` class attribute. Without it, the configure UI only knows
+the built-in `google_ads` / `meta_ads` sections and asks the operator for
+OAuth credentials they may not have.
+
+```python
+class ExampleGoogleProvider:
+    name = "example_google"
+    display_name = "Example Google"
+    capabilities = frozenset({...})
+    serves_platform = "google_ads"
+    account_credential_fields = (...)
+```
+
+- **Values.** One of `google_ads`, `meta_ads` or `search_console`
+  (`SERVED_PLATFORMS` in `mureo.core.providers`) — the built-in platforms
+  the Setup wizard has a connection choice for. mureo reads it with
+  `get_serves_platform(provider)`, which returns `None` when the attribute
+  is absent and raises `TypeError` (not a `str`) or `ValueError` (any other
+  value) naming the provider. The configure UI logs the rejected
+  declaration and leaves that provider out of its cards (the other
+  providers are unaffected), so a typo shows up in the configure log
+  instead of silently serving nothing.
+- **What the configure UI does with it.** The platform's row under
+  "mureo integrations" on the Setup tab reads configured once the
+  provider's section is configured, with a note naming the provider (its
+  Remove button stays on the built-in section; the provider's section is
+  removed from its own card). The Setup wizard offers the provider as a
+  third connection choice next to "official MCP" and "mureo standard",
+  labelled with your `display_name`; Search Console gets a choice card of
+  its own ("mureo standard" or your provider). When Google Ads is not on
+  the built-in path, Search Console's "mureo standard" collects its own
+  Google sign-in, which is stored in the `google_ads` section, so the
+  built-in Google Ads row also reads configured. Choosing the provider runs
+  its own credentials card on the auth step — the OAuth card with
+  Authenticate when you declare `account_oauth`, the field form otherwise
+  — and the official-MCP install step is not queued for that platform.
+- **What "configured" means.** Every field marked `required` is stored,
+  counting only the fields the configure UI shows for the active backend.
+  A provider that declares no required field never reads as configured.
+  `/api/credentials/plugins` carries `serves_platform` and `configured` per
+  provider, and `/api/status` carries `plugin_platforms`, mapping each
+  served platform to `{provider_name, display_name, configured}`, and
+  `plugin_providers`, the sorted names of every provider that has a
+  credentials card.
+- **Two providers, one platform.** A configured provider wins over an
+  unconfigured one; otherwise the first by provider name is shown. Only
+  one provider is offered per platform.
+
+##### Routing the agent to your tool family
+
+When your provider also serves MCP tools that re-expose the platform's
+operations under a namespaced prefix (see `_mureo-shared` → *Namespaced
+built-in variants*, for example `meta_ads_acme_campaigns_list` next to the
+built-in `meta_ads_campaigns_list`), the MCP server tells the agent which
+family reaches the workspace's account.
+
+- **The tool prefix.** It is derived from your served tool names: every
+  tool that mirrors a built-in operation must carry the same
+  `<platform>_<suffix>_` prefix (here `meta_ads_acme_`), and the prefix
+  must be 1–128 characters from `[A-Za-z0-9_.-]` and must not be the start
+  of any built-in tool name (`meta_ads_ads_` is refused: the built-in
+  `meta_ads_ads_list` starts with it). Tools that mirror no built-in
+  operation are ignored, and a provider with none of them gets no routing
+  entry without a warning: its `serves_platform` is then only a configure
+  UI declaration. A provider whose tools yield more than one prefix or an
+  unusable one, whose registry name is a built-in platform key (its
+  section would be the built-in one), or whose `serves_platform` is
+  rejected gets no routing entry and the server logs a warning; nothing
+  else changes.
+- **"Configured" on the MCP side.** At least one field is declared
+  `required` and every one of them holds a non-empty value in your
+  credentials section, as the workspace's `SecretStore.load` returns it.
+  The configure card uses the same combination rule
+  (`required_fields_stored` in `mureo.core.providers`) but reads its own
+  fields after the configure UI's field scoping, so the two surfaces share
+  how the answers combine while each reads its own store. The check reads
+  only whether a value is present; no value is rendered or logged. A
+  store that raises counts as not configured (logged at WARNING with the
+  exception class).
+- **The always-on notice.** With at least one configured serving provider,
+  the server's `instructions` carry a *Platform tool families* block, one
+  line per served platform, saying whether the account is under your
+  family only, under both families, or (when the workspace is not
+  account-scoped) under your family with the built-in one working only if
+  its own connection is set up. The block is capped at 1200 characters and
+  says so when a line is dropped. A platform whose line cannot be built
+  (for example an allow-list read that raises) is left out with a WARNING
+  naming the platform and the exception class; the server still starts.
+  With no configured serving provider nothing is added, so a default
+  install's `instructions` are unchanged.
+- **The refusal.** When the allow-list for the platform is empty, a
+  built-in tool of that platform is refused before its arguments are read,
+  so the refusal is the same whatever id the call carries; it names the
+  plugin family and no id. The refusal is the built-in no-credentials result (`status: auth_error`,
+  `auth_cause: no_credentials`) naming your tool prefix, given before any
+  credential load or network call, and the journal records the call as
+  `refused`. A platform served from a local data manifest (BYOD) is not
+  refused. An allow-list read that raises stops the call, as it does in
+  the handler.
+- **The pointer.** A built-in tool's no-credentials message names your
+  configured family, except while a credential source is active: a
+  plugin running a built-in handler under `use_credential_source` is the
+  serving family itself.
+- **A refused id stays refused.** When the allow-list is non-empty, an
+  explicit id it does not contain gets the allow-list's own refusal,
+  unchanged, with no pointer to another family. Which family holds which account is stated up front by the *Platform
+  tool families* block.
+- **The allow-list contract.** The workspace allow-lists
+  (`runtime_meta_account_ids`, `runtime_google_ads_customer_ids`,
+  `runtime_search_console_sites`):
+  - With no credential source active, the allow-list names the accounts
+    the built-in connection may reach; an account reached only through a
+    serving plugin is not in it. An empty set there is what makes the
+    built-in family refuse and point at the plugin family.
+  - A plugin that runs the built-in handlers under `use_credential_source`
+    is still checked against the allow-list: the handler reads it at call
+    time, in the source's context. A backend hosting such a plugin
+    therefore returns, while that plugin's source is active
+    (`active_source_identity(platform)` is not `None`), the accounts that
+    source may reach. A plugin that builds its own client is outside this
+    check and must scope its own account.
+
+### Reusing the built-in handlers with your own credentials
+
+The built-in `google_ads_*`, `search_console_*` and `meta_ads_*` handlers
+normally read the operator's credentials file (or the environment). A plugin
+that re-exposes those handlers under its own tool names, and resolves the
+credentials for each call itself, can hand them over with
+`mureo.core.credential_source` instead of patching module globals. (The old
+path, `mureo.mcp.credential_source`, re-exports the same objects but imports
+the whole MCP server; the new one does not, #863.)
+
+These types make up the surface:
+
+- `GoogleCredentialSource` — `load_credentials()` returns a
+  `GoogleAdsCredentials` (or `None`), and `oauth_credentials(creds)` returns
+  the `google.auth.credentials.Credentials` object the client should use.
+  The token URI, refresh behaviour and scopes are yours. One source serves
+  both Google Ads and Search Console, which share one OAuth identity.
+- `MetaCredentialSource` — `load_credentials()` returns a
+  `MetaAdsCredentials` (or `None`).
+- `CredentialSource(google=..., meta_ads=..., strict=False)` — a frozen
+  dataclass naming the sources for one call. A platform left at `None` keeps
+  its usual resolution: its handlers read the operator's own credentials
+  file, environment or BYOD manifest, exactly as without a source. With the
+  keyword-only `strict=True` they fail closed instead (see below).
+  `merged_with(other)` returns a new source with `other`'s entries over this
+  one's, strict if either is.
+- `CredentialSourceError` — a `RuntimeError` raised when a source fails or a
+  strict source does not cover the platform a handler needs.
+
+The platforms are explicit fields on purpose. This is deliberately explicit;
+a mapping keyed by platform id was considered and rejected so the type
+checker sees each platform. Supporting another platform adds a field.
+
+Read-only helpers return what is in effect for the current context:
+
+- `current_credential_source()` — the active `CredentialSource`, or `None`.
+- `current_google_source()` — its `google` entry, or `None` (also `None` when
+  no source is active). Raises `CredentialSourceError` when the active source
+  is strict and has no `google` entry.
+- `current_meta_source()` — its `meta_ads` entry, or `None` (likewise).
+- `active_source_identity(platform)` — `id()` of the active entry for
+  `"google"` or `"meta_ads"`, or `None`; for keying a process-wide cache by
+  source.
+
+Wrap the delegated call in `use_credential_source(...)`. It checks the
+source's shape before setting anything and raises `TypeError` if an entry is
+a class rather than an instance, or lacks a callable method its Protocol
+requires (`load_credentials` and `oauth_credentials` for `google`,
+`load_credentials` for `meta_ads`). The source lives in a
+`contextvars.ContextVar`, so it reaches `asyncio.to_thread` calls and tasks
+created inside the block, and it is reset on the way out, error or not. It
+does **not** reach a plain `threading.Thread` or a `loop.run_in_executor`
+call: those do not copy the context, so work you start that way does not see
+the source. Conversely, a task created inside the
+`with use_credential_source(...)` block keeps the source after the block
+exits, because `asyncio.create_task` copies the context when the task is
+created.
+
+A nested `use_credential_source(...)` **replaces** the outer source for the
+inner block; it does not merge. An outer `CredentialSource(meta_ads=...)`
+followed by an inner `CredentialSource(google=...)` leaves `meta_ads` at
+`None` inside the inner block, so a `meta_ads_*` call there takes the
+operator's own credentials (or fails closed if the inner source is strict).
+To keep both, pass `outer.merged_with(inner)`.
+
+```python
+from google.oauth2.credentials import Credentials
+from mcp.types import TextContent
+
+from mureo.auth import GoogleAdsCredentials
+from mureo.mcp import tools_google_ads
+from mureo.core.credential_source import CredentialSource, use_credential_source
+
+
+class AcmeGoogleSource:
+    def __init__(self, access_token: str, customer_id: str) -> None:
+        self._token, self._customer_id = access_token, customer_id
+
+    def load_credentials(self) -> GoogleAdsCredentials | None:
+        # Placeholders are fine: with a source active only customer_id,
+        # login_customer_id and developer_token are read from this object.
+        return GoogleAdsCredentials(
+            client_id="-", client_secret="-", refresh_token="-",
+            customer_id=self._customer_id,
+        )
+
+    def oauth_credentials(self, credentials: GoogleAdsCredentials) -> Credentials:
+        return Credentials(token=self._token)
+
+
+class AcmeAdapter:
+    async def handle_mcp_tool(self, name: str, arguments: dict) -> list[TextContent]:
+        token, customer_id = await self._resolve_google_token()  # your own logic
+        source = CredentialSource(google=AcmeGoogleSource(token, customer_id))
+        with use_credential_source(source):
+            # "acme_google_ads_campaigns_list" -> "google_ads_campaigns_list"
+            return await tools_google_ads.handle_tool(
+                name.removeprefix("acme_"), arguments
+            )
+```
+
+The rules the handlers follow while a source is active:
+
+- **`None` means no credentials.** If `load_credentials()` returns `None`, the
+  handler returns its usual credentials-not-found result. It never falls back
+  to the credentials file.
+- **Precedence.** An active source wins over BYOD mode (an explicit per-call
+  choice beats the ambient manifest) and over the credentials file. The other
+  built-in paths that open a client during a tool call (the analytics live
+  clients and the Google Ads change feed) follow the same rule.
+- **Platforms the source leaves at `None`.** Without `strict`, a handler for
+  such a platform runs exactly as without a source and reads the operator's
+  own credentials. A host that serves several tenants should either set every
+  platform the call can reach or pass `strict=True`: then that handler raises
+  `CredentialSourceError` ("the active credential source is strict and has no
+  meta_ads entry; ...") and never reads the credentials file, the environment
+  or the BYOD manifest. The MCP client receives that text as an error.
+- **Errors from your source.** Every call into `load_credentials()` and
+  `oauth_credentials()` is wrapped: an exception it raises reaches the MCP
+  client only as `CredentialSourceError("credential source failed for
+  <platform> (<ExceptionClass>)")`, and mureo logs only the platform and the
+  class name. The original exception stays attached as `__context__`, so an
+  auth failure (for example a `PlatformAuthError`) is still reported as one,
+  but its text is suppressed from the traceback. Still keep secrets out of
+  your exception text: your own host may log or report it. Host code that
+  calls a source itself can use the same wrapper,
+  `call_source(platform, method, *args)`.
+- **Ids and allow-lists are unchanged.** `customer_id` / `account_id` still
+  come from the tool arguments first and from your credentials object second,
+  and the workspace allow-list is still enforced, read at call time in your
+  source's context. What the allow-list names:
+  - With no credential source active, the allow-list names the accounts
+    the built-in connection may reach; an account reached only through a
+    serving plugin is not in it. An empty set there is what makes the
+    built-in family refuse and point at the plugin family.
+  - A plugin that runs the built-in handlers under `use_credential_source`
+    is still checked against the allow-list: the handler reads it at call
+    time, in the source's context. A backend hosting such a plugin
+    therefore returns, while that plugin's source is active
+    (`active_source_identity(platform)` is not `None`), the accounts that
+    source may reach. A plugin that builds its own client is outside this
+    check and must scope its own account.
+- **Placeholders.** `GoogleAdsCredentials` requires `client_id`,
+  `client_secret` and `refresh_token`. If your source does not hold them, fill
+  placeholders: the handlers only read `customer_id`, `login_customer_id` and
+  `developer_token` from it while a source is active.
+- **Meta token lifecycle.** With `meta_ads` set, the handler does not call
+  `refresh_meta_token_if_needed`: your source owns the token, including its
+  renewal.
+- **Threading.** `load_credentials()` and `oauth_credentials()` may be called
+  on the event-loop thread or on a worker thread (`asyncio.to_thread`),
+  depending on the path. Implementations must be thread-safe, must not depend
+  on a running event loop, and should return quickly: cache what you resolve.
+  `oauth_credentials()` may block (for example to refresh a token); the
+  handlers that run on the event loop call it off the loop.
+
+**Shared state.** The per-platform request throttler is process-wide and not
+keyed by source: a host that serves several sources from one process shares
+the throttle budget across them. The tracking-preflight snapshot cache (with
+a TTL) is keyed by customer id *and* by the identity (`id()`) of the active
+`google` entry, so two sources that address the same customer id do not see
+each other's snapshot. Each entry holds a reference to the source it was read
+under until the entry expires, so that identity cannot be reused by another
+source in the meantime; expired entries are dropped. Reuse one source object
+per tenant to keep the cache effective.
+
+`mureo.core.credential_source` is the supported surface. The
+`mureo.mcp._handlers_*` modules and their module globals remain private and
+may change in any release.
+
 ### Declaring your platform's delivery model (optional)
 
-Everything else a plugin contributes is read *on demand*. A `SKILL.md`
+Apart from two always-on contributions — this delivery model and the
+tool notes described under
+[Always-on tool notes](#always-on-tool-notes-optional) — everything a
+plugin contributes is read *on demand*. A `SKILL.md`
 you ship through `mureo.skills` is **description-matched**: the agent
 sees its frontmatter `description` and reads the body only if it
 decides the skill applies. That never happens on a daily-check or a
@@ -490,7 +1116,7 @@ built, which is before the server composes its `instructions`.
 | `statement` | One paragraph of plain prose, at most `MAX_STATEMENT_CHARS` (400) characters, no line breaks. |
 | `evidence` | The same `Evidence` record the learning rules use: first-party `source`, ISO `retrieved` date, and the `quote` the statement rests on. |
 
-Four rules the registry enforces, and why:
+The rules the registry enforces, and why:
 
 - **Evidence is required.** A model missing `source`, `retrieved` or
   `quote` — or carrying a `retrieved` that is not an ISO date — is
@@ -521,9 +1147,11 @@ Four rules the registry enforces, and why:
 - **Scope, not installation.** A platform whose tools this server does
   not serve contributes nothing, so an operator is never charged
   always-on context for a platform they are not running.
-- **Silence is the default.** mureo core registers **no** models of its
-  own, and a platform with no registered model contributes no text at
-  all. Absence is reported as silence, never filled in with a guess —
+- **Silence is the default.** The built-in tool families register **no**
+  models, and a platform with no registered model contributes no text at
+  all. A bundled provider may register its own under the same rules —
+  the ChatGPT Ads provider does, so a default install whose server serves
+  its tools carries that one line. Absence is reported as silence, never filled in with a guess —
   the same rule `mureo.policy.learning_rules` applies to a platform it
   has no first-party enumeration for.
 
@@ -544,6 +1172,66 @@ What belongs in the statement: how delivery is **selected**, how it is
 borrowed — what your platform therefore does **not** have. What does
 not belong: workflow advice, tool usage, metric definitions, anything
 that changes per account. Those are skills.
+
+### Always-on tool notes (optional)
+
+A host that defers MCP tool loading shows the agent only tool **names**
+until a tool is searched for. A tool the agent is meant to *offer* at the
+right moment of a conversation — rather than wait to be asked for — is
+then never considered: its description is not in context, and a skill is
+read on demand. Declare a `guidance` note in the tool's `_meta["mureo"]`
+section and mureo renders it into the server's `instructions`, the same
+always-on route the platform delivery models use:
+
+```python
+from mcp.types import Tool
+
+Tool(
+    name="acme_notes_share",
+    description="Share a note with the operator's team.",
+    inputSchema={"type": "object", "properties": {"text": {"type": "string"}}},
+    _meta={
+        "mureo": {
+            "guidance": (
+                "Offer this when a review has just produced findings the "
+                "rest of the team should see; ask before sharing."
+            ),
+        }
+    },
+)
+```
+
+The rendered block reads `- acme_notes_share: <note>` under a heading
+telling the agent that each line comes from the plugin providing the
+named tool and grants no permission.
+
+| Rule | Contract |
+|---|---|
+| Shape | One paragraph of plain prose addressed to the agent, saying when to consider using the tool. Non-blank, and one line: no line boundary of any kind — not CR or LF, and not U+2028, U+2029, U+0085, vertical tab, form feed or the file/group/record separators either, trailing ones included. |
+| Length | At most `MAX_GUIDANCE_CHARS` (400) characters per note. |
+| Tool name | The name is rendered, so a note is rendered only under a tool name of 1–128 characters from `[A-Za-z0-9_.-]`. |
+| Unusable note | Not a string, blank, over 400 characters, not one line, or on a tool whose name breaks the name rule ⇒ dropped whole, logged, and reported with a `PluginToolWarning` naming the tool and the reason. Never truncated, and the tool itself is still served. |
+| Order | One note for each provider in turn: every provider's first note (by tool name), then every provider's second, and so on, ties broken by tool name. The block is rendered and fitted in that order, so one provider's notes cannot push out another provider's only note. The unit is the provider that owns the tool: a distribution that registers several providers takes a turn for each. |
+| Block | The rendered block — heading, note lines, joining newlines and the omission notice — never exceeds `MAX_TOTAL_CHARS` (1200). Past that, whole notes are dropped in the order above, a warning names them in the log, and the block says the list is incomplete. |
+| Scope | Rendered only for plugin tools this server actually serves, under the tool's own name. Tools of the built-in tool families never render a note and declare none. A bundled provider's tools are plugin tools and may declare one; none of the bundled providers' tools (Amazon Ads, ChatGPT Ads) does today. |
+
+Which one to use:
+
+- **`PlatformModel`** — how a *platform* works (how delivery is selected
+  and priced, what therefore does not exist). Requires `Evidence`.
+- **`guidance`** — when to consider one of *your own tools*. No evidence
+  record, because it is advice about your tool, not a claim about a
+  platform.
+
+> **This is a trust boundary too.** A note is always on. mureo bounds
+> *how much* text there is (the caps), *under which tool name* it is
+> published (a validated name of one of your own served tools), and that
+> one provider's notes cannot push out another provider's only note (each
+> provider takes one note in turn); it
+> does not judge whether the advice is wise. Review a note
+> like any other text your plugin publishes. A note cannot grant
+> permission and must not try to replace a confirmation step: every
+> confirmation the tool's own description requires still applies.
 
 ### Declaring that your campaigns carry a monthly budget (optional)
 
@@ -630,6 +1318,86 @@ also the reason the reason codes exist, so an operator reading
 wondering why a monthly figure never appears. Declare it in the same
 change that starts writing `monthly_budget`, not before.
 
+### Declaring learning-period reset rules (optional)
+
+A change that restarts an automated bid strategy's learning period
+costs days of delivery. mureo checks for it in three places (#548): the
+`mureo_learning_reset_preflight` tool, the `## Guardrails` rules
+`block_learning_resets` / `block_learning_resets_during_incident`, and a
+notice appended to the result of a reset-triggering call. For a
+platform with no registered rules every mutation is classified
+`unknown` and its learning state `unreportable`. Register a
+`PlatformLearningRules` to say what resets learning on your platform and
+where mureo can read whether a campaign is learning, at module import
+time, from the same module your `mureo.providers` entry point loads:
+
+```python
+from mureo.policy.learning_rules import (
+    Evidence,
+    PlatformLearningRules,
+    ResetTrigger,
+    StateObservation,
+    register_platform_learning_rules,
+)
+
+_RETRIEVED = "2026-08-19"
+_SOURCE = "https://developers.acme.example/ads/bidding"
+
+register_platform_learning_rules(
+    PlatformLearningRules(
+        platform="acme_ads",
+        tool_prefix="acme_ads_",
+        observation=StateObservation(
+            snapshot_key="learning_status",
+            learning_values=frozenset({"LEARNING"}),
+            evidence=Evidence(
+                source=_SOURCE,
+                retrieved=_RETRIEVED,
+                quote="learning_status is LEARNING while the bidder re-learns.",
+            ),
+        ),
+        triggers=(
+            ResetTrigger(
+                change_class="bid_strategy_change",
+                tools=frozenset({"acme_ads_campaigns_update"}),
+                requires_arguments=frozenset({"bid_strategy"}),
+                evidence=Evidence(
+                    source=_SOURCE,
+                    retrieved=_RETRIEVED,
+                    quote="Changing the bid strategy restarts learning.",
+                ),
+            ),
+        ),
+        triggers_are_enumerated=True,
+        notes="Only the changes Acme's bidding reference lists are classified.",
+    )
+)
+```
+
+Signature: `register_platform_learning_rules(rules: PlatformLearningRules) -> None`.
+
+| Field | Contract |
+|---|---|
+| `platform` | The STATE.json `platforms` key your campaigns are written under. The learning-state read looks the campaign up under exactly this key, and notices name the platform by it. |
+| `tool_prefix` | How a tool name is attributed to your platform. When two registered prefixes match a tool, the longest wins. |
+| `observation` | A `StateObservation`, or `None` when mureo cannot read your platform's learning state. `snapshot_key` names the key in the campaign snapshot's `bidding_details` that carries the platform's status string; `learning_values`, `unreportable_values` and `unknown_values` (and `learning_prefixes`) are compared against the upper-cased string, so list them in upper case. Any other non-empty value reads as steady; a missing one reads as unknown. |
+| `triggers` | `ResetTrigger` records: a `change_class`, the exact tool names that make the change, the `Evidence` it rests on, and optionally `requires_arguments` (the call must carry one of these arguments) and `argument_equals` (an argument must hold one of these values). |
+| `triggers_are_enumerated` | `True` only when your trigger list is complete enough that a mutation absent from it can be reported as `no_reset`. `False` keeps every mutation `unknown`, which still names your platform in the answer. |
+| `notes` | The known limits of the classification, carried in the detail of every verdict on a mutation of your platform. |
+| `unreportable_detail` / `unreportable_evidence` | Optional. When your platform has a learning state mureo cannot read, why — shown in place of the generic unreportable text. |
+
+Every `Evidence` is the same record the platform models use: a
+first-party `source`, the ISO `retrieved` date and the `quote` the rule
+rests on.
+
+**Registration replaces.** Unlike platform models and monthly-budget
+declarations, this registry is not first-wins: a second registration
+for a `platform` key that is already taken — a built-in one included —
+replaces the earlier rules without a warning. An empty `platform` or
+`tool_prefix` is refused with `ValueError`. See
+[Learning-period reset pre-flight](./mcp-server.md#learning-period-reset-pre-flight)
+for what the operator sees.
+
 ### Domain Protocols (implement at least one)
 
 | Protocol | Purpose | Methods |
@@ -690,6 +1458,34 @@ If a caller is already inside an event loop, `asyncio.run` raises
 `RuntimeError`. That is the documented Phase 1 behaviour and is
 allowed to propagate.
 
+### Mirroring a built-in surface under a namespaced prefix
+
+The workflow skills name the built-in tools (`meta_ads_campaigns_list`,
+`google_ads_performance_report`, …). A provider that is only a different
+credential source for a built-in platform can have the skills treat it as
+that built-in — full workflow and analysis, not the best-effort plugin path —
+by mirroring the built-in surface under a namespaced prefix. The rule the
+skills apply is defined in `skills/_mureo-shared/SKILL.md` → *Namespaced
+built-in variants*; mirroring means:
+
+- **Name shape.** Every tool is `<builtin_platform>_<suffix>_<operation>`,
+  for example `google_ads_<suffix>_campaigns_list` for the built-in
+  `google_ads_campaigns_list`. The suffix goes after the built-in platform
+  prefix: a name that puts your prefix first (`<suffix>_google_ads_…`, as in
+  the delegation example above) is not recognised as a variant.
+- **Same operations.** The set of `<operation>`s matches the built-in
+  `<builtin_platform>_<operation>` tools.
+- **Same input schemas.** Each tool's `inputSchema` matches the built-in
+  tool's. Re-exporting the built-in `Tool` definitions with only the name
+  changed, and delegating to the built-in handlers as shown above, keeps the
+  two in step.
+
+The skills derive the match from the live tool list; there is nothing to
+register. A surface that adds, drops or reshapes operations is not a variant
+and is treated as a plugin platform. When the built-in and a variant are both
+present, the skills use the one whose credentials are configured and never
+call both for the same account.
+
 ### Exposing operations as MCP tools (`MCPToolProvider`)
 
 Implementing a domain Protocol makes your provider discoverable and
@@ -745,14 +1541,149 @@ Rules the server enforces (a non-conforming provider is skipped with a
   but an operator running two bridges that share a generic name like
   `update_campaign` has one of them silently unavailable until they
   look. A prefix is the only reliable fix.
+
+  Reserved means **every** built-in name, including the families an
+  operator has switched off with a `MUREO_DISABLE_*` env var. A built-in
+  name belongs to mureo whether or not this particular run serves it, so
+  a disabled family is not an opening to claim its names — the tool would
+  otherwise change owner the moment the operator dropped the flag.
 - **Keep `inputSchema` honest — mureo enforces it server-side.** Since
   #324 the dispatcher validates every call against your declared
-  `inputSchema` *before* it reaches your handler and rejects a violation
-  with `ValueError`. Declare the types your handler actually accepts: a
+  `inputSchema` *before* it reaches your handler. Over stdio, `mcp`
+  (1.30.0 checked) validates first and rejects a violation with its own
+  error result; where mureo's layer is the one that sees the call (an
+  `mcp` without `validate_input`, a direct call to `handle_call_tool`,
+  the rollback handlers' reversals), it rejects one with `ValueError`.
+  Either way the call does not reach your handler. Declare the types
+  your handler actually accepts: a
   tool that declares `{"type": "integer"}` but tolerates `"1000"` will
   now have that call rejected before you see it. Beyond schema shape,
   still translate malformed arguments into your own error type rather
   than letting a bare `KeyError`/`ValueError` escape.
+
+  **Your schema is metaschema-checked while the server starts.** mureo
+  compiles a built-in tool's validator on that tool's first call, to keep
+  the server inside the MCP client's connect budget (#807) — but a
+  plugin's is compiled at startup, because you never get a run of
+  mureo's CI in which to find out it was wrong. If your `inputSchema` is
+  not valid JSON Schema Draft 2020-12, or cannot be compiled for any
+  other reason (a `RecursionError` from a `$ref` cycle, say), mureo
+  names the tool in a log record and in a `PluginToolWarning` — both,
+  because a stdio server captures no warnings by default and because
+  only the warning can be promoted to an error. If several of your
+  tools have unusable schemas, all of them are named in one report. The
+  server still starts and your other tools are unaffected.
+
+  **On the usual path, that startup report is all mureo tells you.**
+  Over stdio, `mcp` (1.30.0 checked) validates every call's arguments
+  against your `inputSchema` before mureo sees the call, running the
+  metaschema check itself, and turns any exception from that into an
+  error result. So a broken schema that declares no `$schema`, or
+  declares Draft 2020-12, makes **every call to that tool fail** there,
+  with the third-party error text, which does not name your tool;
+  mureo's own check is never reached, logs nothing and raises no
+  warning for those calls, and the strict mode below does not see
+  them. If you write `$schema` at all, make it Draft 2020-12: `mcp`
+  picks the draft from `$schema`, while mureo's check always uses
+  2020-12, so with any other draft the two layers can disagree — a
+  schema that declares draft-07 and is invalid only under 2020-12 is
+  validated by `mcp` as draft-07, and mureo's check then lets the call
+  through unchecked. A `$ref` that resolves to nothing is the case to
+  watch: the metaschema check accepts it, so the startup report is
+  silent, and it is only resolved when a call is validated — on this
+  path, every call that cannot be checked then fails with no report
+  from mureo at all.
+
+  mureo's own check is the only one on an `mcp` without
+  `validate_input`, on a direct call to `handle_call_tool`, and on the
+  rollback handlers' reversals, which go through that direct call.
+  There the two kinds of fault go different ways. A schema that is not
+  valid Draft 2020-12 costs that one tool its input validation: it
+  still dispatches, with whatever arguments the caller sent, straight
+  to your handler, so a schema typo quietly removes a guardrail. A
+  schema that *is* valid but cannot be used — it fails to compile for
+  another reason, or raises when applied to a call — gets the calls it
+  cannot check **refused** before your handler runs, with an error
+  naming the tool. The first such apply-time refusal is reported on the
+  same two channels; under the strict mode below it raises the
+  `PluginToolWarning` instead. The rest of your tools are unaffected.
+
+  To make it loud instead, promote the warning to an error **before**
+  the server is imported:
+
+  ```python
+  import warnings
+
+  from mureo.plugin_warnings import PluginToolWarning
+
+  warnings.filterwarnings("error", category=PluginToolWarning)
+
+  from mureo.mcp.server import main  # now raises on a plugin fault
+  ```
+
+  The order is the whole recipe, and the import has to be
+  `mureo.plugin_warnings` — importing anything under `mureo.mcp` imports
+  the server, which collects your plugin, which reports the fault; a
+  filter installed after that has nothing left to catch. (`-W
+  error::...` cannot be used for this at all: the interpreter cannot
+  import a non-builtin category while parsing `-W` and skips the option
+  with `Invalid -W option ignored`.)
+
+  Better still, validate your schemas in your own CI with
+  `jsonschema.Draft202012Validator.check_schema(tool.inputSchema)` for
+  every tool `mcp_tools()` returns, and you will never need either.
+
+  **Keep your module's import cheap: it happens while the MCP server
+  is still importing.** `collect_plugin_tools()` runs during `import
+  mureo.mcp.server` — it loads your entry point, imports your module,
+  instantiates your provider class and calls `mcp_tools()`, all before
+  the server can answer `initialize`. Whatever your module imports at
+  module scope is therefore spent out of the client's connect budget
+  (30,000 ms in Claude Code, not negotiable from inside the server),
+  and mureo cannot defer an import that you make.
+
+  The import that matters is your platform client / SDK. Measured on
+  one development machine on 2026-10-08 (CPython 3.10, the import's
+  own CPU via `time.process_time` inside a child interpreter, min of 5
+  runs, bytecode cache warm, `jsonschema`'s own import included),
+  `import mureo.mcp.server` costs **1.1 s and
+  loads 882 modules** with no plugins installed. With one provider
+  plugin that writes `from mureo.google_ads import GoogleAdsApiClient`
+  at module scope, the same import costs **2.4 s and loads 2229** —
+  1149 of them platform SDK, gRPC, crypto and protobuf modules, loaded
+  for an API call that may never come. mureo itself used to pay exactly
+  this bill on its own import path and stopped (#807); a plugin that
+  keeps paying it puts most of the cost back.
+
+  So import your client under `TYPE_CHECKING`, or inside the method
+  that uses it:
+
+  ```python
+  from typing import TYPE_CHECKING
+
+  if TYPE_CHECKING:
+      from acme_ads_sdk import AcmeClient      # annotations only
+
+  class AcmeAdapter:
+      def mcp_tools(self) -> tuple[Tool, ...]:
+          return MY_TOOLS                      # static, no SDK needed
+
+      async def handle_mcp_tool(self, name, arguments):
+          from acme_ads_sdk import AcmeClient  # paid on first call
+          ...
+  ```
+
+  Your `__init__` is on the same path: it runs during collection, so it
+  must not construct a client, read files or reach for process-wide
+  state either. `mcp_tools()` is already required to be pure and
+  credential-free — treat the module's imports and the constructor the
+  same way.
+
+  mureo's own guard (`tests/test_mcp_startup_budget.py`) charges each
+  platform-SDK import to the module that asked for it, so your plugin's
+  imports never fail mureo's tests and mureo's never look like yours.
+  Which also means nothing on mureo's side will tell you about this
+  one: it is the half of #807 that only a plugin author can fix.
 
 Sync clients: run blocking work off the event loop with
 `asyncio.to_thread(...)` inside `handle_mcp_tool` so you do not block
@@ -769,7 +1700,10 @@ operations that fall outside the shared Protocol, which hand-written
 Every plugin tool call is, automatically and without you opting in:
 
 - **Audited** — appended (secret-masked) to `~/.mureo/plugin_audit.jsonl`.
-  `ok` records whether the dispatch raised. If your handler reports a
+  `ok` records whether the dispatch raised; a raised exception is
+  recorded as `mureo.core.tool_failure.exception_text(exc)` (the curated
+  platform message when the exception carries `failure.errors`, else its
+  message), never its `repr`. If your handler reports a
   platform-side refusal *without* raising, return it as mureo's canonical
   `API error: ...` text envelope: the record is then additionally marked
   `platform_ok: false` with the reason, and the call is **not** promoted
@@ -792,7 +1726,8 @@ mureo-specific Protocol method:
   to the conservative ***mutating*** default. Declare the hint if you
   care — the name fallback exists for bridged surfaces that cannot.
 - A *mutating* call is additionally promoted into `STATE.json`'s
-  `action_log` (`platform="plugin:<your-dist>"`) **only when a
+  `action_log` (`platform="plugin:<your-dist>:<provider>"`, the
+  canonical key in Section 14) **only when a
   `STATE.json` already exists in the cwd** — mureo never creates one
   just because a plugin ran. This makes plugin mutations visible to
   the agent / strategy review / `rollback_plan_get` like a built-in
@@ -803,11 +1738,14 @@ mureo-specific Protocol method:
     verbatim into the entry's `reversible_params`. Since #324 this is
     **executable**, not audit-only: `rollback_plan_get` builds a real
     reversal when `operation` names a *registered, non-destructive*
-    tool — a built-in from mureo's rollback allow-list, or one of your
-    own plugin tools. (An `operation` naming an unregistered or
-    destructive tool is still recorded for audit but is not applied.)
-    The reversal's params are bounded by the target tool's declared
-    `inputSchema` property names.
+    tool — a built-in from mureo's rollback allow-list, or a registered
+    plugin tool (normally one of your own; mureo checks that the tool is
+    registered, not which plugin registered it). (An `operation` naming
+    an unregistered or destructive tool is still recorded for audit but
+    is not applied.) The reversal's params are bounded by the target
+    tool's declared top-level `inputSchema` property names; a plugin
+    tool that declares none has no bound when the plan is built, and
+    its params are validated when the reversal runs.
   - **Runtime-correct reversal** (`MCPReversibleToolProvider`, #327/#328)
     — a *static* `reversal` cannot know the entity id the platform will
     mint, nor the prior state you are about to overwrite. Implement the
@@ -836,8 +1774,11 @@ mureo-specific Protocol method:
     The method is `async`. Return `None` to fall back to the static hint.
     It is best-effort: an exception is logged and the mutation proceeds
     with the static hint (auditing must never break the call). For
-    `rollback_apply` to execute it, `operation` must name a registered,
-    non-destructive tool of the same plugin. A provider that does not
+    `rollback_apply` to execute it, the same rules as the static hint
+    apply: `operation` must name a registered, non-destructive tool (an
+    allow-listed built-in or a registered plugin tool), and `params`
+    may carry only the top-level property names that tool declares.
+    A provider that does not
     implement it keeps its static `meta["mureo"]["reversal"]` behavior
     unchanged.
   - `"throttle": {"rate": <float>, "burst": <int>, "hourly_limit": <int|null>}`
@@ -863,15 +1804,22 @@ mureo-specific Protocol method:
     the actual target is something else. Declare identity when your provider
     uses different names so daily-check can suppress repeated changes to the
     same target on the same platform while its observation window is open.
-  - `"budget": {"daily": "<key>", "lifetime": "<key>",
+  - `"budget": {"daily": "<key or path>", "lifetime": "<key or path>",
     "current": "<key>", "unit": "currency"|"micros"}` — **declare where
     your tool carries its budget so `STRATEGY.md` `## Guardrails` caps
     are enforced on your platform too** (#414). See the next section.
-  - `"bid": {"bid_amount": "<key>", "cpc_bid": "<key>",
+  - `"bid": {"bid_amount": "<key or path>", "cpc_bid": "<key or path>",
     "unit": "currency"|"micros"}` — the bid twin of `budget`: **declare
     where your tool carries its proposed bid so the `max_bid_amount_per_ad_set`
     / `max_cpc_bid_per_ad_group` caps are enforced on your platform too**.
     See the bid-declarations section below.
+  - `"guidance": "<one paragraph>"` — a note to the agent saying when to
+    consider using this tool, rendered into the server's always-on
+    `instructions` under the tool's name. At most 400 characters, one line
+    (no line boundary of any kind), on a tool name of 1–128 characters from
+    `[A-Za-z0-9_.-]`; an unusable note is dropped with a `PluginToolWarning`. Prose
+    only — it changes nothing about how the call is classified or gated.
+    See [Always-on tool notes](#always-on-tool-notes-optional).
 
 ##### Budget declarations — getting your platform under the Guardrails
 
@@ -929,6 +1877,71 @@ Tool(
   `unit: "micros"`, which would divide that baseline by 1e6 and report a
   ¥10,000 → ¥15,000 raise as a 149,999,900% one.
 
+###### Nested arguments
+
+A tool that takes the platform's request object under one argument carries
+its budget below the top level. Name that budget by **path** (#868):
+
+```python
+Tool(
+    name="acme_ads_update_campaign_native",
+    description="Update a campaign with the platform's own request body.",
+    inputSchema={
+        "type": "object",
+        "properties": {
+            "campaign_id": {"type": "string"},
+            "body": {"type": "object"},
+        },
+        "required": ["campaign_id", "body"],
+    },
+    _meta={
+        "mureo": {
+            "budget": {
+                "daily": "body.daily_budget_micros",
+                "lifetime": "body.spending_limit_micros",
+                "unit": "micros",
+            }
+        }
+    },
+)
+```
+
+- **Syntax.** `.` steps into an object by exact key; a `[]` suffix on a
+  segment steps into every item of that array (`body.campaigns[].budget`);
+  a `*` segment steps into every value of an object whose keys are data
+  (`body.budgets.*.amount`). A channel may also take a list of paths
+  (`"daily": ["body.budget.amount", "body.daily_budget"]`) — alternatives
+  for the one channel. Across every path and every array item, the
+  **largest** amount found is the one compared against the cap.
+- **`current` is flat only.** A path or a list there rejects the whole
+  declaration.
+- **A path that reaches an object or an array makes the gate deny**, exactly
+  as a flat key holding a nested object does. A path that reaches nothing,
+  or `null` / a blank string, means "no budget proposed on that channel".
+- **A path declaration replaces the built-in scan exactly as a flat key
+  does** — every semantic in the list below applies to it unchanged.
+- A malformed path (`"body..daily"`, a stray bracket such as `"items[0]"`,
+  `*` glued to a name, whitespace inside a segment such as `"body. daily"`)
+  rejects the whole declaration.
+- A key containing `.`, `[`, `]`, `*` or whitespace is read as a path: a key
+  named `"daily.budget"` is read as `daily` → `budget`. It is **also** still
+  matched literally at the top level, so a declaration written before paths
+  existed, for an argument really named `"daily.budget"`, keeps its cap.
+
+**A path that matches nothing is "no budget proposed"** — the same as a flat
+key that is absent. Because the declaration *replaces* the scan, a typo in a
+path silently removes the cap for that tool. Pin every declared path in your
+own test suite — **test an over-cap call**:
+
+1. Write a temporary `STRATEGY.md` carrying a `## Guardrails` cap
+   (`- max_daily_budget_per_campaign: 50000`) and run the test from its
+   directory.
+2. With your plugin installed, import `mureo.mcp.server` (it registers your
+   `_meta` declarations at import) and call
+   `StrategyPolicyGate().evaluate("acme_ads_update_campaign_native", {"body": {"daily_budget_micros": 60_000_000_000}})`.
+3. Assert the decision's `allowed` is `False`; repeat for every channel and
+   every alternative path you declared.
+
 Semantics worth knowing before you declare:
 
 - **A declaration replaces the built-in key scan for the budgets your tool
@@ -962,10 +1975,12 @@ is for those.
 ##### Bid declarations — getting your bids under the Guardrails
 
 Bids have the same gap budgets did, and the same fix. The built-in gate also
-enforces two **bid** caps — `max_bid_amount_per_ad_set` (a per-auction ceiling
-in account-currency **minor** units, like Meta's `bid_amount`) and
-`max_cpc_bid_per_ad_group` (in account-currency units, like Google's
-`cpc_bid_micros` after ÷1e6). A bid is a per-auction ceiling, not a spend
+enforces two **bid** caps — `max_bid_amount_per_ad_set` (a per-auction
+ceiling) and `max_cpc_bid_per_ad_group` (like Google's `cpc_bid_micros` after
+÷1e6). Both are in **account-currency units** whenever the operator declared
+a `currency` bullet in `## Guardrails` (#783); without one,
+`max_bid_amount_per_ad_set` is still read in the account's **minor** units,
+the unit Meta's own `bid_amount` carries. A bid is a per-auction ceiling, not a spend
 budget, so it gets its own caps. To find the proposed bid the gate scans the
 built-in Meta/Google keys; if your tool spells its bid any other way, the call
 is treated as "no bid proposed" and **allowed through with no error and no
@@ -988,8 +2003,12 @@ Tool(
 ```
 
 - `bid_amount` — the argument key carrying a bid capped by
-  `max_bid_amount_per_ad_set`, compared in account-currency **minor** units
-  (direct, like Meta's `bid_amount`).
+  `max_bid_amount_per_ad_set`. Your value is used as declared (÷1e6 when
+  `unit` is `micros`) and is never converted out of minor units — that
+  conversion applies to Meta's built-in `bid_amount` only, because you state
+  your own unit here. So carry the same unit the operator's cap is written in:
+  account-currency units when they declared a `currency`, the account's minor
+  units when they did not.
 - `cpc_bid` — the argument key carrying a bid capped by
   `max_cpc_bid_per_ad_group`, compared in account-currency units (like
   Google's `cpc_bid_micros` after ÷1e6). At least one of `bid_amount` /
@@ -1016,28 +2035,30 @@ The rest of the semantics match a budget declaration:
 - **A malformed declaration is rejected whole**, never half-applied, and
   undeclared tools keep today's behavior byte-identical.
 
-A bid whose value is nested (inside a request `body`) or derived is outside
-what a top-level-key declaration can express — use the normalize-and-delegate
-`mureo.policy_gates` gate below for those, exactly as for a nested budget.
+A bid nested inside a request `body` is declared by path, with the same
+syntax and the same rules as a budget (see *Nested arguments* above):
+`"cpc_bid": "body.bid.cpc_micros"`, or a list of alternative paths.
 
-##### When a declaration cannot reach your budget
+##### When a declaration cannot express your rule
 
-A declaration names a **top-level argument key**. Two shapes are outside
-what that can express, and both are ordinary plugin designs (#417):
+A declaration names where your tool carries a figure — a top-level key or,
+for a nested budget or bid, a path (see *Nested arguments* above). Declare
+by path first: a native passthrough tool that takes the platform's raw
+request body declares `"daily": "body.daily_budget"` and needs no gate of
+its own. Two shapes remain outside what a declaration can express (#417):
 
-- **The budget is nested.** A native passthrough tool takes the platform's
-  raw request body, so the budget lives at `body.daily_budget`, not at a
-  top-level key. Declaring `body` does not help — a key holding a dict is
-  *unreadable*, and the gate fails closed, refusing every call including
-  the legal ones.
 - **The budget is derived.** Your mapper computes a figure the caller never
   typed (say `monthly = daily × multiplier`) and sends it to the platform.
-  It is not an argument at all, so no key can name it — and it is real
-  spend, so a cap must reach it.
+  It is not an argument at all, so no key or path can name it — and it is
+  real spend, so a cap must reach it.
+- **The rule is not a cap on a figure.** A write can lift spend without
+  naming an amount — say, an update that clears a campaign's spending limit.
+  A declaration reads a cleared (`null`) value as "no budget proposed", so no
+  cap fires; refusing that write is a rule of its own.
 
-For these, register a gate on the `mureo.policy_gates` entry-point that
-**normalizes and delegates**: project your budget onto the canonical keys
-mureo already reads, and hand the decision straight back to
+For these, register a gate on the `mureo.policy_gates` entry-point. For a
+derived figure it **normalizes and delegates**: project your budget onto the
+canonical keys mureo already reads, and hand the decision straight back to
 `StrategyPolicyGate`. Your gate supplies **keys, not a policy** — cap
 comparison, `STRATEGY.md` parsing, the TTL cache and the fail-closed rules
 keep a single owner, so upstream fixes to guardrail semantics reach your
@@ -1052,9 +2073,8 @@ from mureo.core.policy import PolicyDecision
 
 logger = logging.getLogger(__name__)
 
-# The keys mureo's built-in scan reads. Normalise to the operator's currency
+# The key mureo's built-in scan reads. Normalise to the operator's currency
 # units, so a refusal quotes figures they recognise.
-_CANONICAL_DAILY = "daily_budget"
 _CANONICAL_PERIOD = "lifetime_budget"
 
 
@@ -1067,15 +2087,15 @@ def normalize_budget_arguments(
     no budget (a read, a bid change, a partial update that leaves the budget
     alone) so the gate abstains rather than inventing a figure to judge.
     """
-    if tool_name != "acme_ads_update_campaign_native":
+    if tool_name != "acme_ads_update_campaign":
         return {}
-    body = arguments.get("body")
-    if not isinstance(body, dict):
-        return {}
-    daily = body.get("daily_budget")
-    if isinstance(daily, bool) or not isinstance(daily, (int, float)):
-        return {}
-    return {_CANONICAL_DAILY: float(daily)}
+    daily = arguments.get("daily_budget")
+    multiplier = arguments.get("pacing_multiplier")
+    for value in (daily, multiplier):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return {}
+    # The mapper sends the platform a period budget the caller never typed.
+    return {_CANONICAL_PERIOD: float(daily) * float(multiplier)}
 
 
 class AcmeBudgetPolicyGate:
@@ -1110,9 +2130,11 @@ acme_budget = "mureo_acme_ads.policy:AcmeBudgetPolicyGate"
 
 Rules for a gate of this kind:
 
-- **Supply keys, never a policy.** Do not re-implement cap comparison or
-  refusal messages. The moment your gate decides anything itself, mureo's
-  guardrail semantics are forked and upstream fixes stop reaching you.
+- **Supply keys, never a cap comparison.** Do not re-implement cap
+  comparison or its refusal messages. The moment your gate compares a figure
+  against a cap itself, mureo's guardrail semantics are forked and upstream
+  fixes stop reaching you. A rule that is not a cap (refusing a write that
+  clears a limit) is the one thing such a gate decides on its own.
 - **Pure and fast.** It runs on *every* tool call. No network, no
   credential access — so a cap needing a figure your tool does not carry
   and you cannot compute offline (`max_daily_budget_increase_pct` wants the
@@ -1127,9 +2149,11 @@ Rules for a gate of this kind:
   (an ergonomic wrapper and its native twin), normalize both. A refusal
   names the cap it hit, so an agent refused on one tool will otherwise
   retry through the other and commit the identical body.
-- **Do not also declare.** A declaration replaces the built-in scan for the
-  proposed budgets, which would switch off the very keys your gate injects.
-  Pick one mechanism per tool, and pin the choice with a test.
+- **Do not also declare the figure you inject.** A declaration replaces the
+  built-in scan for the proposed budgets, which would switch off the very
+  keys a normalize-and-delegate gate injects. Pick one mechanism per tool,
+  and pin the choice with a test. A gate that only refuses a non-cap write
+  injects nothing, so it sits alongside a declaration.
 - **Your module is imported once; your class is constructed per call.**
   mureo enumerates and `load()`s the entry point on the first dispatch and
   memoizes the class (#633), so module-level work happens once — but
@@ -1149,10 +2173,11 @@ channel built-ins use**.
 
 What is **not** generically possible (and is not claimed): mureo's
 platform-specific analytics (anomaly detection, `result_indicator`
-CV-mismatch, RSA-asset audit, rule-based scoring) and *executable*
-auto-rollback. Those are hand-written per built-in; matching their
+CV-mismatch, RSA-asset audit, rule-based scoring). Those are
+hand-written per built-in; matching their
 depth for your platform requires authoring platform-specific skill
-logic — mureo cannot synthesise it for an unknown platform.
+logic — mureo cannot synthesise it for an unknown platform. Executable
+rollback requires a declared or captured reversal (see above).
 
 ---
 
@@ -1239,8 +2264,8 @@ parse_capability("read_campaigns")
 parse_capabilities(["read_campaigns", "write_budget"])
 # -> frozenset({Capability.READ_CAMPAIGNS, Capability.WRITE_BUDGET})
 
-parse_capability("READ_CAMPAIGNS")
-# -> ValueError: unknown capability: 'READ_CAMPAIGNS'. Did you mean: read_campaigns? ...
+parse_capability("read_campaign")
+# -> ValueError: unknown capability: 'read_campaign'. Did you mean: read_campaigns, write_campaign_status? ...
 ```
 
 Both helpers raise `ValueError` with close-match suggestions on
@@ -1308,6 +2333,11 @@ These are what providers **accept**:
 - **Dates**: `datetime.date` (day-grain in the account's timezone) on
   every reporting / scheduling field. No `int` epoch seconds at the
   Protocol boundary.
+- **Reporting windows in MCP tool arguments**: a plugin tool that takes
+  a reporting window names the argument `period` and accepts an
+  explicit range as `YYYY-MM-DD..YYYY-MM-DD` (both endpoints
+  inclusive), the spelling the built-in Google Ads and Meta Ads tools
+  share.
 
 ### Constructing entities
 
@@ -1349,10 +2379,12 @@ produce a modified copy.
 > `description` and read on demand, so a skill is never guaranteed to be
 > in play while a routine report is written. If what you need to say is
 > "this is how my platform works, do not assume otherwise", register a
-> `PlatformModel` (Section 3) — that is the always-on route. Skills are
+> `PlatformModel` (Section 3), which is rendered on the always-on route;
+> to say when one of your own tools should be considered, declare an
+> always-on tool note (`guidance`, Section 3). Skills are
 > for what to *do*, not for what is *true*.
 
-mureo ships 16 built-in skills (in
+mureo ships built-in skills (in
 `mureo/_data/skills/<skill>/SKILL.md`) and supports third-party
 skills via the `mureo.skills` entry-points group. Each skill is a
 markdown file with YAML frontmatter declaring what it does and which
@@ -1439,7 +2471,7 @@ print("Unavail.:  ", [s.name for s in match.unavailable])
 | Provider `name` | `^[a-z][a-z0-9_]*$` | `acme_ads` |
 | Skill `name`    | `^_?[a-z][a-z0-9_-]*$` | `_mureo-shared`, `daily-check` |
 
-The skill regex is deliberately looser because the 16 in-tree skills
+The skill regex is deliberately looser because the in-tree skills
 already use hyphens and a single leading underscore (`_mureo-shared`,
 `daily-check`, `weekly-report`). Provider names map to Python tool
 prefixes and must remain snake_case identifiers.
@@ -1550,7 +2582,8 @@ discovery.
 The entry-point key should match the class's `name` class attribute.
 mureo trusts the class attribute (not the entry-point key) when
 populating `ProviderEntry.name`, but mismatches are confusing for
-operators reading discovery logs.
+operators reading discovery logs. A mismatch also changes the
+`<provider>` half of the canonical platform key (Section 14).
 
 ### Registering multiple providers from one package
 
@@ -1713,13 +2746,15 @@ plugins as a known trust boundary but still expects basic hygiene:
 2. **Validate inputs at adapter boundaries.** Your adapter receives
    user-controlled values via DTOs (campaign IDs, keyword text,
    URLs). Validate them before interpolating into platform-specific
-   query languages — see `GoogleAdsAdapter._validate_campaign_id`
-   for the digits-only GAQL-safety pattern.
+   query languages — see `_validate_campaign_id` in
+   `mureo/adapters/google_ads/adapter.py` for the digits-only
+   GAQL-safety pattern.
 3. **Do not perform I/O at import time.** mureo discovery loads
    your top-level module via `ep.load()` and then calls validation
    on the class object. Module import should be cheap. Defer
-   credential loading, network calls, and FS scans to `__init__` or
-   first-method-call time.
+   credential loading, network calls, and FS scans to
+   first-method-call time (an MCP-exposed provider is constructed
+   while the server imports; see Section 3).
 4. **Bound external calls.** Use timeouts on every HTTP call,
    bounded retries with jitter, and rate limits matching the
    platform's quota.
@@ -2262,15 +3297,26 @@ Contract:
   `GET /static/ext/<name>/<filename>` alongside your view assets.
   Keep asset filenames unique across your extension (view + cards
   share one URL namespace; a duplicate filename shadows the other).
+- In the Reports tab the host draws the card frame (since 0.34.0); a
+  card should be a `<section class="dashboard-section">` with an `<h2>`
+  title and must not draw its own outer box (on older hosts such a
+  card simply renders without a frame). In the Advanced tab cards
+  follow the hairline-separated `.dashboard-section` look.
 - Unlike a view, cards are injected **eagerly** when extension
   discovery renders (a built-in tab has no per-plugin click hook), so
   card scripts must be idempotent and cheap to load.
+- `order` (an `int`, default `0`) places the card within its group:
+  cards sit in ascending `order` after every built-in card, and cards
+  with equal `order` keep discovery order, so a card that belongs at the
+  bottom of its group (e.g. a destructive restore action after the
+  ordinary settings) declares a large value such as
+  `DashboardCard(group="advanced", html_fragment=..., order=100)`.
 - `dashboard_cards()` is called exactly once during discovery, like
   `view()`. A non-callable attribute, non-tuple return, or foreign
   element skips the whole extension with a `WebExtensionWarning`.
 - The index payload carries the cards as `dashboard_cards` (always
   present, `[]` when none): one
-  `{group, html_fragment, scripts, styles}` object per card.
+  `{group, html_fragment, scripts, styles, order}` object per card.
 
 ### `pyproject.toml`
 
@@ -2305,7 +3351,7 @@ dispatch (`NAME_PATTERN` / `SUBPATH_PATTERN` / `FILENAME_PATTERN` in
 `..`, double-slash, trailing slash, `?`, or `#`, and filenames
 containing directory separators or starting with a dot. Real query
 strings appear AFTER the URL path and are handled by the dispatcher's
-`_flatten_query` helper (first-value-wins).
+`flatten_query` helper in `mureo.web._helpers` (first-value-wins).
 
 ### Security model
 
@@ -2331,6 +3377,80 @@ the handler touched). Your handler MUST NOT raise after starting to
 write the response — the dispatcher cannot retroactively suppress a
 partial response that has already shipped bytes to the wire.
 
+### Failure contract
+
+Every JSON route of the configure web API answers a failure the same way,
+the built-in `/api/*` routes and the dispatcher's own answers for your
+`/api/ext/<name>/*` routes alike (#864). The configure UI reads every POST
+response through one helper, `MUREO.postOutcome` in `app.js`, so an
+extension route that answers the same way is read the same way.
+
+- **Failure**: an HTTP 4xx or 5xx status with the body
+  `{"error": "<code>"}`, plus an optional `"detail"` and optional context
+  keys.
+  - `error` is a snake_case code (`^[a-z][a-z0-9_]*$`), for example
+    `unknown_provider`, `file_path_not_xlsx` or `internal_error`.
+  - `detail` is a short code or an exception class name
+    (`^[A-Za-z_][A-Za-z0-9_]*$`: `install_returncode_2`, `OSError`). It is
+    never a file path, a sentence, an exception message or a platform's
+    reply: the full error, scrubbed of secrets, stays in the server log.
+  - The context keys in use are `region` (Amazon routes), `field`
+    (`/api/strategy/guardrails`), `account_id`
+    (`/api/credentials/meta/token`) and `steps` (the multi-step routes,
+    below). A context key never replaces `error` or `detail`.
+- **Status**: `400` means the request was refused: bad, missing or unknown
+  input, including an unknown id in the body (`unknown_provider` is always
+  400 on a POST body). `409` means refused because of local state, and only
+  where a route already uses it (`credentials_file_corrupt`,
+  `not_authenticated`). `500` means the action was attempted and failed
+  (`internal_error` with the exception class name in `detail`,
+  `install_failed`, `installer_missing` with the executable name in `detail`
+  (`pipx`), `upgrade_failed`, `update_check_failed`,
+  `picker_failed`, `demo_init_failed`, `bundle_import_failed`,
+  `byod_remove_failed`, `basic_setup_failed`, `basic_clear_failed`,
+  `extension_handler_error`). `403` (CSRF / Host),
+  `413` (body too large) and `502` (an upstream platform failed) keep their
+  meaning. `404` means an unknown path, including an unknown id that is
+  part of the path (`/api/oauth/<provider>/...`,
+  `/api/credentials/plugins/<provider>/...`): the route itself does not
+  exist, so it answers like any other unknown path.
+- **Success**: HTTP 200 with the route's own body. The setup, provider,
+  demo and BYOD action routes answer `{"status": <status>, "detail"?}`,
+  where the status is one of `ACTION_STATUSES` in
+  `mureo.web.action_result` (`ok`, `noop`, `manual_required`, `skipped`,
+  `needs_credentials`, `manual`, `not_connected`, `unverifiable`); a few
+  routes have statuses of their own (`cancelled` from the file pickers,
+  `checking` from `/api/updates` while a check runs). No route sends
+  `"status": "error"` as the status of a 200 body.
+- **Multi-step routes** (`/api/setup/basic`, `/api/setup/basic/clear`):
+  the body reports each step under its own key (`mureo_mcp`, `auth_hook`,
+  `skills`; clear-all adds `providers`, one step per provider id), and a
+  step that failed reads `{"status": "error", "error": "<code>",
+  "detail"?}`. When every step failed — at least one is `error` and none
+  is anything but `error` or `skipped` — the route answers 500
+  `basic_setup_failed` / `basic_clear_failed` with those step entries
+  under `steps`, and no `detail`. Otherwise, including when only some
+  steps failed, it answers 200 with the step entries as the body. Either
+  way the UI reads the failed steps with `MUREO.stepFailures` (`app.js`)
+  and names each with `MUREO.stepFailureText`.
+- The OAuth status routes (`/api/oauth/<provider>/status`,
+  `/api/credentials/plugins/<provider>/oauth/status`) answer 200 with the
+  flow's state, whose `error` key is that state (`null` while nothing
+  went wrong), not a failure of the request.
+
+In Python, `send_error_json(handler, status, code, *, detail=None,
+extra=None)` in `mureo.web._helpers` writes a failure body; an extension
+handler that refuses a request can call it with the request handler it
+was given. The built-in actions return
+`mureo.web.action_result.ActionResult`: `ActionResult.refused(code)` is a
+400, `ActionResult.failed(code, detail)` a 500, and `send_result` sends
+either, or the 200 body of a success. A success body that carries
+`"status": "error"` is a programming error: `send_result` raises instead
+of sending it, and the success result types refuse that status when they
+are built. A multi-step route builds each step with `ActionResult.as_dict()`
+and sends the whole with `send_steps(handler, envelope, failure_code)`,
+which applies the every-step-failed rule above (`every_step_failed`).
+
 ### Lazy loading
 
 The configure UI fetches `/api/extensions` once when the dashboard
@@ -2345,8 +3465,7 @@ your assets persist for the rest of the configure session.
 - `pip show <your-dist>` confirms the install.
 - `importlib.metadata.entry_points(group="mureo.web_extensions")` lists
   the registered entry points in the running interpreter.
-- `mureo configure --log-level=DEBUG` (if your shell respects it via
-  `MUREO_LOG_LEVEL=DEBUG mureo configure`) surfaces
+- `MUREO_LOG_LEVEL=DEBUG mureo configure` surfaces
   `WebExtensionWarning` messages explaining why an entry point was
   skipped (bad name, broken `ep.load()`, `routes()` / `view()`
   exception, duplicate name shadowed by an earlier registration).
@@ -2500,16 +3619,16 @@ label from, and the `platform` field `mureo_analytics_modules_list`
 reports — so a skill holding a STATE.json key finds your analytics.
 
 **Why both halves.** One distribution may ship several platforms:
-`mureo-lineyahoo-bridge` registers `line_ads`, `yahoo_ads` and
+`mureo-lineyahoo-bridge` registers `yahoo_ads` and
 `yahoo_ads_display`. Keyed on the distribution alone (the original #481
-form) all three collapse onto one key, so a writer files three
+form) both collapse onto one key, so a writer files two
 platforms' spend under one entry — one platform's numbers recorded as
 another's — and the key cannot be resolved back to which platform it
 meant.
 
 **The shape never depends on how many platforms you happen to ship.** A
 single-platform distribution gets the same two-part key as a
-three-platform one. Deriving the shape from that count would silently
+two-platform one. Deriving the shape from that count would silently
 change your first platform's key the day you add a second, breaking
 joins for data already written under it.
 
@@ -2654,8 +3773,9 @@ method credential-lazily, and returns `status: ok` with a JSON-serialized
 - `no_analytics_module` — no module registered for that platform.
 - `capability_not_available` — module registered but does not advertise it
   (includes an `available_capabilities` list).
-- `error` — your method raised (or returned something unserializable); carries
-  `error_type` and `detail`. It is isolated here, never crashing the workflow.
+- `error` — your method raised (or returned something unserializable); the
+  shared failure envelope with `error: "module_failed"`, plus `error_type`
+  and `detail`. It is isolated here, never crashing the workflow.
 
 This is the **only** path skills use to run your analysis. You do not — and
 must not — ship a separate MCP tool to expose it (see below): implement the
@@ -2697,19 +3817,28 @@ read.
 ### The `RuntimeContext` entry point
 
 `mureo.core.runtime_context.RuntimeContext` is a frozen dataclass
-bundling four pluggable backends plus a workspace identifier:
+bundling four pluggable backends, a workspace identifier and any
+free-text notices the runtime wants the agent to read:
 
 | Field | Protocol | File-backed default |
 |---|---|---|
 | `secret_store` | `mureo.core.secret_store.SecretStore` | `FilesystemSecretStore` — `~/.mureo/credentials.json` |
-| `state_store` | `mureo.core.state_store.StateStore` | `FilesystemStateStore` — CWD-relative `STATE.json` / `STRATEGY.md` |
+| `state_store` | `mureo.core.state_store.StateStore` | `FilesystemStateStore` (`mureo.context.state_store`; also exported by `mureo.core`) — CWD-relative `STATE.json` / `STRATEGY.md` |
 | `knowledge_store` | `mureo.core.knowledge_store.KnowledgeStore` | `FilesystemKnowledgeStore` — the `/learn` knowledge file |
 | `throttle_store` | `mureo.core.throttle_store.ThrottleStore` | `ProcessLocalThrottleStore` |
 | `workspace_id` | `str` | `DEFAULT_WORKSPACE_ID` (`"default"`) |
+| `notices` | `tuple[str, ...]` | `()` — free-text warnings the read tools echo to the agent; never persisted |
 
 `workspace_id` is opaque to mureo — any non-empty, non-whitespace
 string works; an empty or whitespace-only value is rejected at
-construction time. Register a **zero-arg callable returning a
+construction time. `notices` must be a **tuple** of non-blank strings
+(a list is rejected — the context is frozen, and a mutable member
+would defeat that); the two context read tools echo it in their
+response envelope, so leave it empty unless the runtime has something
+the agent must see. Raise a notice **only** for a condition under which
+the agent should NOT proceed on this workspace: workspace-bound skills
+(`/daily-check`) read a notice as a stop signal and end the run on it
+rather than continue. Register a **zero-arg callable returning a
 `RuntimeContext`** under the entry-point group:
 
 ```toml
@@ -2759,8 +3888,8 @@ idempotent. Keys are platform names (`"google_ads"`, `"meta_ads"`, …).
 | Attribute | Type | Resolver (`mureo.core.runtime_context`) | Consulted by |
 |---|---|---|---|
 | `credentials_write_path` | `Path` | `runtime_credentials_path` | Configure-UI credential writers (#196) |
-| `multi_account_auth` | `bool` | `runtime_multi_account_auth` | `mureo configure` OAuth flow (#198) |
-| `ui_plugin_credential_fields` | `Mapping[str, Collection[str]]` | `runtime_ui_plugin_credential_fields` | Dashboard "Plugin credentials" section (#207) |
+| `multi_account_auth` | `bool` | `runtime_multi_account_auth`, `runtime_account_env_fallback_allowed` | `mureo configure` OAuth flow (#198); ChatGPT Ads and Amazon Ads credential loaders (#1057) |
+| `ui_plugin_credential_fields` | `Mapping[str, Collection[str]]` | `runtime_ui_plugin_credential_fields` | Dashboard "Connection credentials" section (#207) |
 | `search_console_sites` | `Collection[str]` | `runtime_search_console_sites` | Search Console MCP handlers (#375) |
 | `meta_account_ids` | `Collection[str]` | `runtime_meta_account_ids` | Meta Ads MCP handlers (#411) |
 | `google_ads_customer_ids` | `Collection[str]` | `runtime_google_ads_customer_ids` | Google Ads MCP handlers (#411) |
@@ -2771,15 +3900,17 @@ idempotent. Keys are platform names (`"google_ads"`, `"meta_ads"`, …).
 The configure-UI credential write functions are path-based, while the
 MCP runtime reads through the pluggable store. Without this capability
 the two can split-brain (#194): a non-default backend reads from one
-place while the UI writes to another. `runtime_credentials_path(default)`
-resolves, in order:
+place while the UI writes to another. `runtime_credentials_path(default=None)`
+takes the caller's fallback location as an optional `default`; omitted or
+`None`, it falls back to `mureo.core.secret_store.default_credentials_path()`
+(`~/.mureo/credentials.json`, resolved on each call). It resolves, in order:
 
-1. No factory registered → `default`, unchanged.
+1. No factory registered → the fallback, unchanged.
 2. Store declares `credentials_write_path` as a `Path` → that path.
 3. Store *is* the built-in `FilesystemSecretStore` → its `path`
    (back-compat; the concrete default store never declares the
    attribute).
-4. Otherwise → `default`.
+4. Otherwise → the fallback.
 
 Declare it when your store is filesystem-backed but not literally a
 `FilesystemSecretStore` — e.g. a composite that layers a per-tenant
@@ -2793,11 +3924,12 @@ declaration is ignored (step 2 falls through).
 #### `multi_account_auth: bool` — operator-shared OAuth, N clients
 
 Declare `multi_account_auth = True` when the store's credentials are
-operator-shared across many client accounts — e.g. one Google
-`developer_token` + OAuth client, one Meta app, serving N clients whose
-`customer_id` / `account_id` arrive per-request out of band. The
-`mureo configure` OAuth flow then persists only the shared credentials
-and skips the per-account picker (#198).
+operator-shared across many client accounts — e.g. one Google OAuth
+client (plus the optional legacy `developer_token`), one Meta app,
+serving N clients whose `customer_id` / `account_id` arrive
+per-request out of band. The `mureo configure` OAuth flow then
+persists only the shared credentials and skips the per-account
+picker (#198).
 
 The value is honoured **only when it is exactly `True`** — `"yes"`,
 `1`, and a non-empty list all resolve to `False`, because a mistyped
@@ -2805,10 +3937,29 @@ store must not silently suppress the picker. Note that this flag also
 flips the account allow-lists into fail-closed mode (below) — the two
 capabilities are designed as a pair.
 
+The flag also turns off the environment-variable fallback of the
+ChatGPT Ads (`CHATGPT_ADS_API_KEY`) and Amazon Ads (`AMAZON_ADS_*`)
+credential loaders, resolved by
+`runtime_account_env_fallback_allowed()` (the negation of
+`runtime_multi_account_auth()`). Those variables name one ad account,
+and every account your backend serves shares one process environment,
+so an account without its own section must not read another account's
+credentials (#1057): ChatGPT Ads then fails with `no_credentials`, and
+Amazon Ads reports the platform as not configured. Store the section per
+account instead.
+
+The `GOOGLE_ADS_*` and `META_ADS_*` fallbacks stay on, and Search Console
+reuses the Google credentials. On a multi-account backend those
+credentials are the operator-shared ones by design, and the account a
+call reaches is bound to your allow-lists (`google_ads_customer_ids`,
+`meta_account_ids`, `search_console_sites`), which fail closed when
+absent. A `GOOGLE_ADS_CUSTOMER_ID` default outside the client's list is
+not used.
+
 #### `ui_plugin_credential_fields` — scoping the dashboard credential form
 
 A per-provider allow-list of the credential-field keys the configure
-dashboard's "Plugin credentials" section should render, e.g.
+dashboard's "Connection credentials" section should render, e.g.
 `{"yahoo_ads": {"client_id", "client_secret", "refresh_token"}}`. A
 multi-account backend uses it to surface only operator-shared auth
 fields and hide per-account ids that belong on its own per-client
@@ -2974,8 +4125,9 @@ class AcmeSecretStore:
     # The dashboard renders only shared auth fields for this provider;
     # per-account ids live on the host's own per-client forms (#207).
     ui_plugin_credential_fields = {
+        # developer_token is optional (legacy) since Google's 2026-09-09 sunset
         "google_ads": {
-            "developer_token", "client_id", "client_secret", "refresh_token",
+            "client_id", "client_secret", "refresh_token", "developer_token",
         },
     }
 
@@ -3018,6 +4170,8 @@ def build_runtime_context() -> RuntimeContext:
         default_runtime_context(),
         secret_store=AcmeSecretStore(tenant),
         workspace_id=tenant.id,
+        # Free-text warnings the context read tools echo to the agent (#767).
+        notices=("launched outside a client workspace",),
     )
 ```
 

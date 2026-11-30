@@ -2,7 +2,7 @@
 name: _mureo-amazon-ads
 description: "Amazon Ads (official MCP, bridged by mureo): query campaigns, ad groups, ads and targets, run reports, and manage account access under Amazon's own tool names."
 metadata:
-  version: 0.11.0
+  version: 0.49.1
   openclaw:
     category: "advertising"
     requires:
@@ -17,6 +17,10 @@ metadata:
 > providers)** section, which is the contract Amazon rides: honest scope,
 > declaration-first guardrails, `action_log` promotion, structural strategy
 > parity for mutations. This file does not repeat any of it.
+
+**Before you diagnose or change anything**: Run the **Diagnostic preamble** from ../_mureo-shared/SKILL.md — load learning insights (mureo_learning_insights_get) and consult advisors (mureo_consult_advisor) before drawing conclusions or making a change.
+
+> Tool names below refer to the built-in platforms; a namespaced variant (see `_mureo-shared` → Namespaced built-in variants) is used with its prefix substituted.
 
 > **Canonical platform key: `plugin:mureo-amazon-ads-bridge:amazon_ads`.** Use it verbatim
 > wherever a mureo surface names a platform — STATE.json `platforms`,
@@ -268,7 +272,7 @@ When you persist Amazon ads into STATE.json (`ads[]` on the campaign
 snapshot — `/sync-state` and `/daily-check` both do this):
 
 - Record Amazon's `state` as the ad's **`status`** (verbatim, per
-  `../_mureo-shared/SKILL.md` → *Status vocabulary contract*).
+  `../_mureo-state-schema/SKILL.md` → *Status vocabulary contract*).
 - **Leave `effective_status` unset.** `AdState` requires only `ad_id`
   precisely so a platform with no delivery status omits the field instead of
   having one invented for it. Copying `state` into `effective_status` would

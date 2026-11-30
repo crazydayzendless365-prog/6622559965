@@ -2,12 +2,13 @@
 
 A thin layer over ``http.server.BaseHTTPRequestHandler`` that delegates
 each route to one of the small helper modules (status_collector,
-setup_actions, env_var_writer, oauth_bridge, legacy_commands). All
+setup_actions, env_var_writer, oauth_bridge). All
 POST routes are gated by the Host-header check + CSRF token.
 
 Routes
 ------
-``GET  /``                       → ``app.html``
+``GET  /``                       → ``app.html`` (minus the Guardrails card on
+                                   a multi-client backend — see app_html.py)
 ``GET  /static/<file>``          → bundled ``mureo/_data/web/<file>``
 ``GET  /api/status``             → status_collector snapshot
 ``GET  /api/csrf``               → ``{"csrf_token": "..."}``
@@ -34,12 +35,18 @@ Routes
 ``POST /api/amazon/oauth/authorize-url`` → build the LwA consent URL
 ``POST /api/amazon/oauth/exchange`` → trade a pasted code for LwA tokens
 ``POST /api/oauth/<p>/start``    → spawn WebAuthWizard, return consent URL
-``POST /api/legacy/cleanup``     → delete legacy slash commands
 ``GET  /api/demo/scenarios``     → list registered demo scenarios
 ``POST /api/demo/init``          → scaffold a demo workspace
 ``GET  /api/byod/status``        → per-platform byod/live status
+``GET  /api/strategy/currency``  → Guardrails currency + the code options
+``POST /api/strategy/currency``  → set/clear the Guardrails currency bullet
+``GET  /api/strategy/guardrails`` → every Guardrails field, labelled, with its value
+``POST /api/strategy/guardrails`` → set/clear Guardrails bullets
+``GET  /api/settings/ops_history`` → the ops history switch (#848)
+``POST /api/settings/ops_history`` → switch ops history on/off
 ``GET  /api/reports/clients``    → selectable reporting clients (Agency seam)
 ``GET  /api/reports/summary``    → read-only STATE.json report summary
+``GET  /api/reports/ops-history`` → one client's ops history items (#849)
 ``POST /api/reports/clients/archive`` → archive/un-archive one client (seam)
 ``POST /api/byod/import``        → import a Sheet bundle XLSX
 ``POST /api/byod/remove``        → drop one platform's BYOD data
@@ -62,15 +69,26 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import timezone
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Any
 
+from mureo.amazon_ads import lwa
+from mureo.amazon_ads import manifest as amazon_manifest
+from mureo.auth import (
+    MetaAdsCredentials,
+    load_amazon_ads_credentials,
+    load_meta_ads_credentials,
+    save_amazon_access_token,
+)
+from mureo.auth_setup import save_credentials
+from mureo.core import clock
 from mureo.core.providers import default_registry, get_account_oauth_config
 from mureo.core.runtime_context import (
     runtime_multi_account_auth,
     runtime_ui_plugin_credential_fields,
 )
+from mureo.core.scrub import scrub_capped, scrub_text
 from mureo.core.secret_store import FilesystemSecretStore, SecretStoreError
 from mureo.logging_setup import safe_http_log_line
 from mureo.meta_ads.accounts import (
@@ -80,7 +98,9 @@ from mureo.meta_ads.accounts import (
 )
 from mureo.oauth_authcode import parse_loopback_callback_url
 from mureo.web._helpers import (
+    SOCKET_READ_TIMEOUT_SECONDS,
     compare_csrf,
+    flatten_query,
     host_header_ok,
     parse_json_body,
     read_body,
@@ -90,22 +110,24 @@ from mureo.web._helpers import (
     send_json,
 )
 from mureo.web.about import collect_about_info
+from mureo.web.action_result import (
+    BASIC_CLEAR_FAILED,
+    BASIC_SETUP_FAILED,
+    ActionResult,
+    send_result,
+    send_steps,
+)
 from mureo.web.advisors import (
     AdvisorActionError,
     add_advisor,
     list_advisors,
     remove_advisor,
 )
-from mureo.web.byod_actions import (
-    byod_clear,
-    byod_import,
-    byod_remove,
-    byod_status,
-)
+from mureo.web.app_html import AppHtmlError, render_app_html
+from mureo.web.byod_actions import byod_clear, byod_import, byod_remove, byod_status
 from mureo.web.creative_gallery import list_creative_runs, resolve_gallery_image
 from mureo.web.demo_actions import init_demo, list_demo_scenarios
 from mureo.web.env_var_writer import (
-    get_env_var_target,
     is_allowed_env_var,
     remove_credential_section,
     write_credential_env_var,
@@ -116,8 +138,12 @@ from mureo.web.extensions import (
     SUBPATH_PATTERN,
 )
 from mureo.web.instance import PING_APP_NAME
-from mureo.web.legacy_commands import remove_legacy_commands
 from mureo.web.native_picker import pick_directory, pick_file
+from mureo.web.ops_history_api import serve_ops_history
+from mureo.web.ops_history_setting import (
+    post_ops_history_setting,
+    serve_ops_history_setting,
+)
 from mureo.web.plugin_credentials import (
     AccountListingError,
     InvalidFieldValueError,
@@ -125,11 +151,15 @@ from mureo.web.plugin_credentials import (
     OAuthNotAuthenticatedError,
     RequiredFieldMissingError,
     UnknownProviderError,
+    annotate_field_state,
     list_oauth_accounts,
     list_plugin_credential_fields,
     multi_account_picker_scope,
+    plugin_platform_status,
+    plugin_provider_names,
     save_plugin_credentials,
 )
+from mureo.web.plugin_oauth_revoke import disconnect_plugin_provider
 from mureo.web.reports import (
     ClientArchiveError,
     build_report_summary,
@@ -137,6 +167,7 @@ from mureo.web.reports import (
     report_clients_payload,
     set_report_client_archived,
 )
+from mureo.web.service import is_managed_service
 from mureo.web.session import OAUTH_PROVIDERS, SUPPORTED_HOSTS
 from mureo.web.setup_actions import (
     clear_all_setup,
@@ -152,7 +183,13 @@ from mureo.web.setup_actions import (
     remove_workflow_skills,
     set_native_preference,
 )
+from mureo.web.static_assets import _STATIC_ALLOWLIST, _STATIC_CONTENT_TYPES
 from mureo.web.status_collector import collect_status
+from mureo.web.strategy_currency import post_strategy_currency, serve_strategy_currency
+from mureo.web.strategy_guardrails import (
+    post_strategy_guardrails,
+    serve_strategy_guardrails,
+)
 from mureo.web.upgrade_action import run_upgrade_all
 from mureo.web.version_check import get_update_status, request_update_refresh
 
@@ -160,11 +197,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping
     from pathlib import Path
 
-    from mureo.web.extensions import (
-        RouteContribution,
-        StaticAsset,
-        WebExtensionEntry,
-    )
+    from mureo.web.extensions import RouteContribution, StaticAsset, WebExtensionEntry
     from mureo.web.server import ConfigureWizard
 
 logger = logging.getLogger(__name__)
@@ -257,46 +290,14 @@ def _request_interactive_reexec() -> None:
     ).start()
 
 
-# #241 — the installed mureo version reported by ``GET /api/ping``. Read
-# once at import from the package's ``__version__`` (no ``importlib.metadata``
-# round-trip per request); the ping body carries only this string + the app
-# name, nothing environment-specific.
+# #241 — the installed mureo version reported by ``GET /api/ping``, read once
+# at import from ``__version__`` (no ``importlib.metadata`` round-trip per
+# request); the ping body carries only this + the app name, nothing else.
 try:
     from mureo import __version__ as mureo_version
 except Exception:  # noqa: BLE001 — never let a version lookup break import
     mureo_version = "unknown"
 
-
-_STATIC_CONTENT_TYPES: dict[str, str] = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-}
-
-# Filenames inside ``mureo/_data/web/`` that may be served by GET /static/<name>.
-_STATIC_ALLOWLIST: tuple[str, ...] = (
-    "app.html",
-    "app.css",
-    "app.js",
-    "landing.js",
-    "wizard.js",
-    "amazon_oauth.js",
-    "auth_wizards_meta.js",
-    "auth_wizards.js",
-    "reports_logic.js",
-    "reports_format.js",
-    "reports_order.js",
-    "reports_triage.js",
-    "dashboard.js",
-    "extensions.js",
-    "i18n.json",
-    "logo.png",
-    "logo-dark.png",
-)
 
 # Regex on path: /api/oauth/<provider>/status or /start
 _OAUTH_PROVIDER_RE = re.compile(
@@ -308,6 +309,12 @@ _OAUTH_PROVIDER_RE = re.compile(
 # untouched. ``provider`` is a snake_case registry name.
 _PLUGIN_OAUTH_RE = re.compile(
     r"^/api/credentials/plugins/(?P<provider>[a-z0-9_]+)/oauth/(?P<verb>start|status)$"
+)
+
+# #970 — Disconnect: remove a plugin provider's credential section, revoking
+# its stored OAuth token first when the provider declares ``revoke_url``.
+_PLUGIN_DISCONNECT_RE = re.compile(
+    r"^/api/credentials/plugins/(?P<provider>[a-z0-9_]+)/disconnect$"
 )
 
 # #336 — post-auth account picker. A GET lists the accounts the provider's
@@ -374,19 +381,6 @@ def _find_extension_static(
     return None
 
 
-def _flatten_query(path: str) -> dict[str, str]:
-    """Parse a URL's query string into ``{key: first_value}``.
-
-    Multi-value handlers can still reach the raw query via
-    ``request.path`` — this helper is the lightweight default the
-    extension API contract documents.
-    """
-    if "?" not in path:
-        return {}
-    parsed = urllib.parse.parse_qs(path.split("?", 1)[1], keep_blank_values=True)
-    return {k: v[0] for k, v in parsed.items() if v}
-
-
 def _resolve_static_body(wizard: ConfigureWizard, filename: str) -> bytes | None:
     """Load a static file from the bundled ``_data/web`` dir."""
     if filename not in _STATIC_ALLOWLIST:
@@ -446,11 +440,9 @@ def _amazon_redirect_uri(payload: dict[str, Any]) -> str | None:
     Amazon rejects the exchange anyway unless the URL is listed in the
     LwA security profile's Allowed Return URLs.
     """
-    from mureo.amazon_ads.lwa import DEFAULT_REDIRECT_URI
-
     raw = str(payload.get("redirect_uri") or "").strip()
     if not raw:
-        return DEFAULT_REDIRECT_URI
+        return lwa.DEFAULT_REDIRECT_URI
     if urllib.parse.urlsplit(raw).scheme.lower() not in ("http", "https"):
         return None
     return raw
@@ -498,9 +490,6 @@ def _persist_amazon_authorization(credentials_path: Path, tokens: Any) -> None:
     after consent and never reports the issue date, so this write is the
     only record of when the countdown started.
     """
-    from mureo.auth import save_amazon_access_token
-    from mureo.core import clock
-
     save_amazon_access_token(
         tokens.access_token,
         tokens.refresh_token,
@@ -517,13 +506,13 @@ def _generate_amazon_manifest(
     """Run the Amazon manifest generator. Returns ``(written, detail)``.
 
     Exactly one side is meaningful: ``(path, "")`` on success,
-    ``(None, scrubbed_detail)`` on failure. Shared by the dashboard's
+    ``(None, <exception class name>)`` on failure. Shared by the dashboard's
     refresh button and the post-authorization refresh so the failure
     handling has ONE definition — the upstream error can quote an
     ``Authorization: Bearer …`` header, so it is scrubbed and capped
-    exactly once and the SAME string is what reaches both the log and
-    the caller's response. No traceback is logged for the same reason:
-    a nested frame's repr would persist the credential to disk.
+    before it is logged, and only the class name reaches the response
+    (#864). No traceback is logged for the same reason: a nested frame's
+    repr would persist the credential to disk.
 
     The destination comes from :func:`mureo.amazon_ads.manifest.manifest_path_for`
     — the single rule for where a manifest lives (beside the credentials
@@ -533,8 +522,11 @@ def _generate_amazon_manifest(
     ``~/.mureo``, so a relocating runtime got a written manifest and a
     toolless bridge.
     """
-    from mureo.amazon_ads import manifest as amazon_manifest
-    from mureo.mcp.plugin_audit import _MAX_STR, _scrub
+    # Startup cost (~300 ms CPU): ``mureo.mcp`` loads the MCP server at
+    # package import, so the cap is read on this failure path only (#863).
+    from mureo.mcp.plugin_audit import (  # noqa: PLC0415 — startup cost (#863)
+        _MAX_STR,
+    )
 
     out_path = amazon_manifest.manifest_path_for(credentials_path)
     try:
@@ -542,9 +534,9 @@ def _generate_amazon_manifest(
             amazon_manifest.generate_manifest(creds, out_path=out_path)
         )
     except Exception as exc:  # noqa: BLE001 — any transport/auth failure
-        detail = _scrub(f"{type(exc).__name__}: {exc}")[:_MAX_STR]
+        detail = scrub_capped(f"{type(exc).__name__}: {exc}", _MAX_STR)
         logger.warning("Amazon manifest refresh failed: %s", detail)
-        return None, detail
+        return None, type(exc).__name__
     return written, ""
 
 
@@ -558,8 +550,6 @@ def _amazon_manifest_refresh_result(credentials_path: Path) -> dict[str, Any]:
     consent that worked would be a lie, and the dashboard's
     "Refresh tool list" button retries this exact generator.
     """
-    from mureo.auth import load_amazon_ads_credentials
-
     creds = load_amazon_ads_credentials(credentials_path)
     if creds is None:  # pragma: no cover — tokens were just written
         return {"manifest": "failed", "manifest_detail": "amazon_credentials_missing"}
@@ -573,6 +563,18 @@ class ConfigureHandler(BaseHTTPRequestHandler):
     """Per-request handler for the configure-UI server."""
 
     wizard: ConfigureWizard
+
+    #: Deadline for socket reads (#773). ``StreamRequestHandler.setup()``
+    #: applies it with ``self.connection.settimeout(self.timeout)``
+    #: (CPython 3.12 ``socketserver.py:807``) whenever it is not None,
+    #: and ``setup()`` below chains to it. A read that then expires
+    #: raises ``TimeoutError`` (``socket.timeout`` is an alias since
+    #: 3.10), which ``BaseHTTPRequestHandler.handle_one_request`` catches
+    #: to log "Request timed out" and close the connection (CPython 3.12
+    #: ``http/server.py:426-429``). That log goes through ``log_error``
+    #: → ``log_message``, which is overridden below to write to the
+    #: logger, so nothing lands on stderr.
+    timeout = SOCKET_READ_TIMEOUT_SECONDS
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -654,22 +656,34 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             # gate alone suffices like every other GET JSON endpoint.
             # Non-blocking: the slow pip check runs in a daemon thread and
             # its result is cached, so this handler never blocks (#244).
-            send_json(self, get_update_status())
+            send_result(self, get_update_status())
             return
         if path == "/api/extensions":
             self._serve_extensions_index()
             return
         if path == "/api/demo/scenarios":
-            send_json(self, list_demo_scenarios().as_dict())
+            send_result(self, list_demo_scenarios())
             return
         if path == "/api/byod/status":
-            send_json(self, byod_status().as_dict())
+            send_result(self, byod_status())
+            return
+        if path == "/api/strategy/currency":
+            serve_strategy_currency(self)
+            return
+        if path == "/api/strategy/guardrails":
+            serve_strategy_guardrails(self)
+            return
+        if path == "/api/settings/ops_history":
+            serve_ops_history_setting(self)
             return
         if path == "/api/reports/clients":
             self._serve_reports_clients()
             return
         if path == "/api/reports/summary":
             self._serve_reports_summary()
+            return
+        if path == "/api/reports/ops-history":
+            serve_ops_history(self)
             return
         if path == "/api/creative/clients":
             # Same picker source as reports — clients are clients (#409).
@@ -685,16 +699,8 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             self._serve_advisors()
             return
         if path == "/api/credentials/plugins":
-            # Forward the session locale so plugin-declared
-            # ``display_name_i18n`` / ``description_i18n`` entries are
-            # resolved against the operator's active locale (#186). The
-            # field scope (#207) is home-gated — see _resolve_field_scope.
-            plugins = list_plugin_credential_fields(
-                locale=self.wizard.session.locale,
-                field_scope=self._resolve_field_scope(),
-            )
+            plugins = self._plugin_descriptors()
             self._inject_saved_oauth_callback_urls(plugins)
-            self._inject_plugin_field_state(plugins)
             send_json(self, {"plugins": plugins})
             return
         match = _OAUTH_PROVIDER_RE.match(path)
@@ -721,9 +727,15 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         send_error_json(self, 404, "not_found")
 
     def do_POST(self) -> None:  # noqa: N802
+        # #766 — drain the body BEFORE any gate answers. Writing a 403
+        # and closing while the client is still sending its body aborts
+        # the connection on Windows (WinError 10053), so the client sees
+        # a socket error instead of the status. Keep the read first; the
+        # checks below preserve the original order (host → size → json →
+        # csrf). ``read_body`` caps at MAX_BODY_BYTES, so this is bounded.
+        body = read_body(self)
         if not self._host_ok():
             return
-        body = read_body(self)
         if body is None:
             send_error_json(self, 413, "payload_too_large")
             return
@@ -750,6 +762,10 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             plugin_oauth_match.group("verb") == "start"
         ):
             self._post_plugin_oauth_start(plugin_oauth_match.group("provider"), payload)
+            return
+        plugin_disconnect_match = _PLUGIN_DISCONNECT_RE.match(path)
+        if plugin_disconnect_match is not None:
+            self._post_plugin_disconnect(plugin_disconnect_match.group("provider"))
             return
         ext_api_match = _EXTENSION_API_RE.match(path)
         if ext_api_match is not None:
@@ -783,6 +799,15 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         if body is None:
             send_error_json(self, 500, "missing_app_html")
             return
+        try:
+            # The one place the document is not served verbatim: a
+            # multi-client backend is sent no Guardrails card at all
+            # (#790 — see mureo/web/app_html.py for why it is cut here
+            # rather than hidden in the browser).
+            body = render_app_html(body)
+        except AppHtmlError as exc:
+            send_error_json(self, 500, exc.code)
+            return
         send_bytes(self, body, content_type=_static_content_type("app.html"))
 
     def _serve_static(self, filename: str) -> None:
@@ -796,10 +821,15 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # One atomic snapshot: pairing self.wizard.session.host with a separate
         # self.wizard.host_paths read could cross a concurrent set_host (#407).
         snap = self.wizard.host_snapshot()
+        # A malformed plugin declaration is dropped (and logged) inside
+        # list_plugin_credential_fields, so it cannot fail this route.
+        descriptors = self._plugin_descriptors()
         snapshot = collect_status(
             snap.host,
             paths=snap.paths,
             multi_account_auth=self._multi_account_active(),
+            plugin_platforms=plugin_platform_status(descriptors),
+            plugin_providers=plugin_provider_names(descriptors),
         )
         send_json(self, snapshot.as_dict())
 
@@ -863,36 +893,36 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             # wiring). Same production gate as the account-picker skip.
             skip_mcp_registration=self._multi_account_active(),
         )
-        send_json(self, result)
+        send_steps(self, result, BASIC_SETUP_FAILED)
 
     def _post_setup_mcp_remove(self, payload: dict[str, Any]) -> None:
         result = remove_mureo_mcp(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_setup_hook_remove(self, payload: dict[str, Any]) -> None:
         result = remove_auth_hook(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_setup_hook_install(self, payload: dict[str, Any]) -> None:
         # Per-row (re)install so the operator can restore the credential-guard
         # hook without re-running the full basic-setup wizard. Host is
         # client-authoritative (see _resolve_host), symmetric with the remove
-        # route. install_auth_hook swallows its own errors into an ``error``
-        # ActionResult, so this always sends a 200 envelope.
+        # route. install_auth_hook returns its failure as an ActionResult,
+        # which send_result answers with the failure contract (#864).
         result = install_auth_hook(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_setup_skills_remove(self, payload: dict[str, Any]) -> None:
         result = remove_workflow_skills(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_setup_skills_install(self, payload: dict[str, Any]) -> None:
         # Per-row (re)install of the workflow skills, symmetric with the
@@ -900,18 +930,18 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         result = install_workflow_skills(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_setup_basic_clear(self, payload: dict[str, Any]) -> None:
         envelope = clear_all_setup(
             home=self.wizard.home, host=self._resolve_host(payload)
         )
-        send_json(self, envelope)
+        send_steps(self, envelope, BASIC_CLEAR_FAILED)
 
     def _post_upgrade(self, payload: dict[str, Any]) -> None:  # noqa: ARG002
         """#239 — upgrade mureo + every installed ``mureo-*`` plugin.
 
-        The target list is SERVER-derived (``_discover_all_mureo_packages``
+        The target list is SERVER-derived (``discover_all_mureo_packages``
         inside ``run_upgrade_all``) — the request body is deliberately
         NOT read for packages, so a stale/hostile client can never inject
         an arbitrary package or pip flag onto the install command. The
@@ -931,13 +961,12 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         ``pip --dry-run`` subprocess (which never sees stale in-process
         metadata); the in-process read only fills the displayed version.
         """
-        # Lazy import: ``mureo.web.service`` imports ``mureo.web.server``,
-        # which imports this module — a module-level import would cycle.
-        from mureo.web.service import is_managed_service
-
         result = run_upgrade_all()
+        if isinstance(result, ActionResult):  # failed: nothing to restart into
+            send_result(self, result)
+            return
         restarting = False
-        if result.get("status") == "ok":
+        if result["status"] == "ok":
             importlib.invalidate_caches()
             request_update_refresh()
             restarting = is_managed_service()
@@ -951,7 +980,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # the handler thread reached the scheduling line).
         if restarting:
             _request_service_restart(self.wizard)
-        send_json(self, result)
+        send_result(self, result)
 
     def _post_restart(self, payload: dict[str, Any]) -> None:  # noqa: ARG002
         """Restart the running configure server (About tab button).
@@ -970,10 +999,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         ``/api/ping`` until the server returns, then reload. CSRF + Host gated
         like every other POST; the body is ignored.
         """
-        # Lazy import: ``mureo.web.service`` imports ``mureo.web.server``,
-        # which imports this module — a module-level import would cycle.
-        from mureo.web.service import is_managed_service
-
         managed = is_managed_service()
         mode = "managed" if managed else "interactive"
         # Schedule the restart FIRST. Both schedulers only SPAWN a daemon thread
@@ -998,7 +1023,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         Server-derived, read-only, fault-isolated like ``/api/updates``; the
         body is ignored. CSRF + Host gated like every other POST.
         """
-        send_json(self, request_update_refresh())
+        send_result(self, request_update_refresh())
 
     def _inject_saved_oauth_callback_urls(self, plugins: list[dict[str, Any]]) -> None:
         """Surface each OAuth provider's saved (non-secret) callback URL so
@@ -1018,25 +1043,21 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             if isinstance(url, str) and url:
                 plugin["oauth_callback_url"] = url
 
-    def _inject_plugin_field_state(self, plugins: list[dict[str, Any]]) -> None:
-        """Annotate each declared field with its stored state for pre-fill
-        after a configure restart (#224).
+    def _plugin_descriptors(self) -> list[dict[str, Any]]:
+        """Plugin descriptors with their stored state, for both
+        ``/api/credentials/plugins`` and ``/api/status``.
 
-        Per field: ``configured`` (a truthy value is stored) is always set;
-        a **non-secret** field additionally gets ``value`` (the stored value
-        verbatim, e.g. ``base_account_id`` / ``oauth_callback_url``). A
-        **secret** field NEVER ships its value — only the boolean — so a
-        secret never round-trips into the browser. The save side's
-        blank-keeps-stored contract is unchanged.
+        The session locale resolves plugin-declared ``display_name_i18n`` /
+        ``description_i18n`` entries (#186); the field scope (#207) is
+        home-gated — see _resolve_field_scope. ``annotate_field_state`` adds
+        per-field state and each provider's ``configured``.
         """
-        store = FilesystemSecretStore(path=self.wizard.host_paths.credentials_path)
-        for plugin in plugins:
-            saved = store.load(plugin["provider_name"])
-            for field in plugin.get("fields", []):
-                stored = saved.get(field["key"])
-                field["configured"] = bool(stored)
-                if field["configured"] and not field.get("secret"):
-                    field["value"] = str(stored)
+        plugins = list_plugin_credential_fields(
+            locale=self.wizard.session.locale,
+            field_scope=self._resolve_field_scope(),
+        )
+        annotate_field_state(plugins, self.wizard.host_paths.credentials_path)
+        return plugins
 
     def _multi_account_active(self) -> bool:
         """True ⇔ a multi-account backend is active in production (#198/#222).
@@ -1072,8 +1093,9 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         it also hides each OAuth provider's post-auth picker field
         (``accounts_field``) — the account is chosen per-client at runtime,
         so a single configure-time ``account_id`` is meaningless. This is
-        merged with the backend's own ``ui_plugin_credential_fields`` so the
-        agency backend need declare nothing for it (``mureo-pro`` unchanged);
+        merged with the backend's own ``ui_plugin_credential_fields`` so a
+        multi-account backend need declare nothing for it (a single-account
+        backend is unchanged);
         an explicit backend scope for a provider wins, since it is the more
         specific authority.
         """
@@ -1150,7 +1172,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             host=snap.host,
             credentials_path=snap.paths.credentials_path,
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_providers_confirm(self, payload: dict[str, Any]) -> None:
         provider_id = str(payload.get("provider_id", "")).strip()
@@ -1163,7 +1185,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             host=self._resolve_host(payload),
             affirm=bool(payload.get("affirm", False)),
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_providers_hosted_status(  # noqa: ARG002
         self, payload: dict[str, Any]
@@ -1184,7 +1206,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             home=self.wizard.home,
             host=self._resolve_host(payload),
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_providers_remove(self, payload: dict[str, Any]) -> None:
         provider_id = str(payload.get("provider_id", "")).strip()
@@ -1194,7 +1216,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         result = remove_provider(
             provider_id, home=self.wizard.home, host=self.wizard.session.host
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     # ------------------------------------------------------------------
     # External advisor MCP (Advanced) — list / add / remove
@@ -1242,7 +1264,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         (Agency seam) and forward a window hint. Read-only, Host-gated, and
         secret-free; the builder never raises on a missing/empty STATE.json.
         """
-        query = _flatten_query(self.path)
+        query = flatten_query(self.path)
         client = query.get("client") or None
         period = query.get("period") or None
         send_json(self, build_report_summary(client=client, period=period))
@@ -1289,7 +1311,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         (filenames + a whitelisted manifest summary); the builder never
         raises on a missing gallery directory.
         """
-        query = _flatten_query(self.path)
+        query = flatten_query(self.path)
         send_json(self, list_creative_runs(query.get("client") or None))
 
     def _serve_creative_image(self) -> None:
@@ -1301,7 +1323,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         distinguishes the refusal reason nor touches the filesystem
         outside the gallery tree.
         """
-        query = _flatten_query(self.path)
+        query = flatten_query(self.path)
         run_id = query.get("run", "")
         filename = query.get("file", "")
         if not run_id or not filename:
@@ -1324,7 +1346,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         except AdvisorActionError as exc:
             send_error_json(self, 400, exc.code)
             return
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — every write fault is one code
             # A malformed existing file (ConfigWriteError) or any other
             # write fault — never echo the exception (it may carry a path
             # fragment); log it server-side and return a generic envelope.
@@ -1339,7 +1361,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         except AdvisorActionError as exc:
             send_error_json(self, 400, exc.code)
             return
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — every write fault is one code
             logger.exception("advisor remove failed")
             send_error_json(self, 400, "write_failed")
             return
@@ -1359,19 +1381,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         if not value:
             send_error_json(self, 400, "value_required")
             return
-        # #442: GA4 auth is a single service account. Under a multi-account
-        # backend that one SA would reach every account/property, so refuse to
-        # write it into the shared credentials.json here -- the multi-account
-        # layer wires GA4 per-account instead. Mirrors the Search Console
-        # multi-account fail-closed (#375). Resolve the EFFECTIVE section first:
-        # GOOGLE_APPLICATION_CREDENTIALS is shared with google_ads via an
-        # explicit ``section``, so only genuine ga4 writes are refused (the
-        # Google Ads service-account path stays writable).
-        _target = get_env_var_target(name)
-        _effective_section = section or (_target.section if _target else None)
-        if _effective_section == "ga4" and self._multi_account_active():
-            send_error_json(self, 403, "ga4_multi_account_forbidden")
-            return
         try:
             write_credential_env_var(
                 name,
@@ -1382,7 +1391,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         except ValueError:
             send_error_json(self, 400, "write_failed")
             return
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — every write fault is one code
             logger.exception("env_var write failed")
             send_error_json(self, 500, "internal_error")
             return
@@ -1399,7 +1408,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         except ValueError:
             send_error_json(self, 400, "section_not_allowed")
             return
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — every write fault is one code
             logger.exception("credentials remove failed")
             send_error_json(self, 500, "internal_error")
             return
@@ -1420,21 +1429,58 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         working escape is a Business Manager system-user token entered by
         hand; this route makes that path first-class.
 
-        Body: ``{access_token, account_id?, validate_only?}``.
+        Body: ``{access_token, account_id?, app_id?, app_secret?,
+        validate_only?}``.
 
         * ``validate_only: true`` runs the read-only probe (granted vs
-          required scopes + reachable ad accounts) and returns it WITHOUT
-          saving, so the UI can show the scope report and let the operator
+          required scopes + reachable ad accounts + the Graph
+          ``debug_token`` inspection) and returns it WITHOUT saving, so the
+          UI can show the scope report and the expiry, and let the operator
           pick an account first.
         * Otherwise the token is validated and then saved. A valid token
           that is missing some scopes is saved anyway with the warning
           echoed back (``missing_scopes``) — the operator may fix the BM
           grant later without re-pasting.
 
-        The token is persisted via ``save_credentials`` with NO
-        ``app_id`` / ``app_secret``: a never-expiring system-user token
-        must not enter the 53-day auto-refresh path (``auth._should_refresh``
-        returns False when either is absent).
+        #726 — the token's lifetime. Business Manager mints system-user
+        tokens with a 60-day life unless the operator asked for none, so the
+        "never expires, keep it off the refresh clock" premise this route was
+        built on was wrong and cost every affected install a silent outage
+        every couple of months. The route now:
+
+        * inspects the token (``debug_token``) and persists
+          ``token_obtained_at`` plus, when Graph reports one,
+          ``token_expires_at``. The inspection REFUSES NOTHING: a Graph that
+          declines to describe the token costs the expiry, not the save, and
+          the refusal comes back as a ``warnings`` entry;
+        * accepts the optional ``app_id`` / ``app_secret`` pair. With it
+          stored, ``auth._should_refresh`` can extend the token before it
+          dies (Meta's ``fb_exchange_token`` +
+          ``set_token_expires_in_60_days`` exchange); without it, mureo can
+          only warn, which the response says with
+          ``auto_refresh_unavailable``. Values already on disk are kept when
+          this call does not carry them — re-pasting a token must not
+          disarm a refresh the operator already configured.
+
+        #740 — what the inspection actually needs, and what it can find.
+        ``debug_token`` will not accept the pasted token as its own
+        credential: Graph demands the app access token of the app that
+        issued it. So the app pair is not only what ARMS the renewal, it is
+        what makes the expiry knowable at all, and this route resolves it
+        from the payload or, failing that, from what is already on disk —
+        read BEFORE the save, so the answer describes the operator's
+        configuration rather than this one request. Without a pair anywhere
+        the inspection is skipped and the response says
+        ``token_expiry_untracked``, which is a different sentence to the
+        operator than ``token_inspect_failed``. And when Graph reports the
+        token as permanent (``expires_at: 0``), that verdict is persisted as
+        ``token_never_expires`` and echoed back: there is no countdown to
+        warn about, and no renewal to offer, because mureo must never
+        exchange a permanent token for a 60-day one.
+
+        Nothing secret is echoed: the response carries dates, the token
+        ``type`` and machine-readable warning codes, never the token or the
+        app secret (#605).
         """
         access_token = str(payload.get("access_token", "")).strip()
         if not access_token:
@@ -1445,7 +1491,28 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # the truthy string "None" — which the accessibility cross-check below
         # would then reject as account_not_accessible.
         account_id = str(payload.get("account_id") or "").strip() or None
+        # Same ``or ""`` guard: the card posts the optional app fields as
+        # empty strings when they are left untouched, and a whitespace-only
+        # value is not a credential.
+        app_id = str(payload.get("app_id") or "").strip() or None
+        app_secret = str(payload.get("app_secret") or "").strip() or None
         validate_only = bool(payload.get("validate_only", False))
+
+        credentials_path = self.wizard.host_paths.credentials_path
+        # Read BEFORE the save: the inspection needs an app access token, and
+        # the operator may have stored the pair on an earlier paste rather
+        # than typed it again now (#740). A file that cannot be read is not
+        # an error here — it only means there is no stored pair to fall back
+        # on, and the inspection is skipped the same way.
+        try:
+            stored_before = load_meta_ads_credentials(credentials_path)
+        except Exception:  # noqa: BLE001 — an unreadable file means no stored pair
+            logger.exception("Meta credentials pre-read failed")
+            stored_before = None
+        inspect_app_id = app_id or (stored_before.app_id if stored_before else None)
+        inspect_app_secret = app_secret or (
+            stored_before.app_secret if stored_before else None
+        )
 
         # The configure handler is synchronous with no running event loop.
         # Use the shared run_coroutine helper (not a bare asyncio.run) so a
@@ -1456,30 +1523,54 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # trust a client-echoed probe result, which could claim access the
         # token does not actually have.
         try:
-            probe = run_coroutine(validate_meta_access_token(access_token))
-        except MetaAccountFetchError as exc:
-            # Token is valid but /me/adaccounts failed — a DISTINCT condition
-            # from an invalid token so the UI can tell the operator to retry
-            # rather than re-paste a "bad" token.
-            send_json(
-                self,
-                {"error": "account_fetch_failed", "detail": str(exc)},
-                status=400,
+            probe = run_coroutine(
+                validate_meta_access_token(
+                    access_token,
+                    app_id=inspect_app_id,
+                    app_secret=inspect_app_secret,
+                )
             )
+        except (MetaAccountFetchError, MetaTokenInvalidError) as exc:
+            # Token valid but /me/adaccounts failed is DISTINCT from an invalid
+            # token, so the UI says "retry" rather than "re-paste". Meta's own
+            # message (already token-redacted) goes to the log only (#864).
+            logger.warning("Meta token check failed: %s", scrub_text(str(exc)))
+            fetch = isinstance(exc, MetaAccountFetchError)
+            code = "account_fetch_failed" if fetch else "token_invalid"
+            send_error_json(self, 400, code, detail=type(exc).__name__)
             return
-        except MetaTokenInvalidError as exc:
-            # Surface Meta's own error.message (already scrubbed of the
-            # token) under a stable machine code so the UI can branch.
-            send_json(
-                self,
-                {"error": "token_invalid", "detail": str(exc)},
-                status=400,
-            )
-            return
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — any other fault is internal_error
             logger.exception("Meta token validation failed")
             send_error_json(self, 500, "internal_error")
             return
+
+        token_info = probe.get("token_info") or {}
+        token_expires_at = token_info.get("expires_at")
+        # Graph's own verdict on what kind of token this is. Persisted so the
+        # refresh path can pick the right exchange without inferring the kind
+        # from whether an expiry happens to be known — see
+        # ``mureo.auth._is_system_user_token``. ``None`` when the inspection
+        # failed, which reads as "not a system user".
+        token_type = token_info.get("type")
+        # Graph's ``expires_at: 0`` — a promise, not a gap. Kept apart from
+        # "unknown" all the way to disk, because only one of the two may go
+        # on a refresh clock (#740).
+        token_never_expires = bool(token_info.get("never_expires"))
+        # Machine-readable codes, not prose: the card maps each to an i18n
+        # string, so the wording lives in the locale file and the wire stays
+        # stable for downstream consumers.
+        warnings: list[str] = []
+        if probe.get("token_inspect_skipped"):
+            # mureo did not ask, because it had nothing to ask with. Saying
+            # "Meta declined" here sent operators off to re-paste a token
+            # that was never the problem.
+            warnings.append("token_expiry_untracked")
+        elif probe.get("token_inspect_error"):
+            warnings.append("token_inspect_failed")
+        elif not token_expires_at and not token_never_expires:
+            # The inspection ran, succeeded, and came back with neither a
+            # date nor a "never".
+            warnings.append("token_expiry_unknown")
 
         if validate_only:
             send_json(
@@ -1488,6 +1579,11 @@ class ConfigureHandler(BaseHTTPRequestHandler):
                     "scopes": probe["scopes"],
                     "missing_scopes": probe["missing_scopes"],
                     "accounts": probe["accounts"],
+                    "token_type": token_type,
+                    "token_expires_at": token_expires_at,
+                    "token_never_expires": token_never_expires,
+                    "data_access_expires_at": token_info.get("data_access_expires_at"),
+                    "warnings": warnings,
                 },
             )
             return
@@ -1499,28 +1595,60 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         if account_id is not None:
             accessible = {acct.get("id") for acct in probe["accounts"]}
             if account_id not in accessible:
-                send_json(
+                send_error_json(
                     self,
-                    {"error": "account_not_accessible", "account_id": account_id},
-                    status=400,
+                    400,
+                    "account_not_accessible",
+                    extra={"account_id": account_id},
                 )
                 return
 
-        from mureo.auth import MetaAdsCredentials
-        from mureo.auth_setup import save_credentials
-
+        # Stamped here rather than left to ``_merge_meta_section``'s default
+        # so the response can quote the same instant that lands on disk.
+        token_obtained_at = datetime.now(tz=timezone.utc).isoformat()
         try:
             save_credentials(
-                path=self.wizard.host_paths.credentials_path,
-                # No app_id / app_secret: keep this never-expiring
-                # system-user token out of the refresh clock.
-                meta=MetaAdsCredentials(access_token=access_token),
+                path=credentials_path,
+                # ``app_id`` / ``app_secret`` are ``None`` unless the operator
+                # filled the optional fields; ``_merge_meta_section`` then
+                # carries forward whatever is already stored rather than
+                # deleting it.
+                meta=MetaAdsCredentials(
+                    access_token=access_token,
+                    app_id=app_id,
+                    app_secret=app_secret,
+                    token_obtained_at=token_obtained_at,
+                    token_expires_at=token_expires_at,
+                    token_type=token_type,
+                    token_never_expires=token_never_expires,
+                ),
                 account_id=account_id,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — every write fault is one code
             logger.exception("Meta token save failed")
             send_error_json(self, 500, "internal_error")
             return
+
+        # Read back rather than reason about what was posted: the app pair
+        # may have come from a previous save, and "can mureo extend this
+        # token" must describe the file, not this request.
+        try:
+            stored = load_meta_ads_credentials(credentials_path)
+        except Exception:  # noqa: BLE001 — a save that worked is still a save
+            logger.exception("Meta credentials re-read failed")
+            stored = None
+        auto_refresh = bool(
+            stored is not None
+            and not stored.token_never_expires
+            and stored.app_id
+            and stored.app_secret
+            and stored.token_expires_at
+        )
+        # Only a token with a date can be renewed before it, so a permanent
+        # one is never told that a renewal is unavailable — there is nothing
+        # to renew and nothing for the operator to fix (#740).
+        if token_expires_at and not auto_refresh:
+            warnings.append("auto_refresh_unavailable")
 
         send_json(
             self,
@@ -1529,6 +1657,13 @@ class ConfigureHandler(BaseHTTPRequestHandler):
                 "account_id": account_id,
                 "scopes": probe["scopes"],
                 "missing_scopes": probe["missing_scopes"],
+                "token_type": token_type,
+                "token_obtained_at": token_obtained_at,
+                "token_expires_at": token_expires_at,
+                "token_never_expires": token_never_expires,
+                "data_access_expires_at": token_info.get("data_access_expires_at"),
+                "auto_refresh": auto_refresh,
+                "warnings": warnings,
             },
         )
 
@@ -1551,8 +1686,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         ever echoed back, and a ``502`` distinguishes "Amazon/network
         said no" from the ``400`` "you have not configured Amazon yet".
         """
-        from mureo.auth import load_amazon_ads_credentials
-
         credentials_path = self.wizard.host_paths.credentials_path
         creds = load_amazon_ads_credentials(credentials_path)
         if creds is None:
@@ -1561,14 +1694,12 @@ class ConfigureHandler(BaseHTTPRequestHandler):
 
         written, detail = _generate_amazon_manifest(creds, credentials_path)
         if written is None:
-            send_json(
+            send_error_json(
                 self,
-                {
-                    "error": "manifest_refresh_failed",
-                    "region": creds.region,
-                    "detail": detail,
-                },
-                status=502,
+                502,
+                "manifest_refresh_failed",
+                detail=detail,
+                extra={"region": creds.region},
             )
             return
 
@@ -1597,8 +1728,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         echoed. A missing client id is a distinct ``400`` because the
         remedy is "save the card first", not "try again".
         """
-        from mureo.amazon_ads.lwa import build_authorization_url, normalize_region
-
         section = _amazon_credentials_section(self.wizard.host_paths.credentials_path)
         client_id = str(section.get("client_id") or "").strip()
         if not client_id:
@@ -1609,11 +1738,11 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             send_error_json(self, 400, "invalid_redirect_uri")
             return
 
-        region = normalize_region(section.get("region"))
+        region = lwa.normalize_region(section.get("region"))
         send_json(
             self,
             {
-                "authorize_url": build_authorization_url(
+                "authorize_url": lwa.build_authorization_url(
                     client_id=client_id, region=region, redirect_uri=redirect_uri
                 ),
                 "region": region,
@@ -1634,8 +1763,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         route: a rejected code is a ``400`` (they expire 5 minutes after
         consent — the operator re-authorizes), anything else a ``502``.
         """
-        from mureo.amazon_ads import lwa
-
         credentials_path = self.wizard.host_paths.credentials_path
         section = _amazon_credentials_section(credentials_path)
         client_id = str(section.get("client_id") or "").strip()
@@ -1685,35 +1812,28 @@ class ConfigureHandler(BaseHTTPRequestHandler):
     def _send_amazon_authorization_error(self, exc: Exception, region: str) -> None:
         """Report a failed exchange without ever echoing credentials.
 
-        The SAME scrubbed, capped string reaches the response and the log
-        (no traceback — a transport's error text can embed the bearer
-        token). A rejected code gets its own machine code so the UI can
+        The scrubbed, capped text goes to the log and only the exception
+        class name to the response (no traceback — a transport's error text
+        can embed the bearer token). A rejected code gets its own code so the UI can
         say "codes expire in 5 minutes, authorize again" instead of
         sending the operator to check their client secret.
         """
-        from mureo.amazon_ads.lwa import AmazonAuthCodeError
-        from mureo.mcp.plugin_audit import _MAX_STR, _scrub
-
-        detail = _scrub(str(exc))[:_MAX_STR]
-        logger.warning("Amazon authorization exchange failed: %s", detail)
-        rejected = isinstance(exc, AmazonAuthCodeError)
-        send_json(
-            self,
-            {
-                "error": (
-                    "authorization_code_invalid"
-                    if rejected
-                    else "amazon_authorization_failed"
-                ),
-                "region": region,
-                "detail": detail,
-            },
-            status=400 if rejected else 502,
+        # Startup cost (~300 ms CPU): ``mureo.mcp`` loads the MCP server at
+        # package import, so the cap is read on this failure path only (#863).
+        from mureo.mcp.plugin_audit import (  # noqa: PLC0415 — startup cost (#863)
+            _MAX_STR,
         )
 
-    def _post_legacy_cleanup(self, payload: dict[str, Any]) -> None:  # noqa: ARG002
-        removed = remove_legacy_commands(self.wizard.host_paths.commands_dir)
-        send_json(self, {"removed": removed})
+        detail = scrub_capped(str(exc), _MAX_STR)
+        logger.warning("Amazon authorization exchange failed: %s", detail)
+        rejected = isinstance(exc, lwa.AmazonAuthCodeError)
+        send_error_json(
+            self,
+            400 if rejected else 502,
+            "authorization_code_invalid" if rejected else "amazon_authorization_failed",
+            detail=type(exc).__name__,
+            extra={"region": region},
+        )
 
     def _post_demo_init(self, payload: dict[str, Any]) -> None:
         target = str(payload.get("target", "")).strip()
@@ -1726,7 +1846,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             force=bool(payload.get("force", False)),
             skip_import=bool(payload.get("skip_import", False)),
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_byod_import(self, payload: dict[str, Any]) -> None:
         file_path = str(payload.get("file_path", "")).strip()
@@ -1737,17 +1857,17 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             file_path=file_path,
             replace=bool(payload.get("replace", False)),
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_byod_remove(self, payload: dict[str, Any]) -> None:
         result = byod_remove(
             google_ads=bool(payload.get("google_ads", False)),
             meta_ads=bool(payload.get("meta_ads", False)),
         )
-        send_json(self, result.as_dict())
+        send_result(self, result)
 
     def _post_byod_clear(self, payload: dict[str, Any]) -> None:  # noqa: ARG002
-        send_json(self, byod_clear().as_dict())
+        send_result(self, byod_clear())
 
     def _post_shutdown(self, payload: dict[str, Any]) -> None:  # noqa: ARG002
         """Stop the configure server so the terminal is freed.
@@ -1778,16 +1898,14 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # #228: the macOS prompt is keyed by the SESSION locale — never
         # by anything in the request body (zero-injection design).
         locale = self.wizard.session.locale
-        send_json(self, pick_directory(title=title, locale=locale).as_dict())
+        send_result(self, pick_directory(title=title, locale=locale))
 
     def _post_pick_file(self, payload: dict[str, Any]) -> None:
         title = str(payload.get("title", "Select a file"))
         kind = str(payload.get("kind", "xlsx"))
         patterns = ("*.xlsx", "*.xlsm") if kind == "xlsx" else ("*.*",)
         locale = self.wizard.session.locale
-        send_json(
-            self, pick_file(title=title, patterns=patterns, locale=locale).as_dict()
-        )
+        send_result(self, pick_file(title=title, patterns=patterns, locale=locale))
 
     def _post_oauth_start(
         self, provider: str, payload: dict[str, Any]
@@ -1824,8 +1942,11 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         ``target_field`` is ``required``, so a prior Save would deadlock
         (no token to save yet). Instead the operator's **current form
         values** arrive in the POST body and the client id/secret are read
-        from them by the oauth config's field keys — not loaded from disk.
-        Missing either → ``400 client_credentials_missing``.
+        from them by the oauth config's field keys. A declared field the
+        form leaves blank falls back to the value already stored in the
+        provider's section (the Save path's blank-keeps-stored
+        convention), since secrets are never pre-filled in the browser.
+        Still missing either after that → ``400 client_credentials_missing``.
 
         The operator-registered loopback callback URL (#216) rides in under
         ``oauth_callback_url``; an invalid/non-loopback value →
@@ -1859,6 +1980,13 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         values = {
             str(k): str(v).strip() for k, v in raw_values.items() if v is not None
         }
+        declared = {
+            f.key
+            for f in getattr(entry.provider_class, "account_credential_fields", ())
+        }
+        values = self._fill_blank_plugin_values_from_store(
+            provider, values, declared - {oauth_config.target_field}
+        )
 
         client_id = values.get(oauth_config.client_id_field, "")
         client_secret = values.get(oauth_config.client_secret_field, "")
@@ -1876,10 +2004,6 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         # Persist only the provider's declared field keys (an attacker-
         # crafted extra key can't sneak onto disk), minus the still-empty
         # target_field, plus the non-secret callback URL for re-auth.
-        declared = {
-            f.key
-            for f in getattr(entry.provider_class, "account_credential_fields", ())
-        }
         persist_values = {
             k: v
             for k, v in values.items()
@@ -1899,6 +2023,54 @@ class ConfigureHandler(BaseHTTPRequestHandler):
             credentials_path=self.wizard.host_paths.credentials_path,
         )
         send_json(self, result.as_dict())
+
+    def _post_plugin_disconnect(self, provider: str) -> None:
+        """Remove a plugin provider's saved credentials (#970).
+
+        The plugin counterpart of ``/api/credentials/remove``: the whole
+        section goes, after a best-effort revocation of the stored OAuth
+        token when the provider declares ``revoke_url``, and the provider's
+        ``on_oauth_disconnected`` hook then runs (#985). A malformed
+        ``account_oauth`` declaration is ``400 invalid_oauth_config``, as on
+        ``/oauth/start``, and removes nothing.
+        """
+        try:
+            removed = disconnect_plugin_provider(
+                provider, credentials_path=self.wizard.host_paths.credentials_path
+            )
+        except UnknownProviderError:
+            send_error_json(self, 404, "unknown_provider")
+            return
+        except (TypeError, ValueError):
+            send_error_json(self, 400, "invalid_oauth_config")
+            return
+        except Exception as exc:  # noqa: BLE001 — every write fault is one code
+            logger.warning(
+                "plugin disconnect failed for %s: %s", provider, type(exc).__name__
+            )
+            send_error_json(self, 500, "internal_error")
+            return
+        send_json(self, {"status": "ok" if removed else "noop", "provider": provider})
+
+    def _fill_blank_plugin_values_from_store(
+        self, provider: str, values: dict[str, str], keys: set[str]
+    ) -> dict[str, str]:
+        """Return a copy of ``values`` where each of ``keys`` that is blank
+        or absent takes the truthy value stored in ``provider``'s section.
+
+        A non-blank submitted value always wins; a key with no stored value
+        is left as submitted. Feeding these into ``persist_values`` keeps
+        the callback's merge-then-write from overwriting a stored secret
+        with ``""``. Values are never logged or echoed.
+        """
+        store = FilesystemSecretStore(path=self.wizard.host_paths.credentials_path)
+        stored = store.load(provider)
+        filled = dict(values)
+        for key in keys:
+            stored_value = stored.get(key)
+            if not filled.get(key) and stored_value:
+                filled[key] = str(stored_value).strip()
+        return filled
 
     def _serve_plugin_oauth_status(self, provider: str) -> None:
         """Report a plugin OAuth flow's status (reuses the session store).
@@ -1978,6 +2150,7 @@ class ConfigureHandler(BaseHTTPRequestHandler):
                         "html_fragment": card.html_fragment,
                         "scripts": [a.filename for a in card.scripts],
                         "styles": [a.filename for a in card.styles],
+                        "order": card.order,
                     }
                     for card in entry.dashboard_cards
                 ],
@@ -2047,17 +2220,14 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         if route is None:
             send_error_json(self, 404, "not_found")
             return
-        if method == "GET":
-            handler_payload = _flatten_query(self.path)
-        else:
-            handler_payload = payload or {}
+        handler_payload = flatten_query(self.path) if method == "GET" else payload or {}
         try:
             route.handler(self, handler_payload)
         except Exception:  # noqa: BLE001 — per-extension fault isolation
             logger.exception("web extension %r raised in %s %s", name, method, subpath)
             try:
                 send_error_json(self, 500, "extension_handler_error")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 — the 500 envelope is best-effort
                 logger.debug(
                     "web extension %r already wrote a partial response; "
                     "the 500 envelope could not be appended",
@@ -2094,12 +2264,20 @@ class ConfigureHandler(BaseHTTPRequestHandler):
         "/api/amazon/refresh-manifest": _post_amazon_refresh_manifest,
         "/api/amazon/oauth/authorize-url": _post_amazon_oauth_authorize_url,
         "/api/amazon/oauth/exchange": _post_amazon_oauth_exchange,
-        "/api/legacy/cleanup": _post_legacy_cleanup,
         "/api/demo/init": _post_demo_init,
         "/api/byod/import": _post_byod_import,
         "/api/byod/remove": _post_byod_remove,
         "/api/byod/clear": _post_byod_clear,
         "/api/reports/clients/archive": _post_reports_client_archive,
+        "/api/strategy/currency": lambda self, payload: post_strategy_currency(
+            self, payload
+        ),
+        "/api/strategy/guardrails": lambda self, payload: post_strategy_guardrails(
+            self, payload
+        ),
+        "/api/settings/ops_history": lambda self, payload: post_ops_history_setting(
+            self, payload
+        ),
         "/api/shutdown": _post_shutdown,
         "/api/pick/directory": _post_pick_directory,
         "/api/pick/file": _post_pick_file,

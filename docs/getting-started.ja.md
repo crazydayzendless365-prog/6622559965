@@ -127,10 +127,10 @@ BYOD は、実際の Google Ads / Meta Ads データを **読み取り専用エ�
 | **Meta Ads** | Ads Manager → Reports → 保存済みレポート (mureo テンプレート) → 2 クリックで XLSX エクスポート | 約 2 分 |
 
 詳細手順:
-- [`docs/byod.ja.md#google-ads-setup`](byod.ja.md#google-ads-setup) — Google Ads テンプレート + 入力手順
-- [`docs/byod.ja.md#meta-ads-setup`](byod.ja.md#meta-ads-setup) — Meta Ads 保存済みレポート (9 言語対応: English / 日本語 / 简体中文 / 繁體中文 / 한국어 / Español / Português / Deutsch / Français)
+- [`docs/byod.ja.md#step-2a--google-ads-script-を実行任意`](byod.ja.md#step-2a--google-ads-script-を実行任意) — Google Ads テンプレート + 入力手順
+- [`docs/byod.ja.md#step-2b--meta-広告マネージャからエクスポート任意`](byod.ja.md#step-2b--meta-広告マネージャからエクスポート任意) — Meta Ads 保存済みレポート (9 言語対応: English / 日本語 / 简体中文 / 繁體中文 / 한국어 / Español / Português / Deutsch / Français)
 
-エクスポートは独立しているので、片方だけでも開始できます(あとから追加可)。Search Console / GA4 / Amazon Ads / TikTok Ads は BYOD 非対応 — Live API のみ。(Amazon Ads は公式 Amazon Ads MCP をブリッジする方式のため、設計上 BYOD バンドルはありません。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。)
+エクスポートは独立しているので、片方だけでも開始できます(あとから追加可)。Search Console / GA4 / Amazon Ads / TikTok Ads / ChatGPT Ads は BYOD 非対応 — Live API のみ。(Amazon Ads は公式 Amazon Ads MCP をブリッジする方式のため、設計上 BYOD バンドルはありません。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。)
 
 > **BYOD とデモは mureo-native 専用。** これらは mureo の CSV ベース MCP ツールで提供され、公式プラットフォーム MCP（`mureo providers add …` / Claude.ai の Meta コネクタ）は Live API 経路のため BYOD/デモ データを読めません。BYOD やデモで分析するプラットフォームは公式 MCP に切り替えない（`mureo providers add` しない）でください — mureo-native を有効のままに。詳細は [docs/byod.ja.md](byod.ja.md#なぜ-byod-なのか) → *対応範囲*。
 
@@ -189,18 +189,19 @@ mureo byod import ~/Downloads/mureo-meta-ads.xlsx     # Meta は後から追加 
 
 # 認証 (Live API)
 
-mureo を Google Ads / Meta Ads API に直結する方式。**実際にキャンペーンを変更する** (`/rescue` / `/budget-rebalance` / `/creative-refresh` / `mureo rollback apply`) には必須。GA4 / Search Console もこの経路でのみ使えます。**Amazon Ads** もここに含まれますが経路が異なり、広告 API を直接叩くのではなく mureo が公式 Amazon Ads MCP をブリッジします。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。
+mureo を Google Ads / Meta Ads API に直結する方式。**実際にキャンペーンを変更する** (`/rescue` / `/budget-rebalance` / `/creative-refresh` / MCP ツール `rollback_apply`) には必須。GA4 / Search Console もこの経路でのみ使えます。**Amazon Ads** もここに含まれますが経路が異なり、広告 API を直接叩くのではなく mureo が公式 Amazon Ads MCP をブリッジします。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。
 
 ## Step 1 — 認証情報を取得
 
 | プラットフォーム | 必要なもの |
 |---|---|
-| **Google Ads** | [Developer Token](https://developers.google.com/google-ads/api/docs/get-started/dev-token) + OAuth Client ID + Client Secret |
+| **Google Ads** | [Google Ads API のアクセス権](https://developers.google.com/google-ads/api/docs/get-started/introduction)を持つ Google Cloud プロジェクトの OAuth Client ID + Client Secret(developer token は不要になりました) |
 | **Meta Ads** | [Meta for Developers](https://developers.facebook.com/) の App ID + App Secret(開発モードで OK) |
 | **Amazon Ads** | Login with Amazon (LwA) アプリの Client ID + (推奨) Refresh Token + Client Secret。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md) |
 | **GA4 / Search Console** | OAuth ログインのみ(developer token 不要、ウィザードが処理) |
+| **ChatGPT Ads** | Ads Manager の設定ページで作る Ads API キー(1 キーで 1 アカウント)。`mureo configure` のステップウィザードか **ChatGPT Ads** タブに入力するか、`CHATGPT_ADS_API_KEY` に設定。詳細は [`docs/chatgpt-ads.ja.md`](chatgpt-ads.ja.md) |
 
-> **承認の所要時間**: Google Ads developer token の承認は 1〜3 週間かかることがあります。待ちの間は BYOD で運用 → 承認後に Auth へ移行が現実的。
+> **Google Ads API のアクセスレベル**: Cloud Console で API を有効化すると **Test** access(テストアカウントのみ)が即時に付与されます。**本番アカウントには最低でも Explorer** が必要で、これは Google Ads API の **Overview** ページから申請し、ブランド確認は不要です(本番の操作上限は 1 日 2,880)。**Basic**(1 日 15,000)は、申請の前提として Cloud プロジェクトのブランド確認が必要です。待ちの間は BYOD で運用してください。詳細は [docs/authentication.ja.md — アクセスレベル](authentication.ja.md#アクセスレベル)。
 
 認証情報は `~/.mureo/credentials.json` (権限 `0600`) に保存されます。手動編集不要 — ウィザードが処理します。
 
@@ -215,9 +216,11 @@ pip install mureo
 mureo setup claude-code             # interactive OAuth wizard が setup の一部として走る
 ```
 
-setup コマンドはローカル Web ウィザードを `http://127.0.0.1:<random-port>/` で起動し、各 token / secret を入力するフォームを表示。同じブラウザ内で OAuth フローも完結します。`--no-google-ads` / `--no-meta-ads` で個別に skip 可能。
+setup コマンドはターミナルで OAuth のクライアント ID / シークレット(Google)と App ID / App Secret(Meta)を尋ね、同意画面だけブラウザで開きます。`--no-google-ads` / `--no-meta-ads` で個別に skip 可能。
 
-> **Amazon Ads** は「自動で戻ってくる」方式ではなく、コード貼り付け方式のウィザードです(Amazon の同意にはローカルツールが待ち受けられるループバックコールバックがないため)。`mureo configure` を開き、ダッシュボードの **Plugin credentials** にある **Amazon Ads** カードに Login with Amazon の **クライアント ID** と **クライアントシークレット** を入力(または `AMAZON_ADS_*` 環境変数を設定)→ **Amazon の同意ページを開く** をクリックして許可 → リダイレクト先のアドレスをカードに貼り付け、の順です。mureo が両方のトークンを保存し、ツール一覧も更新します。最後に MCP サーバーを再起動してください。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。
+ブラウザのフォームを使う場合は `mureo configure` を使います。Google の refresh token が既に保存されている場合(Google Ads と Search Console は同じトークンを共有します)、そのウィザードは認証ステップを skip し、保存済みトークンを再利用する旨を表示します。改めて取り直したいときは **Google を再認証する** ボタンを押してください。
+
+> **Amazon Ads** は「自動で戻ってくる」方式ではなく、コード貼り付け方式のウィザードです(Amazon の同意にはローカルツールが待ち受けられるループバックコールバックがないため)。`mureo configure` を開き、ダッシュボードの **接続先の認証情報** にある **Amazon Ads** タブに Login with Amazon の **クライアント ID** と **クライアントシークレット** を入力(または `AMAZON_ADS_*` 環境変数を設定)→ **Amazon の同意ページを開く** をクリックして許可 → リダイレクト先のアドレスをタブに貼り付け、の順です。mureo が両方のトークンを保存し、ツール一覧も更新します。最後に MCP サーバーを再起動してください。詳細は [`docs/amazon-ads.ja.md`](amazon-ads.ja.md)。
 
 ### B. Desktop チャットで認証
 
@@ -266,8 +269,8 @@ mureo auth check-meta
 30 秒の判断ツリー:
 
 1. **試したいだけ?** → デモ + Code または Desktop チャット。5〜10 分で完結。元に戻すのも簡単(workspace ディレクトリを消すだけ)。
-2. **自分のアカウントはあるが、developer token はまだ?** → BYOD。エクスポート含めて 10〜15 分。読み取り専用なので安全。
-3. **developer token 承認済みで実行までしたい?** → Auth (Live API)。初回 30〜60 分。`/rescue` や `/budget-rebalance` の実反映には必須。
+2. **自分のアカウントはあるが、API のアクセス権はまだ?** → BYOD。エクスポート含めて 10〜15 分。読み取り専用なので安全。
+3. **API のアクセス権があり実行までしたい?** → Auth (Live API)。初回 30〜60 分。`/rescue` や `/budget-rebalance` の実反映には必須。
 
 | こんな人は… | これを選ぶ |
 |---|---|
@@ -281,7 +284,7 @@ mureo auth check-meta
 
 | ホスト | skill の起動 | 補足 |
 |---|---|---|
-| Claude Code | `/daily-check` / `/budget-rebalance` ... | 操作系 20 + foundation 6 すべてローカルで利用可 |
+| Claude Code | `/daily-check` / `/budget-rebalance` ... | 操作系 20 + foundation 9 すべてローカルで利用可 |
 | Claude Desktop チャット | 自然言語(「日次チェックして」) | claude.ai に登録された skill のみ表示(手動 upload またはマーケット経由) |
 | Cowork | 自然言語 | チャットと同じ登録要件 |
 | OpenAI Codex | `$daily-check` / `/skills` ピッカー、または自然言語 | skill は `~/.codex/skills` に配置(CLI / IDE / デスクトップアプリで共有) |
@@ -316,4 +319,4 @@ Claude Desktop を完全終了 (`⌘Q`) して再起動。設定は完全起動�
 **Code で `/daily-check` 等の slash command が出ない**
 `ls ~/.claude/skills/` を確認 — `daily-check` ディレクトリが無ければ `mureo setup claude-code` を再実行。あるのに slash ピッカーに出ない場合は Claude Code を再起動。
 
-詳細は [docs/byod.ja.md](byod.ja.md), [docs/authentication.md](authentication.md), [docs/cli.md](cli.md) を参照。
+詳細は [docs/byod.ja.md](byod.ja.md), [docs/authentication.ja.md](authentication.ja.md), [docs/cli.md](cli.md) を参照。

@@ -6,6 +6,7 @@ Tool definitions and handler mapping are in tools_search_console.py.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -13,6 +14,7 @@ if TYPE_CHECKING:
     from mcp.types import TextContent
 
 from mureo.auth import create_search_console_client, load_google_ads_credentials
+from mureo.core.credential_source import call_source, current_google_source
 from mureo.core.runtime_context import runtime_search_console_sites
 from mureo.mcp._helpers import (
     _json_result,
@@ -22,6 +24,7 @@ from mureo.mcp._helpers import (
     api_error_handler,
     register_client_for_cleanup,
 )
+from mureo.mcp.serving_providers import served_pointer, with_pointer
 from mureo.throttle import SEARCH_CONSOLE_THROTTLE, Throttler
 
 logger = logging.getLogger(__name__)
@@ -38,12 +41,29 @@ _throttler = Throttler(SEARCH_CONSOLE_THROTTLE)
 async def _get_client(arguments: dict[str, Any]) -> Any:
     """Load credentials and create a Search Console client.
 
+    An active credential source (:mod:`mureo.core.credential_source`, #821)
+    with a ``google`` entry supplies both the credentials and the
+    ``google.auth`` object the client uses; the credentials file is not read.
+
     Returns None on auth error.
     """
-    creds = load_google_ads_credentials()
-    if creds is None:
-        return None
-    client = create_search_console_client(creds, throttler=_throttler)
+    google = current_google_source()
+    if google is not None:
+        creds = call_source("google", google.load_credentials)
+        if creds is None:
+            return None
+        # oauth_credentials() may block (a token refresh): keep it off the loop
+        oauth = await asyncio.to_thread(
+            call_source, "google", google.oauth_credentials, creds
+        )
+        client = create_search_console_client(
+            creds, throttler=_throttler, oauth_credentials=oauth
+        )
+    else:
+        creds = load_google_ads_credentials()
+        if creds is None:
+            return None
+        client = create_search_console_client(creds, throttler=_throttler)
     # Close the persistent httpx.AsyncClient after the handler returns so the
     # native server does not leak keep-alive sockets across tool calls.
     register_client_for_cleanup(client)
@@ -51,8 +71,14 @@ async def _get_client(arguments: dict[str, Any]) -> Any:
 
 
 def _no_sc_creds() -> list[TextContent]:
-    """Return a credentials-not-found error."""
-    return _no_creds_result(_NO_CREDS_MSG)
+    """Return a credentials-not-found error.
+
+    Names the plugin tool family Search Console is configured under in
+    this workspace, when there is one; otherwise the message is unchanged.
+    """
+    return _no_creds_result(
+        with_pointer(_NO_CREDS_MSG, served_pointer("search_console"))
+    )
 
 
 def _resolve_site_url(args: dict[str, Any]) -> str:

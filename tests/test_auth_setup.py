@@ -1,4 +1,9 @@
-"""Tests for the Google Ads OAuth flow and setup wizard (TDD: RED -> GREEN -> IMPROVE)."""
+"""Tests for the Google Ads OAuth flow and setup wizard.
+
+The callback server and its state check, account listing, the setup flow,
+credential saving, MCP config and credential-guard installation, and
+account selection.
+"""
 
 from __future__ import annotations
 
@@ -15,10 +20,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from mureo.auth import GoogleAdsCredentials
+from mureo.core.ga4_adc import ADC_SUFFIX
 from mureo.core.runtime_context import (
     default_runtime_context,
     reset_runtime_context,
 )
+from tests.test_auth_setup_meta import _route_get
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -38,7 +45,7 @@ if sys.platform == "win32":  # pragma: no cover - Windows CI only
 
     try:  # real package present? (won't be on Windows, but be safe)
         import simple_term_menu as _stm_real  # noqa: F401
-    except Exception:
+    except (ImportError, NotImplementedError):
         _stm_stub = _types.ModuleType("simple_term_menu")
 
         class _StubTerminalMenu:  # patched per-test; never truly used
@@ -427,6 +434,168 @@ async def test_list_accessible_accounts_empty() -> None:
     assert accounts == []
 
 
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_accessible_accounts_raises_when_listing_fails() -> None:
+    """A failed listing raises instead of returning ``[]`` (#746).
+
+    ``[]`` is the legitimate "this login reaches no accounts" answer, so
+    reusing it for "the call blew up" made an expired refresh token look
+    like a brand-new Google account. The raised message names the failing
+    exception CLASS only — a ``GoogleAdsException``'s ``str()`` prints the
+    underlying grpc ``debug_error_string``, which carries the request
+    metadata (developer token, authorization header).
+    """
+    from mureo.auth_setup import list_accessible_accounts
+    from mureo.google_ads.accounts import GoogleAdsAccountListError
+
+    class _SdkListingError(RuntimeError):
+        pass
+
+    creds = GoogleAdsCredentials(
+        developer_token="dev-tok",
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+    )
+
+    mock_ga_client = MagicMock()
+    mock_customer_service = MagicMock()
+    mock_customer_service.list_accessible_customers.side_effect = _SdkListingError(
+        "debug_error_string metadata developer-token-SECRET"
+    )
+    mock_ga_client.get_service.return_value = mock_customer_service
+
+    with (
+        patch(
+            "google.ads.googleads.client.GoogleAdsClient", return_value=mock_ga_client
+        ),
+        pytest.raises(GoogleAdsAccountListError) as excinfo,
+    ):
+        await list_accessible_accounts(creds)
+
+    message = str(excinfo.value)
+    assert "_SdkListingError" in message
+    assert "developer-token-SECRET" not in message
+    # ``from None`` — the chained exception would print the same metadata.
+    assert excinfo.value.__cause__ is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_accessible_accounts_reports_level_and_status() -> None:
+    """Every row carries the hierarchy level and the account status (#746).
+
+    ``level`` is 0 for a directly accessible account and the
+    ``customer_client.level`` for a child; ``status`` is the enum's own
+    name string, which is what tells an operator a SUSPENDED account apart
+    from an identically named live one.
+    """
+    from mureo.auth_setup import list_accessible_accounts
+
+    creds = GoogleAdsCredentials(
+        developer_token="dev-tok",
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+    )
+
+    mock_ga_client = MagicMock()
+    mock_customer_service = MagicMock()
+    mock_response = MagicMock()
+    mock_response.resource_names = ["customers/1111111111"]
+    mock_customer_service.list_accessible_customers.return_value = mock_response
+
+    mcc_row = MagicMock()
+    mcc_row.customer.descriptive_name = "Parent MCC"
+    mcc_row.customer.manager = True
+    mcc_row.customer.status.name = "ENABLED"
+
+    child_row = MagicMock()
+    child_row.customer_client.id = 2222222222
+    child_row.customer_client.descriptive_name = "Child A"
+    child_row.customer_client.manager = False
+    child_row.customer_client.level = 1
+    child_row.customer_client.status.name = "ENABLED"
+
+    mock_ga_service = MagicMock()
+    mock_ga_service.search.side_effect = [[mcc_row], [child_row]]
+
+    def _get_service(name: str) -> MagicMock:
+        if name == "CustomerService":
+            return mock_customer_service
+        return mock_ga_service
+
+    mock_ga_client.get_service.side_effect = _get_service
+
+    with patch(
+        "google.ads.googleads.client.GoogleAdsClient", return_value=mock_ga_client
+    ):
+        accounts = await list_accessible_accounts(creds)
+
+    assert accounts[0]["id"] == "1111111111"
+    assert accounts[0]["level"] == 0
+    assert accounts[0]["status"] == "ENABLED"
+    assert accounts[1]["id"] == "2222222222"
+    assert accounts[1]["level"] == 1
+    assert accounts[1]["status"] == "ENABLED"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_list_accessible_accounts_unnamed_account_reports_name_none() -> None:
+    """An account with no descriptive name reports ``name: None`` (#746).
+
+    The id used to be copied into ``name``, so an unnamed account rendered
+    as if it were called after its own customer ID.
+    """
+    from mureo.auth_setup import list_accessible_accounts
+
+    creds = GoogleAdsCredentials(
+        developer_token="dev-tok",
+        client_id="cid",
+        client_secret="csec",
+        refresh_token="rtok",
+    )
+
+    mock_ga_client = MagicMock()
+    mock_customer_service = MagicMock()
+    mock_response = MagicMock()
+    mock_response.resource_names = ["customers/1234567890"]
+    mock_customer_service.list_accessible_customers.return_value = mock_response
+
+    row = MagicMock()
+    row.customer.descriptive_name = ""
+    row.customer.manager = False
+    row.customer.status.name = "ENABLED"
+
+    mock_ga_service = MagicMock()
+    mock_ga_service.search.return_value = [row]
+
+    def _get_service(name: str) -> MagicMock:
+        if name == "CustomerService":
+            return mock_customer_service
+        return mock_ga_service
+
+    mock_ga_client.get_service.side_effect = _get_service
+
+    with patch(
+        "google.ads.googleads.client.GoogleAdsClient", return_value=mock_ga_client
+    ):
+        accounts = await list_accessible_accounts(creds)
+
+    assert accounts == [
+        {
+            "id": "1234567890",
+            "name": None,
+            "is_manager": False,
+            "parent_id": None,
+            "level": 0,
+            "status": "ENABLED",
+        }
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 8. Full setup flow (input / OAuth / API all mocked)
 # ---------------------------------------------------------------------------
@@ -649,6 +818,7 @@ async def test_run_google_oauth() -> None:
     assert call_args[1]["scopes"] == [
         "https://www.googleapis.com/auth/adwords",
         "https://www.googleapis.com/auth/webmasters",
+        "https://www.googleapis.com/auth/analytics.readonly",
     ]
 
     # run_local_server should be called with port=0 (auto-select) and prompt="consent".
@@ -1210,6 +1380,37 @@ def test_select_account_fallback_valid_choice() -> None:
 
 
 @pytest.mark.unit
+def test_select_account_fallback_unnamed_account_prints_id_once() -> None:
+    """An account with ``name: None`` is labelled by its id alone (#746).
+
+    The lister no longer copies the id into ``name``, so the label must
+    render the id once rather than the literal string ``None`` (or the id
+    twice, as ``"1234567890 (1234567890)"``).
+    """
+    from mureo.auth_setup import _select_account
+
+    accounts = [
+        {"id": "111", "name": None},
+        {"id": "222", "name": "Account B"},
+    ]
+
+    with (
+        patch("simple_term_menu.TerminalMenu", side_effect=ImportError),
+        patch("builtins.input", return_value="1"),
+        patch("builtins.print") as mock_print,
+    ):
+        result = _select_account(accounts)
+
+    assert result == "111"
+    printed = "\n".join(
+        str(call.args[0]) for call in mock_print.call_args_list if call.args
+    )
+    assert "None" not in printed
+    assert "111 (111)" not in printed
+    assert "111" in printed
+
+
+@pytest.mark.unit
 def test_select_account_fallback_invalid_choice() -> None:
     """Invalid number input without simple-term-menu (lines 75-76)."""
     from mureo.auth_setup import _select_account
@@ -1520,14 +1721,22 @@ def test_generate_meta_auth_url() -> None:
 
 
 @pytest.mark.unit
-def test_meta_oauth_scopes_include_pages_manage_posts() -> None:
-    """pages_manage_posts is required to upload a Page photo for an Instant
-    Form cover (context_card.cover_photo_id) — see meta_ads_pages_upload_photo
-    (#151)."""
-    from mureo.auth_setup import _META_OAUTH_SCOPES
+def test_meta_oauth_scopes_do_not_request_pages_manage_posts() -> None:
+    """pages_manage_posts is NOT requested (#703).
 
-    scopes = set(_META_OAUTH_SCOPES.split(","))
-    assert "pages_manage_posts" in scopes
+    It existed for one call — uploading a Page photo to mint an Instant Form
+    cover id — and Meta's App Review rejected it twice as unnecessary for core
+    functionality. The cover is now chosen from photos the Page already has
+    (meta_ads_pages_photos_list), which reads with pages_read_engagement +
+    pages_show_list. Asking for a write scope the product no longer uses is
+    what the review objected to, so the pin runs the other way now."""
+    from mureo.meta_ads.accounts import META_OAUTH_SCOPES
+
+    scopes = set(META_OAUTH_SCOPES.split(","))
+    assert "pages_manage_posts" not in scopes
+    # The reading scopes the replacement flow depends on must stay.
+    assert "pages_read_engagement" in scopes
+    assert "pages_show_list" in scopes
     assert "leads_retrieval" in scopes
 
 
@@ -1658,7 +1867,7 @@ async def test_list_meta_ad_accounts() -> None:
 
     with patch("httpx.AsyncClient") as MockClient:
         instance = AsyncMock()
-        instance.get = AsyncMock(return_value=mock_response)
+        instance.get = _route_get({"/me/adaccounts": [mock_response]})
         instance.__aenter__ = AsyncMock(return_value=instance)
         instance.__aexit__ = AsyncMock(return_value=False)
         MockClient.return_value = instance
@@ -1935,11 +2144,11 @@ async def test_setup_meta_ads_cancel_selection(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_resolve_default_path() -> None:
+def test_default_credentials_path() -> None:
     """Resolve the default path."""
-    from mureo.auth_setup import _resolve_default_path
+    from mureo.core.secret_store import default_credentials_path
 
-    path = _resolve_default_path()
+    path = default_credentials_path()
     assert path.name == "credentials.json"
     assert ".mureo" in str(path)
 
@@ -1953,7 +2162,7 @@ def test_resolve_default_path() -> None:
 # ``mureo.runtime_context_factory`` relocates that store — the interactive
 # setup wizard's flavour of the same split-brain the token-refresh writers
 # had. ``save_credentials`` now defaults through
-# ``auth_setup._resolve_write_path`` (``runtime_credentials_path``).
+# ``mureo.core.runtime_context.runtime_credentials_path``.
 #
 # Entry-point stubs and the fake stores mirror
 # ``tests/test_web_credentials_runtime_alignment.py``.
@@ -1992,10 +2201,10 @@ def _reset_runtime_ctx() -> Iterator[None]:
 def _pin_legacy_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Point the legacy fallback at a tmp file so the real
     ``~/.mureo/credentials.json`` is never touched by these tests."""
-    from mureo import auth_setup
-
     legacy = tmp_path / "legacy" / "credentials.json"
-    monkeypatch.setattr(auth_setup, "_resolve_default_path", lambda: legacy)
+    monkeypatch.setattr(
+        "mureo.core.runtime_context.default_credentials_path", lambda: legacy
+    )
     return legacy
 
 
@@ -2116,3 +2325,204 @@ def test_save_credentials_explicit_path_wins_over_the_runtime_override(
     assert data["google_ads"]["developer_token"] == "dev-tok"
     assert not tenant.exists()
     assert not legacy.exists()
+
+
+# ---------------------------------------------------------------------------
+# Developer token optional in the terminal wizard (#751)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_setup_google_ads_flow_skips_developer_token(tmp_path: Path) -> None:
+    """Pressing Enter at the Developer Token prompt is a valid answer.
+
+    Google stopped issuing developer tokens on 2026-09-09, so the wizard
+    must complete without one and must not write an empty key into the
+    saved credentials.
+    """
+    from mureo.auth_setup import OAuthResult, setup_google_ads
+
+    cred_path = tmp_path / "credentials.json"
+
+    user_inputs = iter(
+        [
+            "",  # Developer Token — skipped
+            "test-client-id.apps.googleusercontent.com",
+            "test-client-secret",
+        ]
+    )
+
+    mock_oauth_result = OAuthResult(
+        refresh_token="1//test-refresh-token",
+        access_token="ya29.test-access-token",
+    )
+
+    with (
+        patch("mureo.auth_setup.input_func", side_effect=user_inputs),
+        patch(
+            "mureo.auth_setup.run_google_oauth",
+            new_callable=AsyncMock,
+            return_value=mock_oauth_result,
+        ),
+        patch(
+            "mureo.google_ads.accounts.list_accessible_accounts",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        result = await setup_google_ads(credentials_path=cred_path)
+
+    assert result.developer_token is None
+    assert result.refresh_token == "1//test-refresh-token"
+
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert "developer_token" not in data["google_ads"]
+    assert data["google_ads"]["client_id"] == (
+        "test-client-id.apps.googleusercontent.com"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_setup_google_ads_flow_keeps_prior_developer_token(
+    tmp_path: Path,
+) -> None:
+    """Re-running the wizard must not drop a legacy token already on disk.
+
+    The operator who skips the (now optional) prompt is not asking for the
+    harmless value they saved earlier to be deleted.
+    """
+    from mureo.auth_setup import OAuthResult, setup_google_ads
+
+    cred_path = tmp_path / "credentials.json"
+    cred_path.write_text(
+        json.dumps(
+            {
+                "google_ads": {
+                    "developer_token": "legacy-token",
+                    "client_id": "old-cid",
+                    "client_secret": "old-csec",
+                    "refresh_token": "old-rtok",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    user_inputs = iter(["", "new-client-id", "new-client-secret"])
+
+    mock_oauth_result = OAuthResult(
+        refresh_token="1//new-refresh-token",
+        access_token="ya29.new-access-token",
+    )
+
+    with (
+        patch("mureo.auth_setup.input_func", side_effect=user_inputs),
+        patch(
+            "mureo.auth_setup.run_google_oauth",
+            new_callable=AsyncMock,
+            return_value=mock_oauth_result,
+        ),
+        patch(
+            "mureo.google_ads.accounts.list_accessible_accounts",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        await setup_google_ads(credentials_path=cred_path)
+
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert data["google_ads"]["developer_token"] == "legacy-token"
+    assert data["google_ads"]["client_id"] == "new-client-id"
+
+
+# ---------------------------------------------------------------------------
+# GA4 credential file derived from the Google authorization (#938)
+# ---------------------------------------------------------------------------
+
+_GA4_CLIENT_ID = "123456789012-abc123.apps.googleusercontent.com"
+_GA4_SCOPES = (
+    "https://www.googleapis.com/auth/adwords",
+    "https://www.googleapis.com/auth/analytics.readonly",
+)
+
+
+def _ga4_google_creds() -> GoogleAdsCredentials:
+    return GoogleAdsCredentials(
+        developer_token=None,
+        client_id=_GA4_CLIENT_ID,
+        client_secret="csec",
+        refresh_token="rtok",
+    )
+
+
+@pytest.mark.unit
+def test_save_credentials_with_the_analytics_scope_writes_the_ga4_section(
+    tmp_path: Path,
+) -> None:
+    from mureo.auth_setup import save_credentials
+
+    cred_path = tmp_path / "store" / "credentials.json"
+    save_credentials(
+        path=cred_path,
+        google=_ga4_google_creds(),
+        google_granted_scopes=_GA4_SCOPES,
+    )
+
+    adc = tmp_path / "store" / ("credentials" + ADC_SUFFIX)
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert data["ga4"] == {
+        "service_account_path": str(adc),
+        "project_id": "123456789012",
+    }
+    adc_data = json.loads(adc.read_text(encoding="utf-8"))
+    assert adc_data["type"] == "authorized_user"
+    assert adc_data["refresh_token"] == "rtok"
+
+
+@pytest.mark.unit
+def test_save_credentials_without_granted_scopes_writes_nothing_for_ga4(
+    tmp_path: Path,
+) -> None:
+    from mureo.auth_setup import save_credentials
+
+    cred_path = tmp_path / "store" / "credentials.json"
+    save_credentials(path=cred_path, google=_ga4_google_creds())
+
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert "ga4" not in data
+    assert not (tmp_path / "store" / ("credentials" + ADC_SUFFIX)).exists()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_setup_google_ads_passes_the_granted_scopes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mureo.auth_setup import OAuthResult, setup_google_ads
+
+    cred_path = tmp_path / "store" / "credentials.json"
+    user_inputs = iter(["", _GA4_CLIENT_ID, "csec"])
+    oauth_result = OAuthResult(
+        refresh_token="1//rtok", access_token="ya29.a", granted_scopes=_GA4_SCOPES
+    )
+
+    with (
+        patch("mureo.auth_setup.input_func", side_effect=user_inputs),
+        patch(
+            "mureo.auth_setup.run_google_oauth",
+            new_callable=AsyncMock,
+            return_value=oauth_result,
+        ),
+        patch(
+            "mureo.google_ads.accounts.list_accessible_accounts",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
+        await setup_google_ads(credentials_path=cred_path)
+
+    data = json.loads(cred_path.read_text(encoding="utf-8"))
+    assert data["ga4"]["project_id"] == "123456789012"
+    assert "mureo providers add ga4-official" in capsys.readouterr().out

@@ -1,7 +1,7 @@
 """Entry-points-based provider discovery registry.
 
 This module is the discovery + lookup layer for the mureo provider
-abstraction (Issue #89, P1-07). It turns Python's
+abstraction (Issue #89). It turns Python's
 :func:`importlib.metadata.entry_points` plus an in-process registration
 API into a single source of truth for "which providers exist, what they
 can do, and where they came from."
@@ -21,7 +21,8 @@ Public surface
 - :data:`PROVIDERS_ENTRY_POINT_GROUP` — the ``"mureo.providers"`` group
   iterated by :meth:`Registry.discover`.
 - :data:`SKILLS_ENTRY_POINT_GROUP` — the ``"mureo.skills"`` group name,
-  reserved for P1-08; this module does NOT iterate it.
+  reserved for :mod:`mureo.core.skills.discovery`; this module does NOT
+  iterate it.
 
 Security posture
 ----------------
@@ -90,9 +91,14 @@ from mureo.core.providers.credentials import (
     AccountCredentialField,
     AccountOAuthConfig,
 )
+from mureo.oauth_authcode import (
+    validate_client_auth_style,
+    validate_endpoint_url,
+    validate_token_headers,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
 PROVIDERS_ENTRY_POINT_GROUP: Final[str] = "mureo.providers"
 SKILLS_ENTRY_POINT_GROUP: Final[str] = "mureo.skills"
@@ -619,10 +625,11 @@ def get_account_oauth_config(provider: object) -> AccountOAuthConfig | None:
     When declared, the value must be an :class:`AccountOAuthConfig`
     (``TypeError`` otherwise) and its three ``*_field`` references must
     name keys of the provider's own ``account_credential_fields``
-    (``ValueError`` otherwise). Both checks fail loudly at this boundary
-    — a mis-typed declaration or a typo'd field name would otherwise
-    surface only as a dead "Authenticate" button or a credential written
-    under a key nothing reads.
+    (``ValueError`` otherwise); ``token_headers``, ``revoke_url`` and
+    ``token_auth_style`` get the checks the token request applies. All
+    checks fail loudly at this boundary — a mis-typed declaration or a
+    typo'd field name would otherwise surface only as a dead "Authenticate"
+    button or a credential written under a key nothing reads.
 
     Args:
         provider: The provider instance to introspect. Uses
@@ -634,9 +641,14 @@ def get_account_oauth_config(provider: object) -> AccountOAuthConfig | None:
 
     Raises:
         TypeError: ``account_oauth`` is present but not an
-            :class:`AccountOAuthConfig`.
+            :class:`AccountOAuthConfig`, ``token_headers`` is not a tuple
+            of ``(name, value)`` ``str`` pairs, or ``revoke_url`` or
+            ``token_auth_style`` is not a str.
         ValueError: A ``*_field`` reference does not name a declared
-            ``account_credential_fields`` key.
+            ``account_credential_fields`` key, a ``token_headers`` entry
+            has an invalid, reserved or repeated name or a non-visible-ASCII
+            value, ``revoke_url`` is not a clean ``https://`` URL, or
+            ``token_auth_style`` is neither ``"basic"`` nor ``"body"``.
     """
     raw_name = getattr(provider, "name", None)
     identity = raw_name if isinstance(raw_name, str) and raw_name else repr(provider)
@@ -664,41 +676,59 @@ def get_account_oauth_config(provider: object) -> AccountOAuthConfig | None:
             f"{identity}.account_oauth.accounts_field={config.accounts_field!r} "
             f"does not name a declared account_credential_fields key"
         )
+    _validate_request_declarations(identity, config)
     return config
 
 
-def get_oauth_account_lister(provider: object) -> Callable[..., object] | None:
-    """Return a provider's ``list_oauth_accounts`` hook, or ``None`` (#336).
+def _validate_request_declarations(identity: str, config: AccountOAuthConfig) -> None:
+    """Check what the token and revocation requests send, in that order.
 
-    A provider whose :class:`AccountOAuthConfig` declares an
-    ``accounts_field`` lists the accounts its obtained OAuth token can
-    reach so the configure UI can render a picker for that field instead
-    of a free-text input. The behaviour lives in the plugin (the OSS layer
-    must stay free of provider-specific Graph/REST calls — "OSS =
-    mechanism, plugin = values"), surfaced as a callable attribute:
-
-        list_oauth_accounts(credentials: Mapping[str, str])
-            -> Sequence[Mapping[str, str]]   # [{"id": ..., "name": ...}, ...]
-
-    The hook receives the provider's **stored credentials section** (so it
-    can read the obtained token under ``target_field``) and returns one
-    mapping per reachable account. It may be a plain function,
-    ``staticmethod``, or ``classmethod``, and may be ``async`` — the
-    configure layer (:func:`mureo.web.plugin_credentials.list_oauth_accounts`)
-    awaits a coroutine result on its own loop. Read defensively via
-    ``getattr`` so a provider that omits it yields ``None`` and the UI
-    keeps the plain input (same convention as ``account_credential_fields``).
-
-    Args:
-        provider: The provider class/instance to introspect. Uses
-            :func:`getattr` only; never instantiates anything.
-
-    Returns:
-        The callable hook, or ``None`` when the attribute is absent or not
-        callable.
+    ``token_headers``, then ``revoke_url``, then ``token_auth_style``: the
+    declarations a request reads as-is, so a malformed one fails here, at
+    the boundary, not mid-request.
     """
-    hook = getattr(provider, "list_oauth_accounts", None)
-    return hook if callable(hook) else None
+    _validate_token_headers(identity, config.token_headers)
+    _validate_revoke_url(identity, config.revoke_url)
+    _validate_token_auth_style(identity, config.token_auth_style)
+
+
+def _validate_token_headers(identity: str, headers: object) -> None:
+    """Fail loudly on a malformed ``AccountOAuthConfig.token_headers``.
+
+    Delegates to :func:`mureo.oauth_authcode.validate_token_headers`, the
+    single check the token exchange also applies, so a malformed
+    declaration fails here, at the boundary, not mid-exchange.
+    """
+    validate_token_headers(headers, where=f"{identity}.account_oauth.token_headers")
+
+
+def _validate_revoke_url(identity: str, revoke_url: object) -> None:
+    """Fail loudly on a malformed ``AccountOAuthConfig.revoke_url`` (#970).
+
+    ``None`` declares no revocation. Otherwise the URL gets the check the
+    token endpoint gets (``https://`` only, no control characters), so a
+    plaintext endpoint is refused before any token is sent to it.
+    """
+    if revoke_url is None:
+        return
+    where = f"{identity}.account_oauth.revoke_url"
+    if not isinstance(revoke_url, str):
+        raise TypeError(
+            f"{where} must be a str or None, got {type(revoke_url).__name__}"
+        )
+    validate_endpoint_url(revoke_url, where=where)
+
+
+def _validate_token_auth_style(identity: str, style: object) -> None:
+    """Fail loudly on an unsupported ``AccountOAuthConfig.token_auth_style``.
+
+    Delegates to :func:`mureo.oauth_authcode.validate_client_auth_style`,
+    the check the token exchange and revocation also apply, so a misspelled
+    style fails here, at the boundary, instead of being sent as another one.
+    """
+    validate_client_auth_style(
+        style, where=f"{identity}.account_oauth.token_auth_style"
+    )
 
 
 __all__ = [
@@ -713,7 +743,6 @@ __all__ = [
     "discover_providers",
     "get_account_credential_fields",
     "get_account_oauth_config",
-    "get_oauth_account_lister",
     "get_provider",
     "list_providers_by_capability",
     "register_provider_class",

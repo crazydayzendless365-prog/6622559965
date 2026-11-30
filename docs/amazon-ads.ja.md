@@ -46,9 +46,9 @@ mureo configure
 
 ブラウザでローカル設定 UI（`127.0.0.1` バインド）が開きます。手順:
 
-1. **ダッシュボード**を開き、**プラグイン認証情報**セクションまで
+1. **ダッシュボード**を開き、**接続先の認証情報**セクションまで
    スクロールします。
-2. **Amazon Ads** のカードを見つけます。
+2. **Amazon 広告**（Amazon Ads）のタブを選びます。
 3. **クライアント ID** と**クライアントシークレット**を入力します。
 4. 必要に応じて**リージョン**（`na` / `eu` / `fe`、既定 `na`）と
    **アカウントモード**（`dynamic` / `fixed`、既定 `dynamic`）を
@@ -124,6 +124,12 @@ Amazon ステップでも認証情報を保存した直後に表示されます�
 `AMAZON_ADS_ACCESS_TOKEN` **または**
 `AMAZON_ADS_REFRESH_TOKEN` と `AMAZON_ADS_CLIENT_SECRET` の**両方**。
 これに満たない場合、mureo は Amazon を「未設定」として扱います。
+
+複数アカウント対応のバックエンド（`multi_account_auth` を宣言する
+認証情報の保存先）では、これらの変数を読み込みません。変数が指すのは
+1 つのアカウントですが、そのバックエンドが扱うすべてのアカウントが
+1 つのプロセス環境を共有するためです。自分の `amazon_ads` セクションが
+無いアカウントは、別のアカウントの認証情報を使わずに未設定になります。
 
 ## 4. フォールバック: `~/.mureo/credentials.json` を手で編集
 
@@ -218,7 +224,13 @@ API error: ***: Multi marketplace query requests only support query by primary r
   （`API error: Amazon returned no error message; raw body: ...`）。
   `{"code":"***"}` だけを渡して判断材料ゼロにはしません。極端に長い
   本文は `…<truncated>` を付けて切り詰め、エージェントの文脈を
-  埋め尽くさないようにしています。
+  埋め尽くさないようにしています。16000 文字を超える本文は、伏字処理を
+  かける**前**に切ります（伏字処理の所要時間は入力長に比例し、ここは
+  ディスパッチ経路だからです）。切られた本文は多くの場合 JSON として
+  解析できなくなるため、その断片を Amazon 自身の文言のように渡すのでは
+  なく `API error: Amazon returned an oversized error body; scrubbed
+  prefix: …` として返します。これまで `<code>: <message>` の形に
+  整形できていた本文は、これまでどおり整形されます。
 - **判定には MCP プロトコルの `isError` フラグを使います**（応答本文の
   形からの推測ではありません）。Amazon のホスト型エンドポイントは失敗時
   に `isError` を立てます。実アカウントで実測して確認済み（2026-08-05）:
@@ -350,7 +362,9 @@ Amazon の ad は状態が 1 つだけ（`state` は「設定された状態」�
 - `~/.mureo/credentials.json` に書き込めない場合（多くは JSON が
   壊れているケース。他プロバイダの認証情報を失わないよう mureo は
   壊れたファイルを上書きしません）、黙って再試行せずその理由を
-  付けて失敗します。
+  付けて失敗します。その理由文は伏字処理のうえ 512 文字で切ってから
+  表示します（configure ウィザードが同じ失敗に使っているのと同じ
+  上限です）。
 - `mureo amazon refresh-manifest` も同じ方法でトークンを発行します。
   `access_token` が未保存で `refresh_token` ＋ `client_secret` がある
   場合、LwA 交換を 1 回だけ実行してトークンを保存してからマニフェスト
@@ -363,7 +377,7 @@ Amazon の ad は状態が 1 つだけ（`state` は「設定された状態」�
 
 `refresh_token` ＋ `client_secret` が無い場合は、失効時に
 `access_token` を手動で更新してください（設定 UI の Amazon Ads
-カード、`AMAZON_ADS_ACCESS_TOKEN`、または
+タブ、`AMAZON_ADS_ACCESS_TOKEN`、または
 `~/.mureo/credentials.json` のいずれか）。
 
 ## refresh トークンも失効します（365 日）
@@ -378,7 +392,7 @@ Amazon の LwA refresh トークンは長寿命ですが**永続ではありま�
 Amazon は発行時刻をクライアントに伝えないので、mureo が自分で記録
 します。認可ウィザードが交換の時点で
 `amazon_ads.refresh_token_obtained_at`（ISO 8601・UTC）を書き込み、
-そのトークンが **335 日**を超えるとダッシュボードの Amazon カードに
+そのトークンが **335 日**を超えるとダッシュボードの **Amazon 広告**（Amazon Ads）タブに
 **再認可の案内**が表示されます（Amazon が失効させる 30 日前の余裕）。
 
 この記録が無い場合（ウィザード導入前の設定や、手で貼り付けた
@@ -392,7 +406,7 @@ refresh トークン）、mureo は**何も表示しません**。発行時刻�
 
 再認可の手順（失効前でも後でも）:
 
-1. `mureo configure` の Amazon Ads カードを開き、**Amazon で認可する**
+1. `mureo configure` の接続先の認証情報にある **Amazon 広告**（Amazon Ads）タブを開き、**Amazon で認可する**
    のフロー（上の手順 2）をもう一度実行します。新しいトークンと新しい
    `refresh_token_obtained_at` で置き換わります。
 2. UI を使わない場合は、**新しい** `refresh_token` を取得し
@@ -473,4 +487,4 @@ Amazon のツールは mureo MCP サーバが動いている間だけ利用で�
   プラットフォーム固有分析は Amazon には存在しません（#120 で追跡）。
   Amazon の read 結果は参考情報として扱ってください。
 - **機密性のクラス**は、既に `~/.mureo/credentials.json` にある
-  Google developer token / Meta access token と同一です。
+  Google の OAuth refresh token / Meta access token と同一です。

@@ -45,6 +45,7 @@ def _make_class(
     display_name_i18n: dict[str, str] | None = None,
     oauth: Any = None,
     lister: Any = None,
+    serves_platform: str | None = None,
 ) -> type:
     """Build a minimal provider class with the requested credential fields.
 
@@ -72,6 +73,8 @@ def _make_class(
         # is callable off the class without instantiation (registry only
         # ever holds the class).
         _Fake.list_oauth_accounts = staticmethod(lister)  # type: ignore[attr-defined]
+    if serves_platform is not None:
+        _Fake.serves_platform = serves_platform  # type: ignore[attr-defined]
     return _Fake
 
 
@@ -96,6 +99,7 @@ def _entry(
     display_name_i18n: dict[str, str] | None = None,
     oauth: Any = None,
     lister: Any = None,
+    serves_platform: str | None = None,
 ) -> ProviderEntry:
     cls = _make_class(
         name,
@@ -104,6 +108,7 @@ def _entry(
         display_name_i18n=display_name_i18n,
         oauth=oauth,
         lister=lister,
+        serves_platform=serves_platform,
     )
     return ProviderEntry(
         name=name,
@@ -1174,7 +1179,7 @@ def test_oauth_block_surfaces_accounts_field_and_lister(
         monkeypatch,
         [
             _entry(
-                "meta_ads_logly",
+                "meta_ads_acme",
                 fields=_broker_fields(),
                 oauth=_broker_oauth(),
                 lister=lambda creds: [{"id": "act_1", "name": "Brand"}],
@@ -1228,7 +1233,7 @@ def test_list_oauth_accounts_returns_normalised_rows(
         assert creds["access_token"] == "TKN"
         return [
             {"id": "act_1", "name": "Brand A"},
-            {"id": "act_2"},  # name falls back to id
+            {"id": "act_2"},  # no name → None, NOT a copy of the id
             {"name": "no id — dropped"},  # no id → dropped
             "garbage",  # non-mapping → dropped
         ]
@@ -1246,7 +1251,80 @@ def test_list_oauth_accounts_returns_normalised_rows(
     accounts = list_oauth_accounts("broker", secret_store=store)
     assert accounts == [
         {"id": "act_1", "name": "Brand A"},
-        {"id": "act_2", "name": "act_2"},
+        {"id": "act_2", "name": None},
+    ]
+
+
+@pytest.mark.unit
+def test_list_oauth_accounts_passes_extra_keys_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Whatever else the plugin returned reaches the picker unchanged (#746).
+
+    Normalising every row down to ``{"id", "name"}`` threw away the only
+    fields that tell two identically named accounts apart — the currency,
+    the owning business — and left the plugin no way to surface them.
+    """
+    from mureo.web.plugin_credentials import list_oauth_accounts
+
+    def _lister(creds: dict[str, str]) -> list[dict[str, object]]:
+        return [
+            {
+                "id": "act_3",
+                "name": "C",
+                "currency": "JPY",
+                "business": {"id": "b1", "name": "BM"},
+            }
+        ]
+
+    _register(
+        monkeypatch,
+        [
+            _entry(
+                "broker", fields=_broker_fields(), oauth=_broker_oauth(), lister=_lister
+            )
+        ],
+    )
+    store = _store(tmp_path)
+    store.save("broker", {"access_token": "TKN"})
+    assert list_oauth_accounts("broker", secret_store=store) == [
+        {
+            "id": "act_3",
+            "name": "C",
+            "currency": "JPY",
+            "business": {"id": "b1", "name": "BM"},
+        }
+    ]
+
+
+@pytest.mark.unit
+def test_list_oauth_accounts_drops_unserialisable_extra_value(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A value ``json.dumps`` chokes on is dropped, the row is kept.
+
+    The picker endpoint serialises the whole row with ``send_json``; one
+    unserialisable extra from a plugin would otherwise turn a working
+    account list into a 500, which is the failure mode the #336 handler
+    exists to avoid.
+    """
+    from mureo.web.plugin_credentials import list_oauth_accounts
+
+    def _lister(creds: dict[str, str]) -> list[dict[str, object]]:
+        return [{"id": "act_4", "name": "D", "handle": object(), "currency": "USD"}]
+
+    _register(
+        monkeypatch,
+        [
+            _entry(
+                "broker", fields=_broker_fields(), oauth=_broker_oauth(), lister=_lister
+            )
+        ],
+    )
+    store = _store(tmp_path)
+    store.save("broker", {"access_token": "TKN"})
+    assert list_oauth_accounts("broker", secret_store=store) == [
+        {"id": "act_4", "name": "D", "currency": "USD"}
     ]
 
 
@@ -1388,7 +1466,7 @@ def test_multi_account_picker_scope_excludes_accounts_field(
     _register(
         monkeypatch,
         [
-            _entry("meta_ads_logly", fields=_broker_fields(), oauth=_broker_oauth()),
+            _entry("meta_ads_acme", fields=_broker_fields(), oauth=_broker_oauth()),
             _entry("yahoo_ads", fields=_yahoo_fields(), oauth=_yahoo_oauth()),
             _entry(
                 "manual", fields=(AccountCredentialField(key="k", display_name="K"),)
@@ -1397,9 +1475,9 @@ def test_multi_account_picker_scope_excludes_accounts_field(
     )
     scope = multi_account_picker_scope()
     # Picker provider: allow-list keeps everything EXCEPT account_id.
-    assert "meta_ads_logly" in scope
-    assert "account_id" not in scope["meta_ads_logly"]
-    assert "client_id" in scope["meta_ads_logly"]
+    assert "meta_ads_acme" in scope
+    assert "account_id" not in scope["meta_ads_acme"]
+    assert "client_id" in scope["meta_ads_acme"]
     # Non-picker providers are absent (all their fields kept).
     assert "yahoo_ads" not in scope
     assert "manual" not in scope
@@ -1460,3 +1538,225 @@ def test_list_oauth_accounts_async_hook_from_running_loop(
         return list_oauth_accounts("broker", secret_store=store)
 
     assert asyncio.run(_drive()) == [{"id": "act_loop", "name": "Loop"}]
+
+
+# ---------------------------------------------------------------------------
+# serves_platform, plugin_is_configured, plugin_platform_status
+# ---------------------------------------------------------------------------
+
+
+def _served_fields() -> tuple[AccountCredentialField, ...]:
+    return (
+        AccountCredentialField(
+            key="customer_id", display_name="Customer", required=True
+        ),
+        AccountCredentialField(
+            key="refresh_token", display_name="Token", required=True, secret=True
+        ),
+        AccountCredentialField(key="label", display_name="Label"),
+    )
+
+
+def _annotated(
+    tmp_path: Path, stored: dict[str, dict[str, str]], **kwargs: Any
+) -> list[dict[str, Any]]:
+    """Descriptors as the handler serves them: listed, then annotated."""
+    from mureo.web.plugin_credentials import (
+        annotate_field_state,
+        list_plugin_credential_fields,
+    )
+
+    store = _store(tmp_path)
+    for provider, values in stored.items():
+        store.save(provider, values)
+    plugins = list_plugin_credential_fields(**kwargs)
+    annotate_field_state(plugins, tmp_path / "credentials.json")
+    return plugins
+
+
+@pytest.mark.unit
+def test_descriptor_carries_serves_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mureo.web.plugin_credentials import list_plugin_credential_fields
+
+    _register(
+        monkeypatch,
+        [
+            _entry("a_vendor", fields=_served_fields(), serves_platform="google_ads"),
+            _entry("b_plain", fields=_served_fields()),
+        ],
+    )
+    by_name = {p["provider_name"]: p for p in list_plugin_credential_fields()}
+    assert by_name["a_vendor"]["serves_platform"] == "google_ads"
+    assert "serves_platform" in by_name["b_plain"]
+    assert by_name["b_plain"]["serves_platform"] is None
+
+
+@pytest.mark.unit
+def test_annotate_field_state_sets_field_and_provider_configured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _register(monkeypatch, [_entry("a_vendor", fields=_served_fields())])
+    [plugin] = _annotated(
+        tmp_path, {"a_vendor": {"customer_id": "123", "refresh_token": "rt"}}
+    )
+    by_key = {f["key"]: f for f in plugin["fields"]}
+    assert by_key["customer_id"]["configured"] is True
+    assert by_key["customer_id"]["value"] == "123"
+    assert by_key["refresh_token"]["configured"] is True
+    assert "value" not in by_key["refresh_token"]
+    assert by_key["label"]["configured"] is False
+    assert plugin["configured"] is True
+
+
+@pytest.mark.unit
+def test_plugin_is_configured_false_when_one_required_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_is_configured
+
+    _register(monkeypatch, [_entry("a_vendor", fields=_served_fields())])
+    [plugin] = _annotated(tmp_path, {"a_vendor": {"customer_id": "123"}})
+    assert plugin_is_configured(plugin) is False
+    assert plugin["configured"] is False
+
+
+@pytest.mark.unit
+def test_plugin_is_configured_false_without_required_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_is_configured
+
+    optional = (AccountCredentialField(key="label", display_name="Label"),)
+    _register(monkeypatch, [_entry("a_vendor", fields=optional)])
+    [plugin] = _annotated(tmp_path, {"a_vendor": {"label": "x"}})
+    assert plugin_is_configured(plugin) is False
+
+
+@pytest.mark.unit
+def test_plugin_is_configured_ignores_scoped_out_required_field(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_is_configured
+
+    _register(monkeypatch, [_entry("a_vendor", fields=_served_fields())])
+    [plugin] = _annotated(
+        tmp_path,
+        {"a_vendor": {"refresh_token": "rt"}},
+        field_scope={"a_vendor": {"refresh_token", "label"}},
+    )
+    assert [f["key"] for f in plugin["fields"]] == ["refresh_token", "label"]
+    assert plugin_is_configured(plugin) is True
+
+
+@pytest.mark.unit
+def test_platform_status_empty_when_nobody_declares(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_platform_status
+
+    _register(monkeypatch, [_entry("a_vendor", fields=_served_fields())])
+    assert plugin_platform_status(_annotated(tmp_path, {})) == {}
+
+
+@pytest.mark.unit
+def test_platform_status_configured_wins_over_unconfigured(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_platform_status
+
+    _register(
+        monkeypatch,
+        [
+            _entry("a_vendor", fields=_served_fields(), serves_platform="google_ads"),
+            _entry("b_vendor", fields=_served_fields(), serves_platform="google_ads"),
+        ],
+    )
+    plugins = _annotated(
+        tmp_path, {"b_vendor": {"customer_id": "1", "refresh_token": "rt"}}
+    )
+    status = plugin_platform_status(plugins)
+    assert status == {
+        "google_ads": {
+            "provider_name": "b_vendor",
+            "display_name": "b_vendor",
+            "configured": True,
+        }
+    }
+
+
+@pytest.mark.unit
+def test_platform_status_first_by_name_when_tied(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_platform_status
+
+    _register(
+        monkeypatch,
+        [
+            _entry("b_vendor", fields=_served_fields(), serves_platform="meta_ads"),
+            _entry("a_vendor", fields=_served_fields(), serves_platform="meta_ads"),
+        ],
+    )
+    status = plugin_platform_status(_annotated(tmp_path, {}))
+    assert status["meta_ads"]["provider_name"] == "a_vendor"
+    assert status["meta_ads"]["configured"] is False
+
+
+@pytest.mark.unit
+def test_platform_status_uses_locale_resolved_display_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_platform_status
+
+    _register(
+        monkeypatch,
+        [
+            _entry(
+                "a_vendor",
+                fields=_served_fields(),
+                display_name="Search Console (Vendor)",
+                display_name_i18n={"ja": "サーチコンソール（ベンダー）"},
+                serves_platform="search_console",
+            )
+        ],
+    )
+    status = plugin_platform_status(_annotated(tmp_path, {}, locale="ja"))
+    assert status["search_console"]["display_name"] == "サーチコンソール（ベンダー）"
+
+
+# ---------------------------------------------------------------------------
+# plugin_provider_names
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_provider_names_are_every_descriptor_sorted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from mureo.web.plugin_credentials import plugin_provider_names
+
+    _register(
+        monkeypatch,
+        [
+            _entry("b_vendor", fields=_served_fields(), serves_platform="meta_ads"),
+            _entry("a_plain", fields=_served_fields()),
+        ],
+    )
+    assert plugin_provider_names(_annotated(tmp_path, {})) == ["a_plain", "b_vendor"]
+
+
+@pytest.mark.unit
+def test_provider_names_sort_an_unsorted_input() -> None:
+    from mureo.web.plugin_credentials import plugin_provider_names
+
+    plugins = [{"provider_name": "z_ads"}, {"provider_name": "acme_ads_context"}]
+    assert plugin_provider_names(plugins) == ["acme_ads_context", "z_ads"]
+
+
+@pytest.mark.unit
+def test_provider_names_empty_without_descriptors() -> None:
+    from mureo.web.plugin_credentials import plugin_provider_names
+
+    assert plugin_provider_names([]) == []

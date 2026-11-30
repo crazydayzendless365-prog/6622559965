@@ -2,10 +2,9 @@
 
 Pins the ``host: str = "claude-code"`` + ``home: Path | None = None``
 parameters added to ``mureo.web.setup_actions.install_provider`` /
-``remove_provider`` per planner HANDOFF
-``feat-web-config-ui-phase1-provider-host.md`` (Q1-Q5).
+``remove_provider``.
 
-Behaviour matrix asserted (RED until the params + Desktop branch exist):
+Behaviour matrix asserted:
 
 - ``host="claude-code"`` (default, or explicit) → byte-for-byte the
   CURRENT behaviour: ``run_install`` then
@@ -51,6 +50,7 @@ import pytest
 
 from mureo.providers.catalog import get_provider
 from mureo.providers.installer import InstallResult
+from mureo.web.action_result import ActionResult
 from mureo.web.setup_actions import install_provider, remove_provider
 
 _META = "meta-ads-official"  # hosted_http
@@ -65,7 +65,7 @@ def _isolate_credentials_default(
     """Point the credentials.json DEFAULT path at an isolated tmp file.
 
     ``install_provider`` defaults ``credentials_path=None``, which makes
-    ``_credential_env_for`` resolve the real ``~/.mureo/credentials.json``.
+    ``credential_env_for`` resolve the real ``~/.mureo/credentials.json``.
     Without this fixture, any test exercising the real config-write path
     for a pipx provider would pick up the developer's actual Google Ads
     credentials and leak them into assertions/output. Explicit
@@ -73,7 +73,7 @@ def _isolate_credentials_default(
     """
     iso = tmp_path / "_iso_credentials.json"
     monkeypatch.setattr(
-        "mureo.web.env_var_writer._resolve_credentials_path",
+        "mureo.providers.credential_env._resolve_credentials_path",
         lambda p: p if p is not None else iso,
     )
 
@@ -92,23 +92,50 @@ def _ok_install() -> InstallResult:
     return InstallResult(returncode=0, stdout="", stderr="", argv=[])
 
 
+def _missing_install() -> InstallResult:
+    """The result ``run_install`` reports when ``pipx`` is found nowhere."""
+    return InstallResult(
+        returncode=127,
+        stdout="",
+        stderr="pipx not found on PATH (/usr/bin:/bin)",
+        argv=["pipx", "install", "google-ads-mcp"],
+        missing_executable="pipx",
+    )
+
+
 def _google_creds(tmp_path: Path) -> Path:
     """Write a synthetic credentials.json with FULLY-credentialed Google Ads
-    ADC config (#102 plan B) and return its path, so ``_credential_env_for``
+    ADC config (#102) and return its path, so ``credential_env_for``
     resolves all of the provider's ``required_env`` and the native
     auto-disable gate fires.
 
     The upstream ``google-ads-mcp`` authenticates via ADC, so 'credentialed'
-    means the developer token + a service-account path
-    (``GOOGLE_APPLICATION_CREDENTIALS``), NOT the Client-Library trio."""
+    means a service-account path (``GOOGLE_APPLICATION_CREDENTIALS``), NOT
+    the Client-Library trio; the legacy developer token is optional. The
+    path must resolve to a readable file — since #761 a dangling path is
+    deliberately NOT credentialed — so a real one is written here."""
     creds = tmp_path / ".mureo" / "credentials.json"
     creds.parent.mkdir(parents=True, exist_ok=True)
     creds.write_text(
-        '{"google_ads": {"developer_token": "DT",'
-        ' "service_account_path": "/p/ads-sa.json"}}',
+        json.dumps(
+            {
+                "google_ads": {
+                    "developer_token": "DT",
+                    "service_account_path": str(_sa_file(tmp_path)),
+                }
+            }
+        ),
         "utf-8",
     )
     return creds
+
+
+def _sa_file(tmp_path: Path) -> Path:
+    """Create (once) and return a readable service-account JSON file."""
+    sa_path = tmp_path / "ads-sa.json"
+    if not sa_path.exists():
+        sa_path.write_text('{"type": "service_account"}', "utf-8")
+    return sa_path
 
 
 def _unfreeze(value: Any) -> Any:
@@ -235,9 +262,58 @@ class TestInstallProviderCodeHostUnchanged:
         ):
             result = setup_actions.install_provider(_GOOGLE)
 
-        assert result.status == "error"
-        assert result.detail == "install_returncode_2"
+        assert result == ActionResult.failed("install_failed", "install_returncode_2")
         mock_disable.assert_not_called()
+
+    def test_install_provider_reports_installer_missing(self) -> None:
+        """A package manager found nowhere is named, not ``internal_error``."""
+        with (
+            patch(
+                "mureo.providers.installer.run_install",
+                return_value=_missing_install(),
+            ),
+            patch(
+                "mureo.providers.mureo_env.add_provider_and_disable_in_mureo"
+            ) as mock_disable,
+        ):
+            result = install_provider(_GOOGLE)
+
+        assert result == ActionResult.failed("installer_missing", "pipx")
+        mock_disable.assert_not_called()
+
+    def test_spawned_exit_127_is_an_install_failure(self) -> None:
+        """Only a lookup that found nothing is ``installer_missing``; a
+        package manager that ran and exited 127 is an ordinary failure."""
+        exited = InstallResult(
+            returncode=127, stdout="", stderr="x", argv=["pipx", "install", "x"]
+        )
+        with patch("mureo.providers.installer.run_install", return_value=exited):
+            result = install_provider(_GOOGLE)
+
+        assert result == ActionResult.failed("install_failed", "install_returncode_127")
+
+    def test_desktop_host_reports_installer_missing(self, tmp_path: Path) -> None:
+        with (
+            patch.object(platform, "system", return_value="Darwin"),
+            patch(
+                "mureo.providers.installer.run_install",
+                return_value=_missing_install(),
+            ),
+        ):
+            result = install_provider(_GOOGLE, host="claude-desktop", home=tmp_path)
+
+        assert result == ActionResult.failed("installer_missing", "pipx")
+        assert not _desktop_cfg(tmp_path).exists()
+
+    def test_codex_host_reports_installer_missing(self, tmp_path: Path) -> None:
+        with patch(
+            "mureo.providers.installer.run_install",
+            return_value=_missing_install(),
+        ):
+            result = install_provider(_GOOGLE, host="codex", home=tmp_path)
+
+        assert result == ActionResult.failed("installer_missing", "pipx")
+        assert not (tmp_path / ".codex" / "config.toml").exists()
 
     def test_unknown_provider_code_host_no_fs_write(self, tmp_path: Path) -> None:
         from mureo.web import setup_actions
@@ -246,7 +322,7 @@ class TestInstallProviderCodeHostUnchanged:
         result = setup_actions.install_provider("not-a-provider")
 
         assert result.status == "error"
-        assert result.detail == "unknown_provider"
+        assert (result.code, result.http_status) == ("unknown_provider", 400)
         assert not cfg.exists()
 
 
@@ -272,13 +348,22 @@ class TestInstallProviderInjectsCredentialEnv:
         ignores) is NEVER injected, even when present in credentials.json."""
         from mureo.web import setup_actions
 
+        sa_path = _sa_file(tmp_path)
         creds = tmp_path / ".mureo" / "credentials.json"
         creds.parent.mkdir(parents=True, exist_ok=True)
         creds.write_text(
-            '{"google_ads": {"developer_token": "DT",'
-            ' "service_account_path": "/p/ads-sa.json",'
-            ' "login_customer_id": "123",'
-            ' "client_id": "CID", "client_secret": "CS", "refresh_token": "RT"}}',
+            json.dumps(
+                {
+                    "google_ads": {
+                        "developer_token": "DT",
+                        "service_account_path": str(sa_path),
+                        "login_customer_id": "123",
+                        "client_id": "CID",
+                        "client_secret": "CS",
+                        "refresh_token": "RT",
+                    }
+                }
+            ),
             "utf-8",
         )
 
@@ -297,7 +382,7 @@ class TestInstallProviderInjectsCredentialEnv:
         _, kwargs = mock_disable.call_args
         assert kwargs["extra_env"] == {
             "GOOGLE_ADS_DEVELOPER_TOKEN": "DT",
-            "GOOGLE_APPLICATION_CREDENTIALS": "/p/ads-sa.json",
+            "GOOGLE_APPLICATION_CREDENTIALS": str(sa_path),
             "GOOGLE_ADS_LOGIN_CUSTOMER_ID": "123",
         }
 
@@ -347,16 +432,25 @@ class TestInstallProviderInjectsCredentialEnv:
 
     def test_code_host_injects_ga4_env_from_credentials(self, tmp_path: Path) -> None:
         """ga4-official is registered WITH GOOGLE_APPLICATION_CREDENTIALS
-        / GOOGLE_PROJECT_ID resolved from credentials.json. This is the
+        / GOOGLE_PROJECT_ID resolved from credentials.json, plus the
+        optional third name GOOGLE_CLOUD_PROJECT (the name the upstream
+        README documents) from the same project id (#937). This is the
         end-to-end contract the wizard's GA4 input step now feeds (it
         previously collected the values and discarded them)."""
         from mureo.web import setup_actions
 
+        sa_path = _sa_file(tmp_path)
         creds = tmp_path / ".mureo" / "credentials.json"
         creds.parent.mkdir(parents=True, exist_ok=True)
         creds.write_text(
-            '{"ga4": {"service_account_path": "/p/sa.json",'
-            ' "project_id": "proj-1"}}',
+            json.dumps(
+                {
+                    "ga4": {
+                        "service_account_path": str(sa_path),
+                        "project_id": "proj-1",
+                    }
+                }
+            ),
             "utf-8",
         )
 
@@ -376,8 +470,9 @@ class TestInstallProviderInjectsCredentialEnv:
         assert result.status == "ok"
         _, kwargs = mock_disable.call_args
         assert kwargs["extra_env"] == {
-            "GOOGLE_APPLICATION_CREDENTIALS": "/p/sa.json",
+            "GOOGLE_APPLICATION_CREDENTIALS": str(sa_path),
             "GOOGLE_PROJECT_ID": "proj-1",
+            "GOOGLE_CLOUD_PROJECT": "proj-1",
         }
 
     def test_code_host_hosted_meta_not_registered_manual_required(
@@ -456,43 +551,43 @@ class TestInstallProviderInjectsCredentialEnv:
 
 
 # ---------------------------------------------------------------------------
-# _is_credentialed — the native-disable gate (#102 plan B)
+# is_credentialed — the native-disable gate (#102)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 class TestIsCredentialedGate:
-    def test_all_required_present_is_credentialed(self) -> None:
-        from mureo.web.setup_actions import _is_credentialed
+    def test_all_required_present_is_credentialed(self, tmp_path: Path) -> None:
+        from mureo.providers.credential_env import is_credentialed
 
         spec = get_provider(_GOOGLE)  # required: DEV_TOKEN + GAC
-        assert _is_credentialed(
+        assert is_credentialed(
             spec,
             {
                 "GOOGLE_ADS_DEVELOPER_TOKEN": "DT",
-                "GOOGLE_APPLICATION_CREDENTIALS": "/p/sa.json",
+                "GOOGLE_APPLICATION_CREDENTIALS": str(_sa_file(tmp_path)),
             },
         )
 
     def test_missing_one_required_is_not_credentialed(self) -> None:
         """The client-library-only case: dev token present but the ADC
         service-account path missing → NOT credentialed (the core fix)."""
-        from mureo.web.setup_actions import _is_credentialed
+        from mureo.providers.credential_env import is_credentialed
 
         spec = get_provider(_GOOGLE)
-        assert not _is_credentialed(spec, {"GOOGLE_ADS_DEVELOPER_TOKEN": "DT"})
+        assert not is_credentialed(spec, {"GOOGLE_ADS_DEVELOPER_TOKEN": "DT"})
 
-    def test_optional_env_is_not_required(self) -> None:
+    def test_optional_env_is_not_required(self, tmp_path: Path) -> None:
         """A missing OPTIONAL name does not block credentialing."""
-        from mureo.web.setup_actions import _is_credentialed
+        from mureo.providers.credential_env import is_credentialed
 
         spec = get_provider(_GOOGLE)
         # No GOOGLE_ADS_LOGIN_CUSTOMER_ID (optional) → still credentialed.
-        assert _is_credentialed(
+        assert is_credentialed(
             spec,
             {
                 "GOOGLE_ADS_DEVELOPER_TOKEN": "DT",
-                "GOOGLE_APPLICATION_CREDENTIALS": "/p/sa.json",
+                "GOOGLE_APPLICATION_CREDENTIALS": str(_sa_file(tmp_path)),
             },
         )
 
@@ -501,11 +596,11 @@ class TestIsCredentialedGate:
         NO declared required env must NOT be treated as credentialed — it
         could never authenticate from env alone, so native must stay on.
         Guards against ``all(())`` being vacuously True."""
-        from mureo.web.setup_actions import _is_credentialed
+        from mureo.providers.credential_env import is_credentialed
 
         spec = replace(get_provider(_GOOGLE), required_env=(), optional_env=())
-        assert not _is_credentialed(spec, {})
-        assert not _is_credentialed(spec, {"ANYTHING": "X"})
+        assert not is_credentialed(spec, {})
+        assert not is_credentialed(spec, {"ANYTHING": "X"})
 
 
 # ---------------------------------------------------------------------------
@@ -647,8 +742,7 @@ class TestInstallProviderDesktopHost:
                 _GOOGLE, host="claude-desktop", home=tmp_path
             )
 
-        assert result.status == "error"
-        assert result.detail == "install_returncode_3"
+        assert result == ActionResult.failed("install_failed", "install_returncode_3")
         assert not cfg.exists()
 
     def test_pipx_idempotent_re_add_no_rewrite(self, tmp_path: Path) -> None:
@@ -714,7 +808,7 @@ class TestInstallProviderDesktopHost:
             )
 
         assert result.status == "error"
-        assert result.detail == "unknown_provider"
+        assert (result.code, result.http_status) == ("unknown_provider", 400)
         assert not cfg.exists()
 
     def test_credentials_json_never_touched(self, tmp_path: Path) -> None:
@@ -851,7 +945,7 @@ class TestRemoveProviderDesktopHost:
             )
 
         assert result.status == "error"
-        assert result.detail == "unknown_provider"
+        assert (result.code, result.http_status) == ("unknown_provider", 400)
 
 
 @pytest.mark.unit
@@ -1264,14 +1358,14 @@ class TestConfirmHostedProvider:
 
         r = setup_actions.confirm_hosted_provider("nope")
         assert r.status == "error"
-        assert r.detail == "unknown_provider"
+        assert (r.code, r.http_status) == ("unknown_provider", 400)
 
     def test_non_hosted_rejected(self, tmp_path: Path) -> None:
         from mureo.web import setup_actions
 
         r = setup_actions.confirm_hosted_provider(_GOOGLE)
         assert r.status == "error"
-        assert r.detail == "not_hosted"
+        assert (r.code, r.http_status) == ("not_hosted", 400)
 
     def _conn(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
         """Patch the tri-state connectivity probe (the new API)."""
@@ -1357,7 +1451,7 @@ class TestConfirmHostedProvider:
         self._conn(monkeypatch, "connected")
         r = setup_actions.confirm_hosted_provider(_META)
         assert r.status == "error"
-        assert r.detail == "no_mureo_block"
+        assert (r.code, r.http_status) == ("no_mureo_block", 400)
 
     def test_desktop_host_without_affirm_is_manual(self, tmp_path: Path) -> None:
         from mureo.web import setup_actions

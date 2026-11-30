@@ -19,9 +19,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from mureo.auth_setup import _META_OAUTH_SCOPES
+from mureo.meta_ads.accounts import META_OAUTH_SCOPES
 
-_REQUIRED = [s.strip() for s in _META_OAUTH_SCOPES.split(",") if s.strip()]
+_REQUIRED = [s.strip() for s in META_OAUTH_SCOPES.split(",") if s.strip()]
 
 
 def _resp(status: int, payload: dict[str, Any]) -> MagicMock:
@@ -153,9 +153,30 @@ async def test_invalid_token_raises_with_meta_message() -> None:
         await validate_meta_access_token("bad-tok")
 
     text = str(exc.value)
-    assert "Invalid OAuth access token." in text
-    assert "463" in text
-    assert "AbCdEf123" in text
+    assert text == (
+        "Meta token validation failed: Invalid OAuth access token. | "
+        "subcode=463 | fbtrace_id=AbCdEf123"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_non_envelope_body_is_never_echoed() -> None:
+    """A body with no usable ``error`` field yields the fixed sentence, not
+    ``response.text`` (#605, #866)."""
+    from mureo.meta_ads._graph_error import GRAPH_ERROR_NO_DETAIL
+    from mureo.meta_ads.accounts import validate_meta_access_token
+
+    def _dispatch(url: str) -> MagicMock:
+        if "/me/permissions" in url:
+            return _resp(400, {"not": "an error envelope"})
+        raise AssertionError("adaccounts must not be reached on invalid token")
+
+    with _patched_client(_dispatch), pytest.raises(RuntimeError) as exc:
+        await validate_meta_access_token("bad-tok")
+
+    assert "error-body" not in str(exc.value)
+    assert str(exc.value) == (f"Meta token validation failed: {GRAPH_ERROR_NO_DETAIL}")
 
 
 @pytest.mark.unit
@@ -232,3 +253,88 @@ async def test_account_listing_failure_is_distinct_error() -> None:
         await validate_meta_access_token("good-tok")
 
     assert not isinstance(exc.value, MetaTokenInvalidError)
+
+
+_RAW_HTML_BODY = "<html><body>RAW-UPSTREAM-PAGE</body></html>"
+
+
+def _non_json_resp(status: int) -> MagicMock:
+    """A response whose body is not JSON (an HTML page, a proxy banner)."""
+    resp = _resp(status, {})
+    resp.json.side_effect = ValueError("Expecting value: line 1 column 1")
+    resp.text = _RAW_HTML_BODY
+    return resp
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_non_json_200_permissions_body_is_a_failed_validation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 200 whose body is not JSON is a failed probe, not "no permissions
+    granted" (#907): the fixed sentence, never the raw body."""
+    from mureo.meta_ads._graph_error import GRAPH_ERROR_NO_DETAIL
+    from mureo.meta_ads.accounts import (
+        MetaTokenInvalidError,
+        validate_meta_access_token,
+    )
+
+    def _dispatch(url: str) -> MagicMock:
+        if "/me/permissions" in url:
+            return _non_json_resp(200)
+        raise AssertionError("adaccounts must not be reached on a failed probe")
+
+    with (
+        caplog.at_level("DEBUG"),
+        _patched_client(_dispatch),
+        pytest.raises(MetaTokenInvalidError) as exc,
+    ):
+        await validate_meta_access_token("tok")
+
+    assert str(exc.value) == f"Meta token validation failed: {GRAPH_ERROR_NO_DETAIL}"
+    assert "RAW-UPSTREAM-PAGE" not in str(exc.value)
+    assert all("RAW-UPSTREAM-PAGE" not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_non_object_200_permissions_body_is_a_failed_validation() -> None:
+    """JSON that is not an object cannot carry ``data`` either (#907)."""
+    from mureo.meta_ads._graph_error import GRAPH_ERROR_NO_DETAIL
+    from mureo.meta_ads.accounts import (
+        MetaTokenInvalidError,
+        validate_meta_access_token,
+    )
+
+    def _dispatch(url: str) -> MagicMock:
+        if "/me/permissions" in url:
+            resp = _resp(200, {})
+            resp.json.return_value = ["not", "an", "object"]
+            return resp
+        raise AssertionError("adaccounts must not be reached on a failed probe")
+
+    with _patched_client(_dispatch), pytest.raises(MetaTokenInvalidError) as exc:
+        await validate_meta_access_token("tok")
+
+    assert str(exc.value) == f"Meta token validation failed: {GRAPH_ERROR_NO_DETAIL}"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_non_json_error_permissions_body_is_never_echoed() -> None:
+    """The non-2xx path with a non-JSON body gives the same sentence (#907)."""
+    from mureo.meta_ads._graph_error import GRAPH_ERROR_NO_DETAIL
+    from mureo.meta_ads.accounts import (
+        MetaTokenInvalidError,
+        validate_meta_access_token,
+    )
+
+    def _dispatch(url: str) -> MagicMock:
+        if "/me/permissions" in url:
+            return _non_json_resp(502)
+        raise AssertionError("adaccounts must not be reached on a failed probe")
+
+    with _patched_client(_dispatch), pytest.raises(MetaTokenInvalidError) as exc:
+        await validate_meta_access_token("tok")
+
+    assert str(exc.value) == f"Meta token validation failed: {GRAPH_ERROR_NO_DETAIL}"

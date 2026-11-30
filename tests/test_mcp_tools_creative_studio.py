@@ -10,6 +10,7 @@ network call is made and no credential file is read.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -19,6 +20,12 @@ from jsonschema import Draft202012Validator
 
 import mureo.mcp.tools_creative_studio as mod
 from mureo.creative_studio.providers import NotSupportedError
+from tests._image_open_count import OPENED_ONCE, _count_opens
+from tests.test_image_validation_dimensions import _jpeg, _png
+from tests.test_image_validation_formats import _gif
+
+# A real PNG header: the edit input must identify as a PNG by its content.
+_PNG = _png(64, 64)
 
 
 class _FakeProvider:
@@ -226,10 +233,11 @@ async def test_generate_visual_no_provider_error_envelope(
         "creative_studio_generate_visual", {"prompt": "a cat"}
     )
     payload = _payload(result)
-    assert "error" in payload
-    assert "creative_studio" in payload["error"]
+    assert payload["status"] == "error"
+    assert payload["error"] == "provider_unavailable"
+    assert "creative_studio" in payload["detail"]
     for env in ("OPENAI_API_KEY", "GEMINI_API_KEY", "FAL_KEY"):
-        assert env in payload["error"]
+        assert env in payload["detail"]
 
 
 @pytest.mark.unit
@@ -365,8 +373,9 @@ async def test_generate_visual_unknown_template_errors(
         {"prompt": "a cat", "template": "bogus", "n": 1},
     )
     payload = _payload(result)
-    assert "error" in payload
-    assert "bogus" in payload["error"]
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_arguments"
+    assert "bogus" in payload["detail"]
     # No provider call happened — we failed fast on bad input.
     assert fake.calls == []
 
@@ -382,7 +391,8 @@ async def test_generate_visual_named_unconfigured_provider_errors(
         "creative_studio_generate_visual",
         {"prompt": "x", "provider": "fake"},
     )
-    assert "error" in _payload(result)
+    assert _payload(result)["status"] == "error"
+    assert _payload(result)["error"] == "provider_unavailable"
 
 
 @pytest.mark.unit
@@ -580,9 +590,10 @@ async def test_compose_unknown_format_lists_valid_ids(
         {"visual_path": str(visual), "headline": "H", "cta": "C", "formats": ["bogus"]},
     )
     payload = _payload(result)
-    assert "error" in payload
-    assert "bogus" in payload["error"]
-    assert "meta_feed_1x1" in payload["error"]  # valid ids are listed
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_arguments"
+    assert "bogus" in payload["detail"]
+    assert "meta_feed_1x1" in payload["detail"]  # valid ids are listed
 
 
 @pytest.mark.unit
@@ -606,8 +617,9 @@ async def test_compose_missing_extra_envelope(
         {"visual_path": str(visual), "headline": "H", "cta": "C"},
     )
     payload = _payload(result)
-    assert "error" in payload
-    assert "mureo[creative]" in payload["error"]
+    assert payload["status"] == "error"
+    assert payload["error"] == "provider_unavailable"
+    assert "mureo[creative]" in payload["detail"]
 
 
 @pytest.mark.unit
@@ -622,7 +634,8 @@ async def test_compose_rejects_bad_visual_path(
         "creative_studio_compose",
         {"visual_path": str(bad), "headline": "H", "cta": "C"},
     )
-    assert "error" in _payload(result)
+    assert _payload(result)["status"] == "error"
+    assert _payload(result)["error"] == "invalid_arguments"
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +650,7 @@ class _EditProvider(_FakeProvider):
         return {"edit": True, "max_size": [1024, 1024]}
 
     async def edit(self, image: bytes, instruction: str) -> bytes:
-        self.calls.append({"edit": instruction})
+        self.calls.append({"edit": instruction, "image": image})
         return b"EDITED-BYTES"
 
 
@@ -659,7 +672,7 @@ async def test_edit_visual_happy_path(
     prov = _EditProvider()
     monkeypatch.setattr(mod, "available_providers", lambda: [prov])
     img = tmp_path / "pic.png"
-    img.write_bytes(b"\x89PNG original")
+    img.write_bytes(_PNG)
 
     result = await mod.handle_tool(
         "creative_studio_edit_visual",
@@ -681,7 +694,7 @@ async def test_edit_visual_increments_suffix(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mod, "available_providers", lambda: [_EditProvider()])
     img = tmp_path / "pic.png"
-    img.write_bytes(b"\x89PNG original")
+    img.write_bytes(_PNG)
     (tmp_path / "pic_edit_1.png").write_bytes(b"existing")
 
     result = await mod.handle_tool(
@@ -699,12 +712,13 @@ async def test_edit_visual_no_edit_capable_provider(
     # _FakeProvider advertises edit=False.
     monkeypatch.setattr(mod, "available_providers", lambda: [_FakeProvider()])
     img = tmp_path / "pic.png"
-    img.write_bytes(b"\x89PNG original")
+    img.write_bytes(_PNG)
     result = await mod.handle_tool(
         "creative_studio_edit_visual",
         {"path": str(img), "instruction": "x"},
     )
-    assert "error" in _payload(result)
+    assert _payload(result)["status"] == "error"
+    assert _payload(result)["error"] == "provider_unavailable"
 
 
 @pytest.mark.unit
@@ -714,12 +728,13 @@ async def test_edit_visual_not_supported_envelope(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(mod, "available_providers", lambda: [_LyingProvider()])
     img = tmp_path / "pic.png"
-    img.write_bytes(b"\x89PNG original")
+    img.write_bytes(_PNG)
     result = await mod.handle_tool(
         "creative_studio_edit_visual",
         {"path": str(img), "instruction": "x"},
     )
-    assert "error" in _payload(result)
+    assert _payload(result)["status"] == "error"
+    assert _payload(result)["error"] == "invalid_arguments"
 
 
 @pytest.mark.unit
@@ -734,7 +749,134 @@ async def test_edit_visual_rejects_bad_path(
         "creative_studio_edit_visual",
         {"path": str(bad), "instruction": "x"},
     )
-    assert "error" in _payload(result)
+    assert _payload(result)["status"] == "error"
+    assert _payload(result)["error"] == "invalid_arguments"
+
+
+# The edit input goes to an external image provider, so it is read once
+# through ``read_image_file``: the bytes sent are the bytes checked, the read
+# is bounded, and content that is not a PNG is refused before any call (#1022).
+
+
+@pytest.mark.unit
+async def test_edit_visual_sends_the_bytes_of_the_input_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    prov = _EditProvider()
+    monkeypatch.setattr(mod, "available_providers", lambda: [prov])
+    img = tmp_path / "pic.png"
+    img.write_bytes(_PNG)
+
+    await mod.handle_tool(
+        "creative_studio_edit_visual",
+        {"path": str(img), "instruction": "x"},
+    )
+
+    assert prov.calls == [{"edit": "x", "image": _PNG}]
+
+
+@pytest.mark.unit
+async def test_edit_visual_opens_the_input_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    prov = _EditProvider()
+    monkeypatch.setattr(mod, "available_providers", lambda: [prov])
+    img = tmp_path / "pic.png"
+    img.write_bytes(_PNG)
+    counts = _count_opens(monkeypatch, img)
+
+    await mod.handle_tool(
+        "creative_studio_edit_visual",
+        {"path": str(img), "instruction": "x"},
+    )
+
+    assert counts == OPENED_ONCE
+    assert len(prov.calls) == 1
+
+
+async def _edit_refused(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Assert the edit of ``path`` is refused and nothing reaches the provider."""
+    prov = _EditProvider()
+    monkeypatch.setattr(mod, "available_providers", lambda: [prov])
+    result = await mod.handle_tool(
+        "creative_studio_edit_visual",
+        {"path": str(path), "instruction": "x"},
+    )
+    payload = _payload(result)
+    assert payload["status"] == "error"
+    assert payload["error"] == "invalid_arguments"
+    assert "invalid image path" in payload["detail"]
+    assert prov.calls == []
+
+
+@pytest.mark.unit
+async def test_edit_visual_refuses_a_text_file_named_png(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    img = tmp_path / "x.png"
+    img.write_bytes(b"plain text, not an image")
+
+    await _edit_refused(img, monkeypatch)
+
+
+@pytest.mark.unit
+async def test_edit_visual_refuses_a_file_it_cannot_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file that cannot be opened is an input error, not an exception."""
+    monkeypatch.chdir(tmp_path)
+    img = tmp_path / "x.png"
+    img.write_bytes(_png(64, 64))
+
+    def refuse(*_args: object, **_kwargs: object) -> int:
+        raise PermissionError(13, "Permission denied", str(img))
+
+    monkeypatch.setattr(mod, "read_image_file", refuse)
+
+    await _edit_refused(img, monkeypatch)
+
+
+@pytest.mark.unit
+async def test_edit_visual_refuses_a_png_link_to_a_text_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    text = tmp_path / "notes.txt"
+    text.write_bytes(b"plain text, not an image")
+    link = tmp_path / "x.png"
+    try:
+        link.symlink_to(text)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported on this platform")
+
+    await _edit_refused(link, monkeypatch)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("payload", [_gif(64, 64), _jpeg(64, 64)])
+async def test_edit_visual_refuses_another_image_type_named_png(
+    payload: bytes, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    img = tmp_path / "x.png"
+    img.write_bytes(payload)
+
+    await _edit_refused(img, monkeypatch)
+
+
+@pytest.mark.unit
+async def test_edit_visual_refuses_a_png_over_the_size_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    img = tmp_path / "pic.png"
+    img.write_bytes(_PNG)
+    monkeypatch.setattr(mod, "_MAX_IMAGE_BYTES", len(_PNG) - 1)
+
+    await _edit_refused(img, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
@@ -814,3 +956,82 @@ def test_module_has_no_second_clock() -> None:
     second answer, and it is invisible to the ``server_now`` test seam."""
     source = Path(mod.__file__).read_text(encoding="utf-8")
     assert "datetime.now(" not in source
+
+
+class _FailingEditProvider(_EditProvider):
+    """An edit-capable provider whose edit call fails."""
+
+    async def edit(self, image: bytes, instruction: str) -> bytes:
+        raise RuntimeError("upstream 500")
+
+
+@pytest.mark.unit
+async def test_edit_visual_provider_failure_is_provider_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mod, "available_providers", lambda: [_FailingEditProvider()])
+    img = tmp_path / "pic.png"
+    img.write_bytes(_PNG)
+    result = await mod.handle_tool(
+        "creative_studio_edit_visual",
+        {"path": str(img), "instruction": "x"},
+    )
+    payload = _payload(result)
+    assert payload["status"] == "error"
+    assert payload["error"] == "provider_failed"
+    assert "image edit failed: upstream 500" in payload["detail"]
+
+
+# ---------------------------------------------------------------------------
+# A broken provider is logged by class name only (#900)
+# ---------------------------------------------------------------------------
+
+_SECRET = "provider-token-SECRET-1234"
+
+
+class _ProviderHTTPError(Exception):
+    """Stands in for a provider / HTTP exception carrying request detail."""
+
+
+class _BrokenConfigProvider(_FakeProvider):
+    def is_configured(self) -> bool:
+        raise _ProviderHTTPError(_SECRET)
+
+
+class _BrokenCapabilitiesProvider(_FakeProvider):
+    def capabilities(self) -> dict:
+        raise _ProviderHTTPError(_SECRET)
+
+
+def _assert_class_name_only(caplog: pytest.LogCaptureFixture, expected: str) -> None:
+    records = [r for r in caplog.records if r.name == mod.logger.name]
+    assert [r.getMessage() for r in records] == [expected]
+    assert all(r.exc_info is None for r in records)
+    assert all(_SECRET not in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+def test_broken_is_configured_logs_class_name_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _BrokenConfigProvider()
+    with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
+        assert mod._safe_is_configured(provider) is False
+    _assert_class_name_only(
+        caplog,
+        f"is_configured failed for provider {provider!r} (_ProviderHTTPError)",
+    )
+
+
+@pytest.mark.unit
+def test_broken_capabilities_logs_class_name_only(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    provider = _BrokenCapabilitiesProvider()
+    monkeypatch.setattr(mod, "available_providers", lambda: [provider])
+    with caplog.at_level(logging.DEBUG, logger=mod.logger.name):
+        assert mod._resolve_edit_provider(None) is None
+    _assert_class_name_only(
+        caplog, f"capabilities() failed for {provider!r} (_ProviderHTTPError)"
+    )

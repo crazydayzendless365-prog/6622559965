@@ -96,7 +96,11 @@ class TestRefusal:
         )
         assert outcome.refused
         payload = _payload(outcome.refusal)
+        assert payload["status"] == "refused"
         assert payload["error"] == "tracking_preflight_failed"
+        assert "NOT created" in payload["detail"]
+        assert "message" not in payload
+        assert "acknowledge_tracking_findings" in payload["how_to_proceed"]
         assert payload["findings"]
         assert payload["findings"][0]["code"] == "foreign_campaign_scheme"
         assert payload["findings"][0]["evidence"]["owning_campaign_id"] == "campaign-a"
@@ -206,7 +210,7 @@ class TestHandlerWiring:
     ) -> Any:
         from mureo.mcp import _handlers_google_ads as handlers
 
-        monkeypatch.setattr(handlers, "_get_client", lambda args: client)
+        monkeypatch.setattr(handlers, "_get_client", AsyncMock(return_value=client))
         return handlers
 
     async def test_ads_create_refuses_and_does_not_mutate(
@@ -502,8 +506,8 @@ class TestFailureEscalation:
     These pin the two headline behaviours of the fail-open path: the
     counter escalates to ERROR, and a success resets it. Without them a
     refactor could move the threshold or drop the reset and nothing
-    would go red — the reviewer confirmed both work by executing them,
-    which is exactly the evidence a test is supposed to make permanent.
+    would go red. Executing both once showed they work; a test makes that
+    evidence permanent.
     """
 
     def _broken(self) -> Any:
@@ -629,7 +633,7 @@ class TestConventionReadFailures:
     ) -> None:
         """Taken from the store, not rebuilt, so the two cannot drift."""
         import mureo.mcp._tracking_preflight as preflight
-        from mureo.core.state_store import FilesystemStateStore
+        from mureo.context.state_store import FilesystemStateStore
 
         store = FilesystemStateStore(workspace=tmp_path)
         moved = tmp_path / "elsewhere" / "STRATEGY.md"

@@ -1,7 +1,6 @@
 """Credential loading module
 
-Load Google Ads / Meta Ads credentials from ~/.mureo/credentials.json.
-Falls back to environment variables if the file does not exist.
+Load platform credentials from the active SecretStore, with env fallback.
 
 Platform SDKs are imported lazily, inside the ``create_*_client``
 factories (#486). This module sits on the CLI startup path — ``mureo.cli.main``
@@ -23,15 +22,30 @@ import logging
 import os
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from mureo.core.secret_store import FilesystemSecretStore, SecretStore
+from mureo.core.atomic_json import atomic_write_json, load_existing_json
+from mureo.core.runtime_context import (
+    get_runtime_context,
+    runtime_account_env_fallback_allowed,
+    runtime_credentials_path,
+)
+from mureo.core.secret_store import (
+    FilesystemSecretStore,
+    SecretStore,
+    default_credentials_path,
+)
 from mureo.fsutil import file_lock, lock_path_for
+from mureo.meta_ads._api_version import OAUTH_TOKEN_URL
+from mureo.meta_ads._graph_error import GRAPH_ERROR_NO_DETAIL, format_graph_error
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from google.auth.credentials import Credentials as GoogleAuthCredentials
+
     from mureo.google_ads import GoogleAdsApiClient
     from mureo.meta_ads import MetaAdsApiClient
     from mureo.search_console import SearchConsoleApiClient
@@ -55,12 +69,20 @@ class GoogleAdsCredentials:
     holds the MCC ID (used as the login header for API calls) and
     `customer_id` holds the actual target account ID. For directly
     accessible accounts, both typically hold the same value.
+
+    ``developer_token`` is legacy and optional (#751). Google stopped
+    issuing Google Ads API developer tokens on 2026-09-09: the API access
+    level is now a property of the Google Cloud project that issued the
+    OAuth client, and the ``developer-token`` header is ignored by the API
+    servers. The field is kept because sending it is harmless and older
+    credentials files carry one; ``None`` is the normal value for anything
+    set up after that date.
     """
 
-    developer_token: str
     client_id: str
     client_secret: str
     refresh_token: str
+    developer_token: str | None = None
     login_customer_id: str | None = None
     customer_id: str | None = None
 
@@ -71,8 +93,33 @@ class MetaAdsCredentials:
 
     ``access_token`` and ``app_secret`` are excluded from ``repr`` so an
     accidental ``repr()`` / log / traceback never prints them. This class now
-    also carries hand-entered, never-expiring system-user tokens (#458),
-    which raises the stakes on inadvertent disclosure.
+    also carries hand-entered system-user tokens (#458), which raises the
+    stakes on inadvertent disclosure.
+
+    ``token_expires_at`` (#726) is when Meta says THIS token dies, as
+    reported by Graph ``debug_token`` at paste time or by the ``expires_in``
+    of the last exchange. It is distinct from ``token_obtained_at``: the
+    stamp is when mureo got the token and only bounds its age, while a
+    Business Manager system-user token can be minted at any point before it
+    is pasted and is issued with a 60-day life. When it is known,
+    :func:`_should_refresh` uses it instead of the age fallback.
+
+    ``token_type`` (#726) is Graph's own ``debug_token`` verdict —
+    ``"SYSTEM_USER"``, ``"USER"``, … — recorded only where mureo actually
+    asked, which today is the configure UI's paste route. It exists to pick
+    the right *exchange*: Meta documents ``set_token_expires_in_60_days``
+    for refreshing a system-user token and not for the long-lived user
+    token flow. ``None`` means "not established" (a browser-OAuth
+    credential, anything written before this field existed, or a paste whose
+    inspection Graph declined) and is treated as "not a system user", which
+    is the safe direction — the exchange succeeds without the parameter.
+
+    ``token_never_expires`` (#740) is Graph's other verdict: ``debug_token``
+    reports a permanent token as ``expires_at: 0``, which the Access Token
+    Debugger renders as "Expires: Never". It is stored as its own field
+    because zero and "no expiry reported" are otherwise the same absence,
+    and only one of them may go on a refresh clock. ``False`` means "not
+    established", never "expires".
     """
 
     access_token: str = field(repr=False)
@@ -80,6 +127,9 @@ class MetaAdsCredentials:
     app_secret: str | None = field(default=None, repr=False)
     token_obtained_at: str | None = None  # ISO 8601 timestamp
     account_id: str | None = None  # act_XXXX format
+    token_expires_at: str | None = None  # ISO 8601 timestamp, when known
+    token_type: str | None = None  # Graph debug_token "type", when known
+    token_never_expires: bool = False  # Graph reported expires_at: 0
 
 
 # Amazon Ads official-MCP bridge (#113 Phase 1). region picks the
@@ -123,7 +173,7 @@ def load_credentials(path: Path | None = None) -> dict[str, Any]:
     Returns:
         Credential dict. Returns empty dict if file is missing or invalid JSON.
     """
-    resolved = path if path is not None else _resolve_default_path()
+    resolved = path if path is not None else default_credentials_path()
 
     if not resolved.exists():
         logger.debug("credentials.json not found: %s", resolved)
@@ -168,7 +218,9 @@ def load_google_ads_credentials(
     google_section = _resolve_secret_store(path).load("google_ads")
 
     if isinstance(google_section, dict) and google_section:
-        developer_token = google_section.get("developer_token", "")
+        # Legacy and optional since 2026-09 (#751): an empty string in an
+        # older file means "none", not "an empty token".
+        developer_token = google_section.get("developer_token") or None
         client_id = google_section.get("client_id", "")
         client_secret = google_section.get("client_secret", "")
         refresh_token = google_section.get("refresh_token", "")
@@ -178,7 +230,7 @@ def load_google_ads_credentials(
         # earlier mureo versions).
         customer_id = google_section.get("customer_id") or login_customer_id
 
-        if developer_token and client_id and client_secret and refresh_token:
+        if client_id and client_secret and refresh_token:
             return GoogleAdsCredentials(
                 developer_token=developer_token,
                 client_id=client_id,
@@ -190,6 +242,30 @@ def load_google_ads_credentials(
 
     # Environment variable fallback
     return _load_google_ads_from_env()
+
+
+def _coerce_never_expires(raw: Any) -> bool:
+    """Read a stored ``token_never_expires`` — only a JSON boolean counts.
+
+    The field decides whether mureo will EVER renew this token, and it
+    arrives from a hand-editable file or a third-party credential store, so
+    it is validated at the boundary rather than trusted. ``bool()`` alone
+    would be a trap: ``bool("false")`` is ``True``, so a writer that stored
+    the string ``"false"`` — a value that reads as "no" to a human — would
+    have disabled the refresh permanently and silently.
+
+    Anything that is not a ``bool`` is refused, logged once so the operator
+    can find it, and read as "not established" — which is the pre-#740
+    behaviour and never worse than it. Absent is the normal case (every
+    credential written before the field existed) and says nothing.
+    """
+
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    logger.warning("Ignoring non-boolean token_never_expires: %r", raw)
+    return False
 
 
 def load_meta_ads_credentials(
@@ -218,6 +294,14 @@ def load_meta_ads_credentials(
                 app_secret=meta_section.get("app_secret"),
                 token_obtained_at=meta_section.get("token_obtained_at"),
                 account_id=meta_section.get("account_id"),
+                token_expires_at=meta_section.get("token_expires_at"),
+                token_type=meta_section.get("token_type"),
+                # Validated, not coerced: the file is hand-editable, so this
+                # arrives as whatever JSON the writer chose, and only a real
+                # boolean is a verdict — see :func:`_coerce_never_expires`.
+                token_never_expires=_coerce_never_expires(
+                    meta_section.get("token_never_expires")
+                ),
             )
 
     # Environment variable fallback
@@ -231,10 +315,12 @@ def load_amazon_ads_credentials(
 
     Priority:
         1. ``amazon_ads`` section from the resolved
-           :class:`mureo.core.secret_store.SecretStore` (see
-           :func:`load_google_ads_credentials` for the full resolution
-           rules — same shape).
-        2. Environment variables (``AMAZON_ADS_*``, #121).
+           :class:`mureo.core.secret_store.SecretStore` (resolved as in
+           :func:`load_google_ads_credentials`).
+        2. Environment variables (``AMAZON_ADS_*``, #121), unless
+           :func:`runtime_account_env_fallback_allowed` refuses them (#1057),
+           even with an explicit ``path``; so a registered-but-broken runtime
+           factory raises ``RuntimeContextFactoryError`` from this step.
 
     ``client_id`` is required, plus token material: EITHER a stored
     ``access_token`` OR the ``refresh_token`` + ``client_secret`` pair
@@ -242,16 +328,14 @@ def load_amazon_ads_credentials(
     / ``account_mode`` falls back to the safe defaults (``na`` /
     ``dynamic``) rather than failing the load.
 
-    Returns:
-        AmazonAdsCredentials, or None when neither source supplies a
-        usable combination.
+    Returns ``None`` when no allowed source supplies a usable combination.
     """
     section = _resolve_secret_store(path).load("amazon_ads")
     credentials = _amazon_ads_from_mapping(section)
     if credentials is not None:
         return credentials
-
-    # Environment variable fallback
+    if not runtime_account_env_fallback_allowed():
+        return None
     return _load_amazon_ads_from_env()
 
 
@@ -261,10 +345,9 @@ def _amazon_ads_from_mapping(section: dict[str, Any]) -> AmazonAdsCredentials | 
     Shared by the file/secret-store path and the env-var path so the
     "what counts as usable" rule has exactly one definition.
 
-    Keys outside that rule are ignored, notably
-    ``refresh_token_obtained_at`` (#121): it is re-authorization
-    *metadata* read by the status collector, not credential material the
-    bridge needs, so it stays off the frozen credentials dataclass.
+    Keys outside that rule are ignored, notably ``refresh_token_obtained_at``
+    (#121): it is re-authorization *metadata* read by the status collector, not
+    credential material the bridge needs, so it stays off the dataclass.
     """
     client_id = section.get("client_id") or ""
     access_token = section.get("access_token") or ""
@@ -274,7 +357,6 @@ def _amazon_ads_from_mapping(section: dict[str, Any]) -> AmazonAdsCredentials | 
         return None
     if not (access_token or (refresh_token and client_secret)):
         return None
-
     return AmazonAdsCredentials(
         client_id=client_id,
         access_token=access_token,
@@ -295,8 +377,7 @@ def _amazon_region(value: object) -> str:
 
 
 def _amazon_account_mode(value: object) -> str:
-    """Normalize an account mode to ``dynamic`` / ``fixed`` (default
-    ``dynamic``)."""
+    """Normalize an account mode to ``dynamic`` / ``fixed`` (default dynamic)."""
     mode = str(value if value is not None else "dynamic").strip().lower()
     return mode if mode in _AMAZON_ACCOUNT_MODES else "dynamic"
 
@@ -310,6 +391,8 @@ def create_google_ads_client(
     credentials: GoogleAdsCredentials,
     customer_id: str,
     throttler: Throttler | None = None,
+    *,
+    oauth_credentials: GoogleAuthCredentials | None = None,
 ) -> GoogleAdsApiClient:
     """Create a GoogleAdsApiClient from credentials.
 
@@ -317,6 +400,11 @@ def create_google_ads_client(
         credentials: Google Ads credentials
         customer_id: Target Google Ads account (customer_id)
         throttler: Optional rate-limit throttler
+        oauth_credentials: Optional pre-built ``google.auth`` credentials
+            (#821). When given, the client uses it instead of building an
+            OAuth2 refresh-token credential from ``credentials``;
+            ``developer_token`` and ``login_customer_id`` are still read
+            from ``credentials``.
 
     Returns:
         GoogleAdsApiClient instance
@@ -324,20 +412,28 @@ def create_google_ads_client(
     # Lazy import (#486): keeps the Google Ads SDK — and the two
     # google.api_core FutureWarnings it prints on Python 3.10 — off the CLI
     # startup path for every command that never builds a Google client.
-    from google.oauth2.credentials import Credentials
-
-    from mureo.google_ads import GoogleAdsApiClient
-
-    oauth_credentials = Credentials(  # type: ignore[no-untyped-call]
-        token=None,
-        refresh_token=credentials.refresh_token,
-        client_id=credentials.client_id,
-        client_secret=credentials.client_secret,
-        token_uri=_TOKEN_URI,
+    from google.oauth2.credentials import (  # noqa: PLC0415 — startup cost (#486)
+        Credentials,
     )
 
+    from mureo.google_ads import (  # noqa: PLC0415 — startup cost (#486)
+        GoogleAdsApiClient,
+    )
+
+    if oauth_credentials is None:
+        oauth_credentials = Credentials(  # type: ignore[no-untyped-call]
+            token=None,
+            refresh_token=credentials.refresh_token,
+            client_id=credentials.client_id,
+            client_secret=credentials.client_secret,
+            token_uri=_TOKEN_URI,
+        )
+
     return GoogleAdsApiClient(
-        credentials=oauth_credentials,
+        # The client is annotated with the OAuth2 subclass; any google.auth
+        # credentials object works at runtime (the SDK only refreshes and
+        # reads the token), which is what an injected one is (#821).
+        credentials=cast("Credentials", oauth_credentials),
         customer_id=customer_id,
         developer_token=credentials.developer_token,
         login_customer_id=credentials.login_customer_id,
@@ -348,6 +444,8 @@ def create_google_ads_client(
 def create_search_console_client(
     credentials: GoogleAdsCredentials,
     throttler: Throttler | None = None,
+    *,
+    oauth_credentials: GoogleAuthCredentials | None = None,
 ) -> SearchConsoleApiClient:
     """Create a SearchConsoleApiClient from Google Ads credentials.
 
@@ -357,28 +455,37 @@ def create_search_console_client(
     Args:
         credentials: Google Ads credentials (reused for OAuth2)
         throttler: Optional rate-limit throttler
+        oauth_credentials: Optional pre-built ``google.auth`` credentials
+            (#821), used instead of building one from ``credentials``. Its
+            scopes are the caller's business.
 
     Returns:
         SearchConsoleApiClient instance
     """
     # Lazy import (#486) — see create_google_ads_client.
-    from google.oauth2.credentials import Credentials
-
-    from mureo.search_console import SearchConsoleApiClient
-
-    oauth_credentials = Credentials(  # type: ignore[no-untyped-call]
-        token=None,
-        refresh_token=credentials.refresh_token,
-        client_id=credentials.client_id,
-        client_secret=credentials.client_secret,
-        token_uri=_TOKEN_URI,
-        scopes=[
-            "https://www.googleapis.com/auth/webmasters",
-        ],
+    from google.oauth2.credentials import (  # noqa: PLC0415 — startup cost (#486)
+        Credentials,
     )
 
+    from mureo.search_console import (  # noqa: PLC0415 — startup cost (#486)
+        SearchConsoleApiClient,
+    )
+
+    if oauth_credentials is None:
+        oauth_credentials = Credentials(  # type: ignore[no-untyped-call]
+            token=None,
+            refresh_token=credentials.refresh_token,
+            client_id=credentials.client_id,
+            client_secret=credentials.client_secret,
+            token_uri=_TOKEN_URI,
+            scopes=[
+                "https://www.googleapis.com/auth/webmasters",
+            ],
+        )
+
     return SearchConsoleApiClient(
-        credentials=oauth_credentials,
+        # See create_google_ads_client for why the cast is sound (#821).
+        credentials=cast("Credentials", oauth_credentials),
         throttler=throttler,
     )
 
@@ -401,7 +508,7 @@ def create_meta_ads_client(
     # Lazy import (#486) — the Meta SDK is not a warning source, but keeping
     # all three factories symmetrical means no platform SDK loads at CLI
     # startup, and the import-hygiene guard stays a single simple assertion.
-    from mureo.meta_ads import MetaAdsApiClient
+    from mureo.meta_ads import MetaAdsApiClient  # noqa: PLC0415 — startup cost (#486)
 
     return MetaAdsApiClient(
         access_token=credentials.access_token,
@@ -415,19 +522,23 @@ def create_meta_ads_client(
 # ---------------------------------------------------------------------------
 
 _TOKEN_REFRESH_THRESHOLD_DAYS = 53
-_META_GRAPH_TOKEN_URL = "https://graph.facebook.com/v21.0/oauth/access_token"
+
+#: How long before a KNOWN expiry the exchange fires (#726). The 53-day
+#: constant above is an age proxy for the ~60-day life of a long-lived user
+#: token and only applies when the real expiry is unknown; when
+#: ``token_expires_at`` is stored, the same one week of headroom is measured
+#: from the date Meta actually gave us. A Business Manager system-user token
+#: is minted with a 60-day life and may be pasted at any point in it, so the
+#: age proxy can be off by the whole lifetime.
+_TOKEN_EXPIRY_REFRESH_LEAD_DAYS = 7
+
+#: Graph's ``debug_token`` ``type`` for a Business Manager system user. The
+#: only value that arms ``set_token_expires_in_60_days`` — see
+#: :func:`_is_system_user_token`.
+_META_SYSTEM_USER_TOKEN_TYPE = "SYSTEM_USER"
+
+_META_GRAPH_TOKEN_URL = OAUTH_TOKEN_URL
 _refresh_lock = asyncio.Lock()
-
-#: Caps on the Graph-authored fields quoted in a refresh failure (#605).
-#: ``error.message`` is unbounded free text; the numeric codes are numeric only
-#: by convention, so bound those too rather than trusting the envelope.
-_GRAPH_ERROR_MESSAGE_MAX_CHARS = 200
-_GRAPH_ERROR_CODE_MAX_CHARS = 32
-
-#: What a refusal reports when the body is not the ``{"error": {...}}``
-#: envelope — an HTML proxy page, a Graph outage, plain junk. The status code
-#: still travels with it; the body itself never does.
-_NO_GRAPH_ERROR_DETAIL = "no error detail in response body"
 
 
 class MetaTokenRefreshError(ValueError):
@@ -445,50 +556,6 @@ class MetaTokenRefreshError(ValueError):
     """
 
 
-def _truncate(value: str, limit: int) -> str:
-    """``value`` bounded to ``limit`` characters, marked when it was cut."""
-    return value if len(value) <= limit else value[:limit] + "..."
-
-
-def _one_log_line(value: str) -> str:
-    """Collapse newlines so platform-authored text cannot forge a log record."""
-    return " ".join(value.split())
-
-
-def _graph_error_detail(resp: httpx.Response) -> str:
-    """A curated, bounded rendering of a Meta Graph error body (#605).
-
-    Quotes ``error.message`` / ``error.code`` / ``error_subcode`` and nothing
-    else. ``resp.text`` is content Graph chose, of unbounded length, and the
-    whole of it used to be interpolated into the raised exception and then
-    written to disk with a traceback. Anything that is not the expected error
-    envelope yields :data:`_NO_GRAPH_ERROR_DETAIL` rather than a fallback to
-    the raw body — the fallback is the leak.
-    """
-    try:
-        payload = resp.json()
-    except Exception:  # noqa: BLE001 — tolerate non-JSON error bodies
-        return _NO_GRAPH_ERROR_DETAIL
-
-    err = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(err, dict):
-        return _NO_GRAPH_ERROR_DETAIL
-
-    parts: list[str] = []
-    message = err.get("message")
-    if message:
-        parts.append(
-            _truncate(_one_log_line(str(message)), _GRAPH_ERROR_MESSAGE_MAX_CHARS)
-        )
-    for field_name, label in (("code", "code"), ("error_subcode", "subcode")):
-        value = err.get(field_name)
-        if value is not None:
-            rendered = _truncate(_one_log_line(str(value)), _GRAPH_ERROR_CODE_MAX_CHARS)
-            parts.append(f"{label}={rendered}")
-
-    return " | ".join(parts) if parts else _NO_GRAPH_ERROR_DETAIL
-
-
 async def refresh_meta_token_if_needed(
     credentials: MetaAdsCredentials,
     path: Path | None = None,
@@ -501,7 +568,7 @@ async def refresh_meta_token_if_needed(
     - Token will expire within 7 days (53+ days old)
 
     ``path=None`` resolves the destination of the resulting write through
-    :func:`_resolve_write_path`, the same seam
+    :func:`~mureo.core.runtime_context.runtime_credentials_path`, the same seam
     :func:`save_amazon_access_token` uses — see that function for why a
     ``path``-less writer must not hardcode the legacy default (#510). An
     explicit ``path`` is never redirected.
@@ -517,14 +584,16 @@ async def refresh_meta_token_if_needed(
             return credentials
 
         try:
-            new_token, new_obtained_at = await _call_refresh_api(credentials)
+            new_token, new_obtained_at, new_expires_at = await _call_refresh_api(
+                credentials
+            )
         except MetaTokenRefreshError as exc:
             # Composed here from the status code and curated Graph fields, so
             # it is safe verbatim — and it is the ONLY record of a refresh that
             # otherwise fails silently on every Meta call (#578).
             logger.warning("Failed to refresh Meta Ads token: %s", exc)
             return credentials
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — keep the current token
             # Transport-level failures. httpx exception text can embed the
             # request URL, so name the type and stop there; no exc_info, whose
             # traceback re-prints str(exc) and follows __cause__ (#603, #605).
@@ -535,12 +604,13 @@ async def refresh_meta_token_if_needed(
             credentials,
             access_token=new_token,
             token_obtained_at=new_obtained_at,
+            token_expires_at=new_expires_at,
         )
 
-        resolved = path if path is not None else _resolve_write_path()
+        resolved = path if path is not None else runtime_credentials_path()
         try:
-            _save_meta_token(resolved, new_token, new_obtained_at)
-        except Exception as exc:
+            _save_meta_token(resolved, new_token, new_obtained_at, new_expires_at)
+        except Exception as exc:  # noqa: BLE001 — the new token still serves this run
             # The refreshed token works for THIS process (returned below) but is
             # not on disk, so every future process re-refreshes from the aging
             # stored token. If the underlying cause (read-only mount, bad perms,
@@ -564,33 +634,122 @@ async def refresh_meta_token_if_needed(
         return refreshed
 
 
+def _parse_iso_utc(
+    raw: str | None, *, field_name: str = "timestamp"
+) -> datetime | None:
+    """Parse an ISO 8601 stamp to an aware UTC datetime, or ``None``.
+
+    A naive stamp keeps the pre-existing reading — ``astimezone`` resolves it
+    against the host clock — so extracting this helper out of
+    :func:`_should_refresh` changes no behaviour on the age branch.
+
+    An unparseable value is reported, not swallowed: the caller silently
+    falls back to a different clock, so a typo in a hand-edited
+    ``credentials.json`` would otherwise change when mureo refreshes with no
+    trace of why. Matches the warning ``_should_refresh`` already emitted for
+    ``token_obtained_at``. Absent is not the same as malformed and stays
+    quiet — most credentials legitimately carry neither field.
+    """
+
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        logger.warning("Invalid %s (not a string): %r", field_name, raw)
+        return None
+    try:
+        return datetime.fromisoformat(raw).astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        logger.warning("Invalid %s format: %s", field_name, raw)
+        return None
+
+
+def _is_system_user_token(credentials: MetaAdsCredentials) -> bool:
+    """Return True only when Graph itself called this a system-user token.
+
+    The verdict comes from ``debug_token`` at paste time and is stored as
+    ``token_type``. Unknown is *not* a system user: a browser-OAuth
+    credential, anything stored before this field existed, and a paste whose
+    inspection Graph declined all read as ``None``, and all of them must go
+    through the plain long-lived user token exchange.
+
+    Compared case-insensitively and stripped. Graph's documented spelling is
+    upper-case, but the value round-trips through JSON on disk and through a
+    UI response, and a security-relevant branch should not turn on a stray
+    space.
+    """
+
+    raw = credentials.token_type
+    if not raw or not isinstance(raw, str):
+        return False
+    return raw.strip().upper() == _META_SYSTEM_USER_TOKEN_TYPE
+
+
 def _should_refresh(credentials: MetaAdsCredentials) -> bool:
-    """Return True if the token should be refreshed."""
+    """Return True if the token should be refreshed.
+
+    Two clocks, in priority order:
+
+    1. ``token_expires_at`` — the date Meta itself reported for THIS token.
+       Refresh once it is within :data:`_TOKEN_EXPIRY_REFRESH_LEAD_DAYS`.
+       This is the only correct clock for a Business Manager system-user
+       token: it carries a 60-day life that started when it was minted, not
+       when it was pasted, so ``token_obtained_at`` may understate its age by
+       almost the whole lifetime (#726).
+    2. ``token_obtained_at`` age vs :data:`_TOKEN_REFRESH_THRESHOLD_DAYS` —
+       the pre-existing fallback for a token whose expiry is unknown (the
+       browser-OAuth long-lived user token, which mureo mints itself and
+       therefore knows the age of exactly).
+
+    Before either clock: a token Graph itself called permanent is never
+    exchanged, whatever else is stored. Meta reports one as ``expires_at:
+    0``, which mureo records as ``token_never_expires``; exchanging it would
+    trade a credential with no end date for a 60-day one and put the install
+    on the treadmill the operator had opted out of. A contradictory stored
+    expiry does not override it — the exchange is the irreversible move
+    (#740).
+
+    Otherwise the app pair gates everything: without ``app_id`` and
+    ``app_secret`` there is no exchange to make, so an expiry that cannot be
+    acted on stays a *warning* (the configure card and the status snapshot),
+    not a doomed API call on every request.
+    """
+    if credentials.token_never_expires:
+        return False
+
     if not credentials.app_id or not credentials.app_secret:
         return False
+
+    expires = _parse_iso_utc(
+        credentials.token_expires_at, field_name="token_expires_at"
+    )
+    if expires is not None:
+        remaining = expires - datetime.now(tz=timezone.utc)
+        return remaining <= timedelta(days=_TOKEN_EXPIRY_REFRESH_LEAD_DAYS)
+
     if not credentials.token_obtained_at:
         return False
 
-    try:
-        obtained = datetime.fromisoformat(credentials.token_obtained_at)
-    except (ValueError, TypeError):
-        logger.warning(
-            "Invalid token_obtained_at format: %s",
-            credentials.token_obtained_at,
-        )
+    obtained = _parse_iso_utc(
+        credentials.token_obtained_at, field_name="token_obtained_at"
+    )
+    if obtained is None:
         return False
 
-    age = datetime.now(tz=timezone.utc) - obtained.astimezone(timezone.utc)
+    age = datetime.now(tz=timezone.utc) - obtained
     return age >= timedelta(days=_TOKEN_REFRESH_THRESHOLD_DAYS)
 
 
 async def _call_refresh_api(
     credentials: MetaAdsCredentials,
-) -> tuple[str, str]:
+) -> tuple[str, str, str | None]:
     """Call the Meta Graph API to refresh the token.
 
     Returns:
-        Tuple of (new_access_token, new_obtained_at_iso).
+        Tuple of (new_access_token, new_obtained_at_iso, new_expires_at_iso).
+        The third element is ``None`` when Graph reported no ``expires_in``:
+        the old token's expiry describes a token that no longer exists, so
+        carrying it forward would both misreport the new one and re-fire
+        this exchange on every call.
 
     Raises:
         httpx.HTTPError: On network errors.
@@ -603,6 +762,22 @@ async def _call_refresh_api(
         "client_secret": credentials.app_secret,
         "fb_exchange_token": credentials.access_token,
     }
+    if _is_system_user_token(credentials):
+        # Meta documents this parameter for refreshing an *expiring* system
+        # user access token — "set_token_expires_in_60_days: set to true to
+        # refresh an expiring system user access token", returning a token
+        # "valid for 60 days from generated or refreshed date"
+        # (developers.facebook.com/docs/business-management-apis/system-users/
+        # install-apps-and-generate-tokens). Without it the exchange is the
+        # plain long-lived *user* token flow, which Meta documents with no
+        # such parameter, so the pre-existing OAuth path must stay untouched.
+        #
+        # The gate is the RECORDED TOKEN TYPE, not "do we know an expiry".
+        # The expiry does not distinguish the two: a user token refreshed
+        # once comes back with an ``expires_in``, which is written to disk as
+        # ``token_expires_at`` — so an expiry-based gate says "system user"
+        # about a browser-OAuth credential from its second refresh onward.
+        params["set_token_expires_in_60_days"] = "true"
 
     # POST (not GET) so the client_secret and the token itself travel in the
     # request body, never the URL. The Meta Graph ``/oauth/access_token``
@@ -616,7 +791,11 @@ async def _call_refresh_api(
     if resp.status_code != 200:
         # NOT resp.text: the whole body used to land in this message and, via
         # the caller's exc_info=True, in ~/.mureo/logs/configure.log (#605).
-        detail = _graph_error_detail(resp)
+        try:
+            payload: Any = resp.json()
+        except ValueError:  # tolerate non-JSON error bodies
+            payload = None
+        detail = format_graph_error(payload, fallback=GRAPH_ERROR_NO_DETAIL)
         raise MetaTokenRefreshError(
             f"HTTP {resp.status_code} from Meta Graph ({detail})"
         )
@@ -632,14 +811,36 @@ async def _call_refresh_api(
     if not new_token:
         raise MetaTokenRefreshError("HTTP 200 from Meta Graph with no access_token")
 
-    new_obtained_at = datetime.now(tz=timezone.utc).isoformat()
-    return new_token, new_obtained_at
+    now = datetime.now(tz=timezone.utc)
+    new_obtained_at = now.isoformat()
+    new_expires_at = _expires_at_from_seconds(now, data.get("expires_in"))
+    return new_token, new_obtained_at, new_expires_at
+
+
+def _expires_at_from_seconds(now: datetime, raw: Any) -> str | None:
+    """Turn Graph's ``expires_in`` (seconds) into an ISO 8601 UTC instant.
+
+    ``None`` for anything that is not a positive number: Graph omits the
+    field for tokens it considers non-expiring, and a zero or negative value
+    would date the fresh token in the past — which would make
+    :func:`_should_refresh` fire on the very next call, forever.
+    """
+
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if raw <= 0:
+        return None
+    try:
+        return (now + timedelta(seconds=int(raw))).isoformat()
+    except (OverflowError, ValueError):
+        return None
 
 
 def _save_meta_token(
     path: Path,
     new_token: str,
     new_obtained_at: str,
+    new_expires_at: str | None = None,
 ) -> None:
     """Atomically update the meta_ads token in credentials.json.
 
@@ -658,10 +859,6 @@ def _save_meta_token(
     (e.g. a wizard re-auth dropping the just-refreshed access_token, or this
     refresh dropping a freshly-saved google_ads block).
     """
-    # Lazy import mirrors ``auth_setup.save_credentials`` and keeps the
-    # module import graph flat.
-    from mureo.core.atomic_json import atomic_write_json, load_existing_json
-
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(lock_path_for(path)):
         data = load_existing_json(path)
@@ -672,6 +869,15 @@ def _save_meta_token(
 
         meta_section["access_token"] = new_token
         meta_section["token_obtained_at"] = new_obtained_at
+        # Written when known, REMOVED when not: the stored expiry describes
+        # the token in the same section, and the token has just been
+        # replaced. A stale date left behind would report a countdown for a
+        # credential that no longer exists and would keep ``_should_refresh``
+        # firing on every call (#726).
+        if new_expires_at:
+            meta_section["token_expires_at"] = new_expires_at
+        else:
+            meta_section.pop("token_expires_at", None)
         data["meta_ads"] = meta_section
 
         atomic_write_json(data, path)
@@ -732,11 +938,7 @@ def save_amazon_access_token(
         ConfigWriteError: the existing credentials.json is malformed;
             nothing is written.
     """
-    # Lazy import mirrors ``_save_meta_token`` and keeps the module import
-    # graph flat.
-    from mureo.core.atomic_json import atomic_write_json, load_existing_json
-
-    resolved = path if path is not None else _resolve_write_path()
+    resolved = path if path is not None else runtime_credentials_path()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(lock_path_for(resolved)):
         data = load_existing_json(resolved)
@@ -759,40 +961,6 @@ def save_amazon_access_token(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_default_path() -> Path:
-    """Resolve the default credentials.json path."""
-    return Path.home() / ".mureo" / "credentials.json"
-
-
-def _resolve_write_path() -> Path:
-    """Resolve where a ``path``-less credentials write should land.
-
-    The counterpart of :func:`_resolve_secret_store` for writers, shared
-    by the two token-refresh writers in this module
-    (:func:`save_amazon_access_token` and
-    :func:`refresh_meta_token_if_needed`) and mirrored by
-    :func:`mureo.auth_setup._resolve_write_path` for the third writer,
-    the interactive setup wizard's
-    :func:`mureo.auth_setup.save_credentials`: the loaders read through
-    the active ``RuntimeContext``'s ``SecretStore``, so a writer that
-    always targets :func:`_resolve_default_path` would write somewhere
-    the reader never consults whenever a ``mureo.runtime_context_factory``
-    relocates that store (#510).
-
-    Delegates to :func:`mureo.core.runtime_context.runtime_credentials_path`
-    — the same resolver the configure UI's write path goes through — so
-    the store-capability rules (declared ``credentials_write_path`` first,
-    then a built-in ``FilesystemSecretStore``'s ``path``, else the
-    default) have exactly one definition. With no factory registered it
-    returns :func:`_resolve_default_path` unchanged.
-
-    Imported lazily for the same reason as :func:`_resolve_secret_store`.
-    """
-    from mureo.core.runtime_context import runtime_credentials_path
-
-    return runtime_credentials_path(_resolve_default_path())
-
-
 def _resolve_secret_store(path: Path | None) -> SecretStore:
     """Pick the SecretStore that ``load_*_credentials`` should consult.
 
@@ -805,28 +973,27 @@ def _resolve_secret_store(path: Path | None) -> SecretStore:
       default file-backed store today, or whatever a registered
       ``mureo.runtime_context_factory`` entry-point returns).
 
-    Imported lazily to keep ``mureo.auth`` decoupled from
-    ``mureo.core.runtime_context``: if the resolver later wants to
-    reference an ``mureo.auth`` type, a top-level import here would
-    create a circular dependency.
+    Its counterpart for writers is
+    :func:`mureo.core.runtime_context.runtime_credentials_path`, which every
+    ``path``-less credentials writer calls (#510).
     """
     if path is not None:
         return FilesystemSecretStore(path=path)
-    from mureo.core.runtime_context import get_runtime_context
-
     return get_runtime_context().secret_store
 
 
 def _load_google_ads_from_env() -> GoogleAdsCredentials | None:
     """Load Google Ads credentials from environment variables."""
-    developer_token = os.environ.get("GOOGLE_ADS_DEVELOPER_TOKEN", "")
+    # GOOGLE_ADS_DEVELOPER_TOKEN is legacy and optional since 2026-09
+    # (#751); an empty value means "none", not "an empty token".
+    developer_token = os.environ.get("GOOGLE_ADS_DEVELOPER_TOKEN") or None
     client_id = os.environ.get("GOOGLE_ADS_CLIENT_ID", "")
     client_secret = os.environ.get("GOOGLE_ADS_CLIENT_SECRET", "")
     refresh_token = os.environ.get("GOOGLE_ADS_REFRESH_TOKEN", "")
     login_customer_id = os.environ.get("GOOGLE_ADS_LOGIN_CUSTOMER_ID")
     customer_id = os.environ.get("GOOGLE_ADS_CUSTOMER_ID") or login_customer_id
 
-    if not (developer_token and client_id and client_secret and refresh_token):
+    if not (client_id and client_secret and refresh_token):
         return None
 
     return GoogleAdsCredentials(

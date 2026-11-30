@@ -12,16 +12,13 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from mcp.types import TextContent
 
-from mureo.auth import (
-    create_google_ads_client,
-    load_google_ads_credentials,
-)
-from mureo.byod.runtime import byod_has
-from mureo.core.runtime_context import runtime_google_ads_customer_ids
-from mureo.mcp._client_factory import get_google_ads_client
+# Client / credential resolution lives in its own module; the names are
+# re-exported (``as`` form) because sibling modules import them from here.
+from mureo.mcp._google_ads_client import _NO_CREDS_MSG as _NO_CREDS_MSG
+from mureo.mcp._google_ads_client import _get_client as _get_client
+from mureo.mcp._google_ads_client import _no_google_creds as _no_google_creds
 from mureo.mcp._helpers import (
     _json_result,
-    _no_creds_result,
     _opt,
     _require,
     api_error_handler,
@@ -30,121 +27,8 @@ from mureo.mcp._tracking_preflight import (
     PreflightOutcome,
     google_ads_create_preflight,
 )
-from mureo.throttle import GOOGLE_ADS_THROTTLE, Throttler
 
 logger = logging.getLogger(__name__)
-
-_NO_CREDS_MSG = (
-    "Credentials not found. Set environment variables "
-    "(GOOGLE_ADS_DEVELOPER_TOKEN, GOOGLE_ADS_CLIENT_ID, "
-    "GOOGLE_ADS_CLIENT_SECRET, GOOGLE_ADS_REFRESH_TOKEN) "
-    "or configure ~/.mureo/credentials.json."
-)
-
-_throttler = Throttler(GOOGLE_ADS_THROTTLE)
-
-
-def _normalize_customer_id(value: str) -> str:
-    """Strip hyphens so membership checks are format-insensitive."""
-    return value.replace("-", "")
-
-
-def _resolve_customer_id(requested: str | None, default: str | None) -> str:
-    """Resolve and workspace-enforce the Google Ads ``customer_id`` (#411).
-
-    Every Google Ads tool funnels through ``_get_client``, which takes
-    ``customer_id`` as a free caller argument while the (possibly shared)
-    developer token + OAuth can reach every managed account. This binds
-    the EFFECTIVE id — explicit argument or credentials default alike —
-    to the active client's allow-list, mirroring Search Console's
-    ``site_url`` enforcement (#375):
-
-    - **Not tenant-scoped** (:func:`runtime_google_ads_customer_ids` →
-      ``None``): unchanged — argument wins, credentials default
-      (``customer_id`` then ``login_customer_id``) second, missing both is
-      an error.
-    - **Tenant-scoped**: an out-of-set value is refused (fail-closed,
-      hyphen-insensitive). No usable value — including a credentials
-      default that is not in the set, the common case when only the
-      operator's MCC ``login_customer_id`` is present — resolves to the
-      single configured account, or is refused when several are configured
-      (ambiguous) or none are (fail-fast).
-    """
-    allowed = runtime_google_ads_customer_ids()
-    if allowed is None:
-        customer_id = requested or default
-        if not customer_id:
-            raise ValueError(
-                "customer_id is required. Provide it as a parameter or "
-                "configure it in ~/.mureo/credentials.json via mureo auth "
-                "setup."
-            )
-        return str(customer_id)
-    if not allowed:
-        raise ValueError(
-            "Google Ads is not configured for this client. Configure the "
-            "client's account before querying it."
-        )
-    normalized_allowed = {_normalize_customer_id(entry) for entry in allowed}
-    if requested:
-        if _normalize_customer_id(str(requested)) not in normalized_allowed:
-            raise ValueError(
-                f"customer_id {requested!r} is not one of this client's "
-                "configured accounts and was refused."
-            )
-        return str(requested)
-    if default and _normalize_customer_id(str(default)) in normalized_allowed:
-        return str(default)
-    if len(allowed) == 1:
-        return next(iter(allowed))
-    raise ValueError(
-        "customer_id is required: this client has multiple configured "
-        "accounts — pass one of them explicitly."
-    )
-
-
-def _get_client(arguments: dict[str, Any]) -> Any:
-    """Load credentials and create a client.
-
-    Resolution order for customer_id:
-    1. Explicit customer_id in tool arguments
-    2. creds.customer_id from credentials.json
-    3. creds.login_customer_id as fallback (legacy credentials without
-       a separate customer_id field)
-
-    In BYOD mode (``~/.mureo/byod/manifest.json`` registers google_ads),
-    no credentials are required and a CSV-backed client is returned.
-
-    Returns None on auth error (real mode only).
-    """
-    if byod_has("google_ads"):
-        customer_id = _opt(arguments, "customer_id") or "byod"
-        return get_google_ads_client(
-            creds=None, customer_id=customer_id, throttler=_throttler
-        )
-
-    creds = load_google_ads_credentials()
-    if creds is None:
-        return None
-
-    # getattr, not attribute access: the default must not be evaluated
-    # eagerly against credential objects that lack the field (the old
-    # ``or``-chain short-circuited when an explicit id was passed).
-    customer_id = _resolve_customer_id(
-        _opt(arguments, "customer_id"),
-        getattr(creds, "customer_id", None)
-        or getattr(creds, "login_customer_id", None),
-    )
-    if not str(customer_id).replace("-", "").isdigit():
-        raise ValueError(
-            f"Invalid customer_id format: {customer_id} (must be numeric, hyphens allowed)"
-        )
-    return create_google_ads_client(creds, customer_id, throttler=_throttler)
-
-
-def _no_google_creds() -> list[TextContent]:
-    """Return a Google Ads credentials-not-found error."""
-    return _no_creds_result(_NO_CREDS_MSG)
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +38,7 @@ def _no_google_creds() -> list[TextContent]:
 
 @api_error_handler
 async def handle_campaigns_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_campaigns(status_filter=_opt(args, "status_filter"))
@@ -163,7 +47,7 @@ async def handle_campaigns_list(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_campaigns_get(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_campaign(_require(args, "campaign_id"))
@@ -172,7 +56,7 @@ async def handle_campaigns_get(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_campaigns_create(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {"name": _require(args, "name")}
@@ -186,7 +70,7 @@ async def handle_campaigns_create(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_campaigns_update(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {"campaign_id": _require(args, "campaign_id")}
@@ -200,7 +84,7 @@ async def handle_campaigns_update(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_campaigns_update_status(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.update_campaign_status(
@@ -211,7 +95,7 @@ async def handle_campaigns_update_status(args: dict[str, Any]) -> list[TextConte
 
 @api_error_handler
 async def handle_campaigns_diagnose(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.diagnose_campaign_delivery(_require(args, "campaign_id"))
@@ -225,7 +109,7 @@ async def handle_campaigns_diagnose(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ad_groups_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_ad_groups(
@@ -237,7 +121,7 @@ async def handle_ad_groups_list(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ad_groups_create(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -253,7 +137,7 @@ async def handle_ad_groups_create(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ad_groups_update(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {"ad_group_id": _require(args, "ad_group_id")}
@@ -272,7 +156,7 @@ async def handle_ad_groups_update(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ads_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_ads(
@@ -297,7 +181,7 @@ def _with_preflight_note(
 
 @api_error_handler
 async def handle_ads_create(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -326,7 +210,7 @@ async def handle_ads_create_display(args: dict[str, Any]) -> list[TextContent]:
     """Create a Responsive Display Ad. Image file paths are uploaded
     by the client before the ad is created.
     """
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -356,7 +240,7 @@ async def handle_ads_create_display(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ads_update(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -373,7 +257,7 @@ async def handle_ads_update(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_ads_update_status(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -392,7 +276,7 @@ async def handle_ads_update_status(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_keywords_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_keywords(
@@ -405,7 +289,7 @@ async def handle_keywords_list(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_keywords_add(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -418,7 +302,7 @@ async def handle_keywords_add(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_keywords_remove(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -431,7 +315,7 @@ async def handle_keywords_remove(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_keywords_suggest(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     seed = _require(args, "seed_keywords")
@@ -445,7 +329,7 @@ async def handle_keywords_suggest(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_keywords_diagnose(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.diagnose_keywords(_require(args, "campaign_id"))
@@ -454,7 +338,7 @@ async def handle_keywords_diagnose(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_negative_keywords_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_negative_keywords(_require(args, "campaign_id"))
@@ -463,7 +347,7 @@ async def handle_negative_keywords_list(args: dict[str, Any]) -> list[TextConten
 
 @api_error_handler
 async def handle_negative_keywords_add(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -481,7 +365,7 @@ async def handle_negative_keywords_add(args: dict[str, Any]) -> list[TextContent
 
 @api_error_handler
 async def handle_negative_placements_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_negative_placements(
@@ -493,7 +377,7 @@ async def handle_negative_placements_list(args: dict[str, Any]) -> list[TextCont
 
 @api_error_handler
 async def handle_negative_placements_add(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     # The level keys stay optional here on purpose: the client enforces
@@ -510,7 +394,7 @@ async def handle_negative_placements_add(args: dict[str, Any]) -> list[TextConte
 
 @api_error_handler
 async def handle_negative_placements_remove(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -529,7 +413,7 @@ async def handle_negative_placements_remove(args: dict[str, Any]) -> list[TextCo
 
 @api_error_handler
 async def handle_budget_get(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_budget(_require(args, "campaign_id"))
@@ -538,7 +422,7 @@ async def handle_budget_get(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_budget_update(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {"budget_id": _require(args, "budget_id")}
@@ -564,7 +448,7 @@ async def handle_budget_update(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_performance_report(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_performance_report(
@@ -576,7 +460,7 @@ async def handle_performance_report(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_search_terms_report(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.get_search_terms_report(
@@ -589,7 +473,7 @@ async def handle_search_terms_report(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_search_terms_review(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     kwargs: dict[str, Any] = {"campaign_id": _require(args, "campaign_id")}
@@ -605,7 +489,7 @@ async def handle_search_terms_review(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_auction_insights(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     campaign_id = _require(args, "campaign_id")
@@ -617,7 +501,7 @@ async def handle_auction_insights(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_cpc_detect_trend(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     campaign_id = _require(args, "campaign_id")
@@ -629,7 +513,7 @@ async def handle_cpc_detect_trend(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_device_analyze(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     campaign_id = _require(args, "campaign_id")
@@ -646,7 +530,7 @@ async def handle_device_analyze(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_assets_upload_image(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     file_path = _require(args, "file_path")
@@ -668,7 +552,7 @@ async def handle_assets_upload_image(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_image_assets_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_image_assets(limit=_opt(args, "limit", 100))
@@ -682,7 +566,7 @@ async def handle_image_assets_list(args: dict[str, Any]) -> list[TextContent]:
 
 @api_error_handler
 async def handle_asset_group_assets_list(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     result = await client.list_asset_group_assets(
@@ -694,7 +578,7 @@ async def handle_asset_group_assets_list(args: dict[str, Any]) -> list[TextConte
 
 @api_error_handler
 async def handle_asset_group_assets_replace(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {
@@ -709,7 +593,7 @@ async def handle_asset_group_assets_replace(args: dict[str, Any]) -> list[TextCo
 
 @api_error_handler
 async def handle_asset_group_images_replace(args: dict[str, Any]) -> list[TextContent]:
-    client = _get_client(args)
+    client = await _get_client(args)
     if client is None:
         return _no_google_creds()
     params: dict[str, Any] = {

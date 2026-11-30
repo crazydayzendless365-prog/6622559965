@@ -17,7 +17,8 @@ pairs aggregated across the requested account. ``baseline`` may be
 
 Failure modes:
 
-- :class:`NoCredentialsError` — credentials are unset in live mode.
+- :class:`NoCredentialsError` — credentials are unset in live mode
+  (raised by the shared openers in :mod:`mureo.client_factory`, #875).
   The adapter catches this and returns an empty anomaly tuple, since
   the absence of credentials is a configuration issue rather than an
   anomaly to report.
@@ -27,9 +28,11 @@ Failure modes:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from mureo import client_factory
 from mureo.analysis.anomaly_detector import CampaignMetrics
 from mureo.analytics.builtin._common import (
     google_row_metrics as _google_row_metrics,
@@ -37,21 +40,16 @@ from mureo.analytics.builtin._common import (
 from mureo.analytics.builtin._common import (
     meta_row_conversions as _meta_row_conversions,
 )
+
+# NoCredentialsError is defined with the shared opener (#875); imported here so
+# the adapters keep importing it from this module.
+from mureo.client_factory import AccountIdRefused, NoCredentialsError
 from mureo.context.state import load_conversion_action_types
+from mureo.google_ads._date_ranges import _get_comparison_date_ranges
+from mureo.meta_ads._period import previous_period
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-class NoCredentialsError(RuntimeError):
-    """Raised when the platform's credentials are missing.
-
-    Distinct subclass so the adapter can catch this case and return an
-    honest empty result rather than surfacing a noisy error to the
-    workflow. Subclasses signal other "cannot fetch this account, degrade
-    gracefully" conditions (see :class:`AccountNotAvailableError`) and are
-    caught by the same ``except NoCredentialsError`` in every adapter method.
-    """
 
 
 class DeliveryDataUnavailableError(RuntimeError):
@@ -69,8 +67,9 @@ class DeliveryDataUnavailableError(RuntimeError):
 class AccountNotAvailableError(NoCredentialsError):
     """The account cannot be fetched in the active workspace scope (#413/#435).
 
-    Raised when the #411 allow-list refuses the ``account_id`` (out-of-set,
-    empty allow-list, or an ambiguous multi-account default). A subclass of
+    Raised for a scope refusal — the #411 allow-list refuses the
+    ``account_id`` (out-of-set, empty allow-list, or an ambiguous
+    multi-account default) — and for a non-numeric Google Ads id. A subclass of
     :class:`NoCredentialsError` so every adapter's existing
     ``except NoCredentialsError`` renders the same graceful "not available"
     sentinel — a workspace-scope violation degrades like missing credentials
@@ -90,7 +89,7 @@ _GOOGLE_WINDOW_TO_PERIOD: dict[int, str] = {
     # overlaps (7d ⊂ 30d) or, for the 30d case, is literally identical to the
     # current window (baseline == current → ratio always 1.0 → no anomaly can
     # fire). Same non-overlapping period-over-period contract the rest of the
-    # analysis layer uses (google_ads/_analysis_constants,
+    # analysis layer uses (google_ads/_date_ranges,
     # meta_ads/_period, #134).
     7: "LAST_7_DAYS",
     14: "LAST_14_DAYS",
@@ -130,50 +129,24 @@ def _aggregate_google_metrics(
 
 
 def _open_google_ads_client(account_id: str) -> tuple[object, str]:
-    """Resolve credentials + open a Google Ads client (live or BYOD).
+    """Open a Google Ads client (live or BYOD) through the shared opener (#875).
 
-    Returns ``(client, resolved_account_id)`` — the resolved id (possibly
-    canonicalized) so callers label / look up conversions with the same value
-    the client was opened with (#435). A workspace-scope refusal raises
-    :class:`AccountNotAvailableError`.
+    Returns ``(client, resolved_account_id)`` — the resolved id so callers
+    label / look up conversions with the same value the client was opened
+    with (#435). Missing credentials raise :class:`NoCredentialsError`.
 
-    Workspace scoping (#411/#413): ``account_id`` is bound to the active
-    client's allow-list via ``_resolve_customer_id`` before use — a
-    non-tenant-scoped run passes it through unchanged, a tenant-scoped run
-    refuses an out-of-allow-list id (fail-closed). Enforcing here means a
-    future tool that wires a caller-supplied id into the AnalyticsModule
-    Protocol cannot silently bypass #411 scoping.
-
-    Raises :class:`NoCredentialsError` in live mode when credentials
-    are missing. BYOD mode is detected by the client factory itself
-    (``mureo.mcp._client_factory``), so this helper does not re-check
-    ``byod_has`` — keeping the BYOD branching in one place avoids
-    drift if the factory's policy changes.
-
-    Local imports defer auth / google_ads SDK loading until first use
-    so the registry import remains cheap. Test patch sites:
-    ``mureo.auth.load_google_ads_credentials`` and
-    ``mureo.mcp._client_factory.get_google_ads_client``.
+    The opener binds ``account_id`` to the workspace allow-list (#411/#413),
+    so a future tool that wires a caller-supplied id into the AnalyticsModule
+    Protocol cannot bypass scoping. Its :class:`AccountIdRefused` (a scope
+    refusal or a non-numeric id) becomes :class:`AccountNotAvailableError`,
+    which the adapters render as "not available" (#435). Any other
+    ``ValueError`` (credential loading, client construction) is a fault and
+    propagates unchanged.
     """
-    from mureo.auth import load_google_ads_credentials
-    from mureo.byod.runtime import byod_has
-    from mureo.mcp._client_factory import get_google_ads_client
-    from mureo.mcp._handlers_google_ads import _resolve_customer_id
-
-    # Bind the account to the workspace allow-list (#411/#413) before it
-    # reaches the client factory; a refusal degrades gracefully (#435).
     try:
-        account_id = _resolve_customer_id(account_id, None)
-    except ValueError as exc:
+        return client_factory.open_google_ads_client(account_id)
+    except AccountIdRefused as exc:
         raise AccountNotAvailableError(str(exc)) from exc
-
-    if byod_has("google_ads"):
-        return get_google_ads_client(creds=None, customer_id=account_id), account_id
-
-    creds = load_google_ads_credentials()
-    if creds is None:
-        raise NoCredentialsError("google_ads credentials not configured")
-    return get_google_ads_client(creds, account_id), account_id
 
 
 async def fetch_google_ads_metrics(
@@ -193,11 +166,8 @@ async def fetch_google_ads_metrics(
     fan-out is a follow-up; the trade-off is documented and tested
     in ``test_live_clients.py``.
     """
-    client, account_id = _open_google_ads_client(account_id)
-
-    # Local import defers the google_ads analysis module until first use (the
-    # registry import must stay cheap; see the module docstring).
-    from mureo.google_ads._analysis_constants import _get_comparison_date_ranges
+    # SDK import is ~1 s of CPU on first use; keep it off the event loop (#809)
+    client, account_id = await asyncio.to_thread(_open_google_ads_client, account_id)
 
     period_token = _GOOGLE_WINDOW_TO_PERIOD.get(window_days, "LAST_7_DAYS")
     # Non-overlapping, equal-length current/previous BETWEEN clauses. The Google
@@ -236,7 +206,8 @@ async def fetch_google_ads_performance_rows(
     :func:`fetch_google_ads_metrics` so the adapter renders a single
     sentinel headline rather than diverging on the same condition.
     """
-    client, account_id = _open_google_ads_client(account_id)
+    # SDK import is ~1 s of CPU on first use; keep it off the event loop (#809)
+    client, account_id = await asyncio.to_thread(_open_google_ads_client, account_id)
     rows: list[dict[str, object]] = await client.get_performance_report(  # type: ignore[attr-defined]
         period=period
     )
@@ -367,8 +338,8 @@ async def fetch_google_ads_per_campaign_metrics(
     Raises :class:`NoCredentialsError` uniformly with
     :func:`fetch_google_ads_metrics`.
     """
-    client, account_id = _open_google_ads_client(account_id)
-    from mureo.google_ads._analysis_constants import _get_comparison_date_ranges
+    # SDK import is ~1 s of CPU on first use; keep it off the event loop (#809)
+    client, account_id = await asyncio.to_thread(_open_google_ads_client, account_id)
 
     period_token = _GOOGLE_WINDOW_TO_PERIOD.get(window_days, "LAST_7_DAYS")
     current_period, baseline_period = _get_comparison_date_ranges(period_token)
@@ -434,7 +405,8 @@ async def fetch_google_ads_list(
     value (#435). Raises :class:`NoCredentialsError` in live mode when creds are
     missing.
     """
-    client, account_id = _open_google_ads_client(account_id)
+    # SDK import is ~1 s of CPU on first use; keep it off the event loop (#809)
+    client, account_id = await asyncio.to_thread(_open_google_ads_client, account_id)
     ads: list[dict[str, object]] = await client.list_ads()  # type: ignore[attr-defined]
     return ads, account_id
 
@@ -447,7 +419,7 @@ async def fetch_meta_ads_list(
     The resolved id is canonicalized to the ``act_`` form so the caller labels
     its :class:`CreativeAudit` with the canonical value (#435).
     """
-    client, account_id = _open_meta_ads_client(account_id)
+    client, account_id = await _open_meta_ads_client(account_id)
     ads: list[dict[str, object]] = await client.list_ads()  # type: ignore[attr-defined]
     return ads, account_id
 
@@ -460,8 +432,7 @@ async def fetch_meta_ads_per_campaign_metrics(
     """Per-campaign fan-out for Meta — parallel to
     :func:`fetch_google_ads_per_campaign_metrics`.
     """
-    client, account_id = _open_meta_ads_client(account_id)
-    from mureo.meta_ads._period import previous_period
+    client, account_id = await _open_meta_ads_client(account_id)
 
     current_period = _META_WINDOW_TO_PERIOD.get(window_days, "last_7d")
     baseline_period = previous_period(current_period)
@@ -528,49 +499,27 @@ def _aggregate_meta_metrics(
     )
 
 
-def _open_meta_ads_client(account_id: str) -> tuple[object, str]:
-    """Parallel to :func:`_open_google_ads_client` for Meta Ads.
+async def _open_meta_ads_client(account_id: str) -> tuple[object, str]:
+    """Open a Meta Ads client (live or BYOD) through the shared opener (#875).
 
     Returns ``(client, resolved_account_id)`` — the resolved id is
-    canonicalized to the ``act_`` form (tenant-scoped or not), so callers use
-    the same value the client was opened with (#435). A workspace-scope refusal
-    raises :class:`AccountNotAvailableError`.
+    canonicalized to the ``act_`` form, so callers label / look up
+    conversions with the same value the client was opened with (#435).
+    Missing credentials raise :class:`NoCredentialsError`. The opener
+    refreshes a file-sourced token near its expiry (#726), so an install
+    whose Meta traffic is analytics-only still renews it.
 
-    Workspace scoping (#411/#413): ``account_id`` is bound to the active
-    client's allow-list via ``_resolve_account_id`` before use — a
-    non-tenant-scoped run passes it through unchanged, a tenant-scoped run
-    refuses an out-of-allow-list id (fail-closed). Enforcing here means a
-    future tool that wires a caller-supplied id into the AnalyticsModule
-    Protocol cannot silently bypass #411 scoping.
+    The opener binds ``account_id`` to the workspace allow-list (#411/#413),
+    so a future tool that wires a caller-supplied id into the AnalyticsModule
+    Protocol cannot bypass scoping. Its :class:`AccountIdRefused` (a scope
+    refusal) becomes :class:`AccountNotAvailableError`, which the adapters
+    render as "not available" (#435). Any other ``ValueError`` (credential
+    loading, client construction) is a fault and propagates unchanged.
     """
-    from mureo.auth import load_meta_ads_credentials
-    from mureo.byod.runtime import byod_has
-    from mureo.mcp._client_factory import get_meta_ads_client
-    from mureo.mcp._handlers_meta_ads import (
-        _canonical_meta_account_id,
-        _resolve_account_id,
-    )
-
-    # Bind the account to the workspace allow-list (#411/#413) before it
-    # reaches the client factory; a refusal degrades gracefully (#435).
     try:
-        account_id = _resolve_account_id(account_id, None)
-    except ValueError as exc:
+        return await client_factory.open_meta_ads_client(account_id)
+    except AccountIdRefused as exc:
         raise AccountNotAvailableError(str(exc)) from exc
-
-    # Canonicalize to the ``act_`` form the Meta client requires. The
-    # tenant-scoped resolver already does this, but the non-scoped path returns
-    # the id verbatim — a bare id would otherwise raise a raw ValueError from
-    # the client factory, escaping the adapters' graceful handler (#435).
-    account_id = _canonical_meta_account_id(account_id)
-
-    if byod_has("meta_ads"):
-        return get_meta_ads_client(creds=None, account_id=account_id), account_id
-
-    creds = load_meta_ads_credentials()
-    if creds is None:
-        raise NoCredentialsError("meta_ads credentials not configured")
-    return get_meta_ads_client(creds, account_id), account_id
 
 
 async def fetch_meta_ads_metrics(
@@ -584,8 +533,7 @@ async def fetch_meta_ads_metrics(
     in live mode. Shares the per-campaign aggregation limitation
     documented on :func:`fetch_google_ads_metrics`.
     """
-    client, account_id = _open_meta_ads_client(account_id)
-    from mureo.meta_ads._period import previous_period
+    client, account_id = await _open_meta_ads_client(account_id)
 
     current_period = _META_WINDOW_TO_PERIOD.get(window_days, "last_7d")
     baseline_period = previous_period(current_period)
@@ -613,7 +561,7 @@ async def fetch_meta_ads_performance_rows(
     its :class:`PerformanceDiagnosis` with the same value the client was opened
     with (#435).
     """
-    client, account_id = _open_meta_ads_client(account_id)
+    client, account_id = await _open_meta_ads_client(account_id)
     rows: list[dict[str, object]] = await client.get_performance_report(  # type: ignore[attr-defined]
         period=period
     )

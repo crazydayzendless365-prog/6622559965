@@ -1,28 +1,50 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import math
-import re
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from google.ads.googleads.client import GoogleAdsClient
 from google.ads.googleads.errors import GoogleAdsException
 from google.protobuf.field_mask_pb2 import FieldMask as PbFieldMask
 
 if TYPE_CHECKING:
+    import re
+
     from google.oauth2.credentials import Credentials
 
     from mureo.throttle import Throttler
 
+from mureo.core import clock
+from mureo.google_ads._ads import _AdsMixin
+from mureo.google_ads._ads_display import _DisplayAdsMixin
 from mureo.google_ads._analysis import _AnalysisMixin
+from mureo.google_ads._api_version import GOOGLE_ADS_API_VERSION
+from mureo.google_ads._asset_groups import _AssetGroupsMixin
+from mureo.google_ads._asset_groups_images import _AssetGroupImagesMixin
 from mureo.google_ads._creative import _CreativeMixin
 from mureo.google_ads._diagnostics import _DiagnosticsMixin
-from mureo.google_ads._enum_names import AD_NETWORK_TYPE_MAP, map_enum_name
+from mureo.google_ads._enum_names import (
+    AD_NETWORK_TYPE_MAP,
+    SMART_BIDDING_STRATEGIES,
+    map_enum_name,
+)
+from mureo.google_ads._extensions import _ExtensionsMixin
 from mureo.google_ads._gaql_validator import (
     escape_string_literal as _gaql_escape_string_literal,
+)
+from mureo.google_ads._gaql_validator import (
+    format_between_clause as _gaql_format_between_clause,
+)
+from mureo.google_ads._gaql_validator import (
+    is_explicit_period_range as _gaql_is_explicit_period_range,
+)
+from mureo.google_ads._gaql_validator import (
+    parse_period_range as _gaql_parse_period_range,
+)
+from mureo.google_ads._gaql_validator import (
+    resolve_derived_date_range as _gaql_resolve_derived_date_range,
 )
 from mureo.google_ads._gaql_validator import (
     validate_date as _gaql_validate_date,
@@ -33,8 +55,11 @@ from mureo.google_ads._gaql_validator import (
 from mureo.google_ads._gaql_validator import (
     validate_id as _gaql_validate_id,
 )
+from mureo.google_ads._keywords import _KeywordsMixin
 from mureo.google_ads._media import _MediaMixin
 from mureo.google_ads._monitoring import _MonitoringMixin
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
+from mureo.google_ads._placements import _PlacementsMixin
 from mureo.google_ads.mappers import (
     BUDGET_DELIVERY_METHOD_MAP,
     BUDGET_PERIOD_MAP,
@@ -59,13 +84,6 @@ _VALID_STATUSES = frozenset({"ENABLED", "PAUSED", "REMOVED"})
 # by the Pro BudgetGuard on the Managed side; the OSS client only refuses
 # values so large they can only be a mistake.
 _MAX_BUDGET_AMOUNT_MICROS = 1_000_000_000_000_000
-_SMART_BIDDING_STRATEGIES = frozenset(
-    {
-        "MAXIMIZE_CONVERSIONS",
-        "TARGET_CPA",
-        "TARGET_ROAS",
-    }
-)
 _VALID_MATCH_TYPES = frozenset({"BROAD", "PHRASE", "EXACT"})
 _VALID_RECOMMENDATION_TYPES = frozenset(
     {
@@ -91,12 +109,6 @@ _VALID_RECOMMENDATION_TYPES = frozenset(
         "CALL_ASSET",
     }
 )
-_BETWEEN_PATTERN = re.compile(
-    r"BETWEEN\s+'(\d{4}-\d{2}-\d{2})'\s+AND\s+'(\d{4}-\d{2}-\d{2})'",
-    re.IGNORECASE,
-)
-
-_F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def _resolve_amount_micros(
@@ -159,19 +171,6 @@ def _resolve_amount_micros(
     return amount_micros
 
 
-def _resolve_budget_amount_micros(params: dict[str, Any]) -> int:
-    """Resolve/validate the required daily budget amount (legacy signature)."""
-    resolved = _resolve_amount_micros(
-        params,
-        amount_key="amount",
-        micros_key="amount_micros",
-        label="Daily budget",
-        required=True,
-    )
-    assert resolved is not None  # required=True never returns None
-    return resolved
-
-
 def _resolve_total_amount_micros(params: dict[str, Any]) -> int | None:
     """Resolve/validate the optional total (CUSTOM_PERIOD) budget amount."""
     return _resolve_amount_micros(
@@ -188,58 +187,6 @@ def _resolve_total_amount_micros(params: dict[str, Any]) -> int | None:
 # deliberately does not accept it.
 _VALID_BUDGET_PERIODS = frozenset({"DAILY", "CUSTOM_PERIOD"})
 
-
-def _wrap_mutate_error(label: str) -> Callable[[_F], _F]:
-    """Decorator that logs GoogleAdsException details and re-raises a
-    RuntimeError whose message includes the specific API error detail.
-
-    Including the API detail (e.g. "bid below minimum", "invalid asset
-    format", etc.) lets agents see the actual reason their request was
-    rejected rather than a generic "An error occurred..." message.
-    """
-
-    def decorator(fn: _F) -> _F:
-        @functools.wraps(fn)
-        async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                return await fn(self, *args, **kwargs)
-            except GoogleAdsException as exc:
-                detail = self._extract_error_detail(exc)
-                logger.error(
-                    "%s failed: %s (campaign=%s)",
-                    label,
-                    detail,
-                    args[0] if args else kwargs,
-                )
-                # Return a specific hint for RESOURCE_NOT_FOUND, but
-                # still append the API detail so the resource name or
-                # other context surfaces in the error message.
-                if self._has_error_code(exc, "mutate_error", "RESOURCE_NOT_FOUND"):
-                    raise RuntimeError(
-                        f"{label} failed: The specified resource was not found. "
-                        "Please verify the ID is correct. "
-                        "Retrieve the latest ID using a list tool "
-                        f"(e.g., ads.list) and try again. Details: {detail}"
-                    ) from exc
-                raise RuntimeError(
-                    f"An error occurred while processing {label}: {detail}"
-                ) from exc
-
-        return wrapper  # type: ignore[return-value]
-
-    return decorator
-
-
-# Import after _wrap_mutate_error definition (avoid circular import)
-from mureo.google_ads._ads import _AdsMixin  # noqa: E402
-from mureo.google_ads._ads_display import _DisplayAdsMixin  # noqa: E402
-from mureo.google_ads._asset_groups import _AssetGroupsMixin  # noqa: E402
-from mureo.google_ads._asset_groups_images import (  # noqa: E402
-    _AssetGroupImagesMixin,
-)
-from mureo.google_ads._extensions import _ExtensionsMixin  # noqa: E402
-from mureo.google_ads._keywords import _KeywordsMixin  # noqa: E402
-from mureo.google_ads._placements import _PlacementsMixin  # noqa: E402
 
 # Threshold ratio for warning when search partner CPA exceeds Google Search CPA
 PARTNER_CPA_WARNING_RATIO: float = 2.0
@@ -310,10 +257,15 @@ class GoogleAdsApiClient(  # type: ignore[misc]
         self,
         credentials: Credentials,
         customer_id: str,
-        developer_token: str,
+        developer_token: str | None = None,
         login_customer_id: str | None = None,
         throttler: Throttler | None = None,
     ) -> None:
+        # developer_token is legacy since 2026-09: Google stopped issuing
+        # tokens, the header is ignored by the API servers, and API access
+        # is a property of the Cloud project that issued the OAuth client.
+        # It is still forwarded when an older credentials file carries one.
+
         # login_customer_id resolution order:
         # 1. Explicitly provided value
         # 2. customer_id itself (fallback for standalone accounts)
@@ -322,6 +274,10 @@ class GoogleAdsApiClient(  # type: ignore[misc]
             credentials=credentials,
             developer_token=developer_token,
             login_customer_id=resolved_login_id,
+            # Pinned, never the library default: mureo imports the
+            # ``google.ads.googleads.v25`` enums and types directly, so the
+            # services must speak the same version (see _api_version).
+            version=GOOGLE_ADS_API_VERSION,
         )
         self._customer_id = customer_id.replace("-", "")
         self._throttler = throttler
@@ -505,7 +461,13 @@ class GoogleAdsApiClient(  # type: ignore[misc]
     ) -> None:
         """Validate compatibility between shared budgets and smart bidding strategies."""
         self._validate_id(budget_id, "budget_id")
-        if bidding_strategy.upper() not in _SMART_BIDDING_STRATEGIES:
+        # Google Ads Help 6263057 ("About shared budgets") lists Maximize
+        # clicks in the same group as the Smart Bidding strategies: its status
+        # "might" show as misconfigured on a shared budget. MAXIMIZE_CLICKS is
+        # still not refused here because it is the default strategy of
+        # create_campaign, and refusing it would break the default create
+        # path on any shared budget.
+        if bidding_strategy.upper() not in SMART_BIDDING_STRATEGIES:
             return
         query = f"""
             SELECT campaign_budget.explicitly_shared
@@ -516,9 +478,15 @@ class GoogleAdsApiClient(  # type: ignore[misc]
         for row in response:
             if row.campaign_budget.explicitly_shared:
                 raise ValueError(
-                    f"Bidding strategy {bidding_strategy} is not compatible with shared budgets. "
-                    "Create an individual budget with budget.create, or "
-                    "select MAXIMIZE_CLICKS/MANUAL_CPC strategy."
+                    f"Bidding strategy {bidding_strategy} on shared budget "
+                    f"{budget_id}: Google Ads reports a shared budget as "
+                    "misconfigured unless every campaign in it uses the same "
+                    "portfolio bid strategy, and mureo creates campaigns with "
+                    "standard (campaign-level) strategies only. Create an "
+                    "individual budget with google_ads_budget_create, or "
+                    "create the campaign with MANUAL_CPC and then attach it "
+                    "to the shared budget's portfolio bid strategy in Google "
+                    "Ads."
                 )
 
     async def create_campaign(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -769,8 +737,8 @@ class GoogleAdsApiClient(  # type: ignore[misc]
     ) -> dict[str, Any]:
         """Change campaign status
 
-        For REMOVED, use remove operation due to API constraints。
-        For ENABLED/PAUSED, use update operation to change status。
+        For REMOVED, use remove operation due to API constraints.
+        For ENABLED/PAUSED, use update operation to change status.
         """
         self._validate_id(campaign_id, "campaign_id")
         validated_status = self._validate_status(status)
@@ -1295,25 +1263,27 @@ class GoogleAdsApiClient(  # type: ignore[misc]
         """Return a GAQL date condition clause.
 
         Predefined period -> ``DURING LAST_7_DAYS`` format
-        Custom range -> ``BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'`` format
+        Derived period (``LAST_90_DAYS``) -> the explicit window it stands
+        for, because Google Ads has no 90-day constant (#717)
+        Custom range, in either spelling -> ``BETWEEN 'YYYY-MM-DD' AND
+        'YYYY-MM-DD'`` format:
+            ``YYYY-MM-DD..YYYY-MM-DD`` (the spelling Meta Ads takes too, #866)
+            ``BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD'`` (GAQL spelling)
 
         The return value can be used directly as ``WHERE segments.date {return_value}``.
         Every branch validates its components against the GAQL whitelist so
-        untrusted input (e.g. MCP handler parameters) cannot inject SQL.
+        untrusted input (e.g. MCP handler parameters) cannot inject SQL — the
+        ``BETWEEN`` clause is re-emitted from its parsed endpoints rather than
+        echoed back.
         """
         if not isinstance(period, str):
             raise ValueError(f"Invalid period: {period!r}")
 
-        if period.upper().startswith("BETWEEN"):
-            match = _BETWEEN_PATTERN.fullmatch(period.strip())
-            if match is None:
-                raise ValueError(
-                    f"Invalid BETWEEN clause: {period!r} "
-                    "(expected: BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD')"
-                )
-            start, end = match.group(1), match.group(2)
-            _gaql_validate_date(start, "period.start")
-            _gaql_validate_date(end, "period.end")
-            return f"BETWEEN '{start}' AND '{end}'"
+        if _gaql_is_explicit_period_range(period):
+            return _gaql_format_between_clause(*_gaql_parse_period_range(period))
+
+        derived = _gaql_resolve_derived_date_range(period, clock.server_now().date())
+        if derived is not None:
+            return derived
 
         return f"DURING {_gaql_validate_date_range_constant(period)}"

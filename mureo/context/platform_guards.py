@@ -71,7 +71,7 @@ elsewhere?":
   there is something to refuse and a caller to tell.
 - **The document arrived from elsewhere — never refuse.**
   ``write_state_file`` and everything funnelling through it
-  (``FilesystemStateStore.write_state``, mureo-agency's digest sync, a
+  (``FilesystemStateStore.write_state``, an out-of-tree writer's sync, a
   restored backup, an import), plus the tolerant parse in
   :mod:`mureo.context.state_codec` and the demo installer, which renders a
   scenario's STATE.json straight to disk. A whole document has no notion of
@@ -101,15 +101,28 @@ other way — flagging every plugin entry the guard had just accepted.
 One corner this does **not** defend: writing an explicit ``account_id=""``
 onto an entry that holds a known id silently reverts that entry to "unknown",
 because ``""`` is by contract free rather than taken. The MCP surface blocks
-it (schema ``minLength`` plus the handler's own check), so a caller reaching
-these functions from **outside** that gate — anything assembling
-``PlatformState`` from loosely-typed sources — must pass the entry's existing
-id, never ``""`` to mean "leave it alone".
+it for every writer but one (schema ``minLength`` plus the handler's own
+check); ``set_platform_not_collected`` accepts ``""`` on purpose (#794) and
+defends the corner itself, resolving a blank to the entry's known id BEFORE
+it calls this guard (see ``_account_id_for_not_collected`` in
+``platform_store``). A placeholder spelling (``"unknown"``, ``"n/a"``, … —
+see ``PLACEHOLDER_ACCOUNT_IDS``) reads as ``""`` since #793 and lands in the
+same corner: it is free, so the Python writers (``set_platform_metrics`` and
+its siblings in ``platform_store``) accept it onto a known-id entry and the
+entry turns unknown, exactly as it did before the fold when the string was
+read as a re-point to a never-taken account. The MCP tools over those
+writers refuse a placeholder outright (``_require_known_account_id``), and only
+``not_collected`` resolves it away. A caller reaching these functions from
+**outside** either
+gate — anything assembling ``PlatformState`` from loosely-typed sources —
+must pass the entry's existing id, never ``""`` or a placeholder to mean
+"leave it alone".
 """
 
 from __future__ import annotations
 
 import logging
+from importlib import metadata
 from typing import TYPE_CHECKING, Any
 
 from mureo.context.platform_accounts import (
@@ -119,6 +132,13 @@ from mureo.context.platform_accounts import (
     normalize_account_id,
     platform_keys_for_account,
 )
+from mureo.core.platform_keys import (
+    ANALYTICS_ENTRY_POINT_GROUP,
+    BUILTIN_PLATFORM_DISPLAY_NAMES,
+    PLUGIN_PLATFORM_PREFIX,
+    is_plugin_platform_key,
+)
+from mureo.core.providers.registry import PROVIDERS_ENTRY_POINT_GROUP
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -181,14 +201,6 @@ def reject_unusable_platform_key(platform: str) -> None:
     :func:`reject_unknown_platform_key`'s question (#609). Create-only; see
     :func:`guard_platform_entry_write`.
     """
-    # Imported lazily: ``mureo.core.__init__`` pulls in ``runtime_context`` ->
-    # ``state_store`` -> ``mureo.context.state``, which imports this module —
-    # a module-level import here would be a cycle.
-    from mureo.core.platform_keys import (
-        PLUGIN_PLATFORM_PREFIX,
-        is_plugin_platform_key,
-    )
-
     if not platform.strip():
         raise ValueError("platform must be a non-empty platform key")
     if platform != platform.strip():
@@ -235,15 +247,10 @@ def _provider_entry_points() -> tuple[Any, ...] | None:
     of the process (#633). Isolated as its own function so tests can pin the
     environment rather than monkeypatching ``importlib.metadata``.
     """
-    from importlib.metadata import entry_points
-
-    from mureo.analytics.registry import ANALYTICS_ENTRY_POINT_GROUP
-    from mureo.core.providers.registry import PROVIDERS_ENTRY_POINT_GROUP
-
     found: list[Any] = []
     for group in (PROVIDERS_ENTRY_POINT_GROUP, ANALYTICS_ENTRY_POINT_GROUP):
         try:
-            found.extend(entry_points(group=group))
+            found.extend(metadata.entry_points(group=group))
         except Exception as exc:  # noqa: BLE001 — see docstring: fail open
             logger.warning(
                 "platform key check: importlib.metadata.entry_points(group=%r) "
@@ -336,8 +343,8 @@ def reject_unknown_platform_key(platform: str) -> None:
       from another machine, an uninstalled bridge or a restored backup stays
       writable.
 
-    Refusing is what stops an agent inventing a key: ``logly_ads`` for a bridge
-    whose provider is ``logly_ads_context`` produced a second entry holding the
+    Refusing is what stops an agent inventing a key: ``acme_ads`` for a bridge
+    whose provider is ``acme_ads_context`` produced a second entry holding the
     same ad account, which the reporting view then summed (#609, the upstream
     cause of #606). This is deliberately not a rewrite — canonicalizing an
     unknown key would change the key the operator sees without saying so, which
@@ -348,12 +355,6 @@ def reject_unknown_platform_key(platform: str) -> None:
     Create-only, and fails open on an unreadable environment; see this module's
     docstring and :func:`guard_platform_entry_write`.
     """
-    from mureo.core.platform_keys import (
-        BUILTIN_PLATFORM_DISPLAY_NAMES,
-        PLUGIN_PLATFORM_PREFIX,
-        is_plugin_platform_key,
-    )
-
     if platform in BUILTIN_PLATFORM_DISPLAY_NAMES or is_plugin_platform_key(platform):
         return
     installed = installed_platform_names()
@@ -394,7 +395,7 @@ def _reject_account_already_taken(
 
     The join lives in :mod:`mureo.context.platform_accounts` — ``act_``
     tolerant, and treating an empty ``account_id`` as UNKNOWN rather than as a
-    value, because the tolerant read path synthesizes ``""`` for a missing one.
+    value, because both read paths synthesize ``""`` for a missing one (#881).
     """
     existing_keys = platform_keys_for_account(platforms, account_id)
     if not existing_keys:
@@ -453,7 +454,7 @@ def warn_on_duplicate_accounts(path: Path, doc: StateDocument) -> None:
 
     What this covers that they cannot: a writer that assembles a complete
     :class:`~mureo.context.models.StateDocument` itself and writes it wholesale
-    — mureo-agency's digest sync is the observed one — never calls
+    — an out-of-tree writer's sync is the observed one — never calls
     ``upsert_campaign`` / ``set_platform_metrics`` /
     ``set_conversion_action_types``, so the create-time guard never sees it.
     Every such writer still funnels through ``write_state_file``

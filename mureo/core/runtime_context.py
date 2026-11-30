@@ -18,22 +18,31 @@ can be wired before the refactor lands.
 the canonical value is the literal :data:`DEFAULT_WORKSPACE_ID`;
 alternate runtimes are free to use any other non-empty string. Empty
 strings are rejected at construction time.
+
+``notices`` carries free-text warnings an alternate runtime wants the
+agent to read rather than lose on stderr (#767). It is empty for the
+single-workspace default and is echoed by the context read tools in
+their response envelope only — never persisted.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
-from importlib.metadata import entry_points
+from importlib.metadata import EntryPoint, entry_points
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from mureo.core.knowledge_store import FilesystemKnowledgeStore, KnowledgeStore
-from mureo.core.secret_store import FilesystemSecretStore, SecretStore
-from mureo.core.state_store import FilesystemStateStore, StateStore
+from mureo.core.secret_store import (
+    FilesystemSecretStore,
+    SecretStore,
+    default_credentials_path,
+)
 from mureo.core.throttle_store import ProcessLocalThrottleStore, ThrottleStore
 
 if TYPE_CHECKING:
+    from mureo.core.state_store import StateStore
     from mureo.throttle import ThrottleConfig
 
 
@@ -42,15 +51,22 @@ if TYPE_CHECKING:
 #: :mod:`tests.core.test_runtime_context` so the value cannot drift.
 DEFAULT_WORKSPACE_ID = "default"
 
+#: Object reference of the default ``StateStore`` implementation, resolved the
+#: way an entry point is. ``mureo.core`` must not import ``mureo.context``
+#: at load time (the file-format layer sits above it, #863).
+DEFAULT_STATE_STORE_REF: Final[str] = "mureo.context.state_store:FilesystemStateStore"
+
 
 @dataclass(frozen=True)
 class RuntimeContext:
-    """Immutable bundle of pluggable backends + a workspace identifier.
+    """Immutable bundle of pluggable backends + a workspace identifier,
+    plus any free-text ``notices`` the runtime wants the agent to see.
 
     The dataclass is frozen so a context can be passed safely across
     threads / coroutines without races on its fields. The pointed-to
     stores are *not* required to be immutable — they encapsulate their
-    own concurrency story.
+    own concurrency story. ``notices`` is a tuple (not a list) for the
+    same reason: a mutable member would defeat the freeze.
     """
 
     secret_store: SecretStore
@@ -58,21 +74,44 @@ class RuntimeContext:
     knowledge_store: KnowledgeStore
     throttle_store: ThrottleStore
     workspace_id: str
+    #: Free-text notices an alternate runtime wants the agent to SEE — e.g.
+    #: "launched outside a client workspace while 3 clients are registered".
+    #: Echoed by the context read tools (``mureo_state_get`` /
+    #: ``mureo_strategy_get``) in their response envelope only; never
+    #: persisted. Empty for the single-workspace default.
+    notices: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """Reject empty / whitespace-only ``workspace_id``.
+        """Reject an empty / whitespace-only ``workspace_id`` and any
+        ``notices`` value that is not a tuple of non-blank strings.
 
         Matches the validation pattern used by
         :func:`mureo.core.providers.base.validate_provider_name` —
-        identifiers in this layer must be unambiguous strings.
+        identifiers in this layer must be unambiguous strings. A ``list``
+        of notices is refused rather than coerced: the dataclass is
+        frozen, and a mutable member would defeat that.
         """
         if not isinstance(self.workspace_id, str) or not self.workspace_id.strip():
             raise ValueError("workspace_id must be a non-empty, non-whitespace string")
+        if not isinstance(self.notices, tuple) or not all(
+            isinstance(notice, str) and notice.strip() for notice in self.notices
+        ):
+            raise ValueError("notices must be a tuple of non-empty strings")
 
 
 # ---------------------------------------------------------------------------
 # Default factory — wires the four file-backed defaults
 # ---------------------------------------------------------------------------
+
+
+def _load_default_state_store() -> Callable[..., StateStore]:
+    """Resolve :data:`DEFAULT_STATE_STORE_REF` with the entry-point loader."""
+    loaded: Callable[..., StateStore] = EntryPoint(
+        name="state_store",
+        value=DEFAULT_STATE_STORE_REF,
+        group=RUNTIME_CONTEXT_FACTORY_ENTRY_POINT_GROUP,
+    ).load()
+    return loaded
 
 
 def default_runtime_context(
@@ -94,15 +133,20 @@ def default_runtime_context(
     ``workspace_knowledge_path`` to enable it.
 
     Note: ``workspace`` here is the state-store directory (passed
-    through to :class:`FilesystemStateStore`), not the
+    through to :class:`~mureo.context.state_store.FilesystemStateStore`), not the
     :attr:`RuntimeContext.workspace_id` identifier. The factory fixes
     ``workspace_id`` at :data:`DEFAULT_WORKSPACE_ID`; callers that need
     a different identifier should construct the ``RuntimeContext``
     directly rather than going through this factory.
+
+    The state store is the one place ``mureo.core`` reaches up to
+    ``mureo.context``: by object reference
+    (:data:`DEFAULT_STATE_STORE_REF`), resolved here at call time, so the
+    import graph stays acyclic (#863).
     """
     return RuntimeContext(
         secret_store=FilesystemSecretStore(path=credentials_path),
-        state_store=FilesystemStateStore(workspace=workspace),
+        state_store=_load_default_state_store()(workspace=workspace),
         knowledge_store=FilesystemKnowledgeStore(
             operator_path=operator_knowledge_path,
             workspace_path=workspace_knowledge_path,
@@ -208,7 +252,7 @@ def reset_runtime_context() -> None:
     _cached_context = None
 
 
-def runtime_credentials_path(default: Path) -> Path:
+def runtime_credentials_path(default: Path | None = None) -> Path:
     """Return the credentials path the active ``RuntimeContext`` uses.
 
     Bridges the path-based configure-UI write functions (which take a
@@ -216,6 +260,17 @@ def runtime_credentials_path(default: Path) -> Path:
     runtime reads from, so an alternate backend registered via
     :data:`RUNTIME_CONTEXT_FACTORY_ENTRY_POINT_GROUP` is honored on
     *write* — not only on *read* (#194).
+
+    ``default`` is the caller's fallback location; ``None`` means
+    :func:`~mureo.core.secret_store.default_credentials_path`. Every
+    ``path``-less credentials writer — the two token-refresh writers in
+    ``mureo.auth`` and the setup wizard's ``mureo.auth_setup.save_credentials``
+    — calls this with no argument: the loaders read through the active
+    ``RuntimeContext``'s ``SecretStore``, so a writer that always targeted
+    the legacy default would write where the reader never looks whenever a
+    ``mureo.runtime_context_factory`` relocates that store (#510). The Amazon
+    tool manifest resolves its location the same way, so writer and reader
+    agree on it (#512 / #516).
 
     Resolution (in order):
 
@@ -250,27 +305,29 @@ def runtime_credentials_path(default: Path) -> Path:
     behavior — a packaging mistake is made visible rather than hidden
     behind a silent fall-back to the default location.
     """
+    fallback = default if default is not None else default_credentials_path()
     if not list(entry_points(group=RUNTIME_CONTEXT_FACTORY_ENTRY_POINT_GROUP)):
-        return default
+        return fallback
     store = get_runtime_context().secret_store
     declared = getattr(store, "credentials_write_path", None)
     if isinstance(declared, Path):
         return declared
     if isinstance(store, FilesystemSecretStore):
         return store.path
-    return default
+    return fallback
 
 
 def runtime_multi_account_auth() -> bool:
     """Return whether the active ``SecretStore`` is a multi-account backend.
 
     A backend whose credentials are operator-shared across many client
-    accounts (e.g. an agency plugin: one Google ``developer_token`` +
-    OAuth client, one Meta app, serving N clients whose
-    ``customer_id`` / ``account_id`` are supplied per-request out of
-    band) advertises this by exposing ``multi_account_auth = True`` on
-    its store. The configure-UI OAuth flow then persists only the
-    shared credentials and skips the per-account picker (#198).
+    accounts (e.g. an agency plugin: one Google OAuth client (plus the
+    optional legacy ``developer_token``), one Meta app, serving N
+    clients whose ``customer_id`` / ``account_id`` are supplied
+    per-request out of band) advertises this by exposing
+    ``multi_account_auth = True`` on its store. The configure-UI OAuth
+    flow then persists only the shared credentials and skips the
+    per-account picker (#198).
 
     Resolution mirrors :func:`runtime_credentials_path`:
 
@@ -298,9 +355,36 @@ def runtime_multi_account_auth() -> bool:
     return getattr(store, "multi_account_auth", False) is True
 
 
+def runtime_account_env_fallback_allowed() -> bool:
+    """Return whether credential loaders may fall back to account-bound
+    environment variables when the active ``SecretStore`` has no section.
+
+    Variables such as ``CHATGPT_ADS_API_KEY`` or ``AMAZON_ADS_*`` name one
+    ad account. A multi-account backend (see
+    :func:`runtime_multi_account_auth`) serves many accounts from one
+    process, and that process has one environment, so an account without
+    its own section would otherwise read another account's credentials
+    instead of failing with ``no_credentials`` (#1057).
+
+    The Google Ads, Meta Ads and Search Console loaders do not consult it:
+    on such a backend their credentials are operator-shared by design, and
+    the account each call reaches is bound to the client's allow-list
+    (:func:`runtime_google_ads_customer_ids` and its siblings, which fail
+    closed), including a ``GOOGLE_ADS_CUSTOMER_ID`` default.
+
+    Resolution is the negation of :func:`runtime_multi_account_auth`, so it
+    inherits that function's rules: no factory registered → ``True``
+    (single-account installs keep the fallback); a store declaring
+    ``multi_account_auth`` exactly ``True`` → ``False``; anything else →
+    ``True``. A registered-but-broken factory surfaces its
+    :class:`RuntimeContextFactoryError` here too.
+    """
+    return not runtime_multi_account_auth()
+
+
 def runtime_ui_plugin_credential_fields() -> dict[str, frozenset[str]] | None:
     """Return a per-provider allow-list of credential-field keys the
-    dashboard "Plugin credentials" section should render, or ``None``.
+    dashboard "Connection credentials" section should render, or ``None``.
 
     A multi-account backend whose per-account ids live in per-client
     config (not the operator-shared credential store) advertises this so
@@ -408,9 +492,7 @@ def runtime_search_console_sites() -> frozenset[str] | None:
     resolve/enforce ``site_url`` against this set — fail-closed for an
     out-of-set value, fail-fast when none is configured — mirroring how
     Google Ads binds ``customer_id`` from per-client config. Joins the
-    store-capability family of :func:`runtime_credentials_path` (#196),
-    :func:`runtime_multi_account_auth` (#198), and
-    :func:`runtime_ui_plugin_credential_fields` (#202).
+    store-capability family (#196, #198, #202).
 
     Resolution:
 
@@ -436,6 +518,13 @@ def runtime_search_console_sites() -> frozenset[str] | None:
       (not scoped). A single-account factory carries no shared-OAuth
       cross-client risk, so it keeps the unrestricted behavior; a usable
       allow-list still scopes it if one is declared.
+
+    Listed, with no credential source active: what the built-in connection
+    may reach, never an account only a serving plugin reaches; an empty set
+    makes the built-in tools refuse and name that plugin's family. Under
+    ``use_credential_source`` the handlers still check it in the source's
+    context, so while ``active_source_identity(platform)`` is set the backend
+    returns what that source may reach; a plugin's own client scopes itself.
     """
     return _runtime_account_allow_list("search_console_sites")
 
@@ -452,6 +541,13 @@ def runtime_meta_account_ids() -> frozenset[str] | None:
     enforces the effective id against it — fail-closed when a multi-account
     backend declares nothing. Entries may be ``act_``-prefixed or bare
     numeric; the handler compares prefix-insensitively.
+
+    Listed, with no credential source active: what the built-in connection
+    may reach, never an account only a serving plugin reaches; an empty set
+    makes the built-in tools refuse and name that plugin's family. Under
+    ``use_credential_source`` the handlers still check it in the source's
+    context, so while ``active_source_identity(platform)`` is set the backend
+    returns what that source may reach; a plugin's own client scopes itself.
     """
     return _runtime_account_allow_list("meta_account_ids")
 
@@ -463,6 +559,13 @@ def runtime_google_ads_customer_ids() -> frozenset[str] | None:
     Same shape and rationale as :func:`runtime_search_console_sites`; the
     store attribute is ``google_ads_customer_ids``. Entries may carry
     hyphens or not; the handler compares hyphen-insensitively.
+
+    Listed, with no credential source active: what the built-in connection
+    may reach, never an account only a serving plugin reaches; an empty set
+    makes the built-in tools refuse and name that plugin's family. Under
+    ``use_credential_source`` the handlers still check it in the source's
+    context, so while ``active_source_identity(platform)`` is set the backend
+    returns what that source may reach; a plugin's own client scopes itself.
     """
     return _runtime_account_allow_list("google_ads_customer_ids")
 

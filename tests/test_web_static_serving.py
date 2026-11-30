@@ -16,12 +16,10 @@ Security invariants enforced:
 from __future__ import annotations
 
 import json
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -33,32 +31,7 @@ from mureo.web.handlers import (
     _static_content_type,
 )
 from mureo.web.server import ConfigureWizard
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from http.client import HTTPResponse
-
-
-@pytest.fixture
-def wizard(tmp_path: Path) -> Iterator[ConfigureWizard]:
-    home = tmp_path / "home"
-    home.mkdir()
-    (home / ".claude").mkdir()
-    (home / ".claude" / "commands").mkdir()
-    (home / ".mureo").mkdir()
-    wiz = ConfigureWizard(home=home)
-    thread = threading.Thread(target=wiz.serve, daemon=True)
-    thread.start()
-    wiz.wait_until_ready(timeout=5.0)
-    try:
-        yield wiz
-    finally:
-        wiz.shutdown()
-        thread.join(timeout=2.0)
-
-
-def _get(wiz: ConfigureWizard, path: str) -> HTTPResponse:
-    return urllib.request.urlopen(f"http://127.0.0.1:{wiz.port}{path}", timeout=2.0)
+from tests.web_support import get_raw
 
 
 @pytest.mark.unit
@@ -82,11 +55,48 @@ class TestStaticAllowList:
             "app.js",
             "landing.js",
             "wizard.js",
+            "wizard_provider_choice.js",
+            "wizard_platforms.js",
+            "connector_url_row.js",
             "auth_wizards.js",
+            "plugin_disconnect.js",
+            "auth_wizards_plugin.js",
+            "wizard_install_slots.js",
+            "wizard_auth_queue.js",
+            "wizard_plugin_slot.js",
             "dashboard.js",
             "i18n.json",
         ):
             assert asset in _STATIC_ALLOWLIST
+
+    def test_app_html_loads_wizard_helpers_before_their_consumers(self) -> None:
+        """Each helper publishes a window global the file after it calls
+        into; app.html loads it first, the order tests/js/dom_harness.js
+        uses too."""
+        html = (
+            (Path(__file__).resolve().parent.parent / "mureo" / "_data" / "web")
+            .joinpath("app.html")
+            .read_text(encoding="utf-8")
+        )
+        choice = html.index("/static/wizard_provider_choice.js")
+        platforms = html.index("/static/wizard_platforms.js")
+        assert choice < platforms < html.index("/static/wizard.js")
+        auth_bundle = [
+            html.index(f"/static/{name}")
+            for name in (
+                "connector_url_row.js",
+                "auth_wizards_meta.js",
+                "auth_wizards_plugin.js",
+                "wizard_install_slots.js",
+                "wizard_auth_queue.js",
+                "wizard_plugin_slot.js",
+                "auth_wizards.js",
+            )
+        ]
+        assert auth_bundle == sorted(auth_bundle)
+        assert html.index("/static/plugin_disconnect.js") < html.index(
+            "/static/dashboard_plugins.js"
+        )
 
 
 @pytest.mark.unit
@@ -165,19 +175,19 @@ class TestServeStaticRoute:
     def test_allowed_asset_serves_with_correct_mime(
         self, wizard: ConfigureWizard, asset: str
     ) -> None:
-        resp = _get(wizard, f"/static/{asset}")
+        resp = get_raw(wizard, f"/static/{asset}")
         assert resp.status == 200
         ct = resp.headers["Content-Type"]
         assert ct == _static_content_type(asset)
 
     def test_unallowed_filename_returns_404(self, wizard: ConfigureWizard) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc:
-            _get(wizard, "/static/secret.txt")
+            get_raw(wizard, "/static/secret.txt")
         assert exc.value.code == 404
 
     def test_root_dir_traversal_returns_404(self, wizard: ConfigureWizard) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc:
-            _get(
+            get_raw(
                 wizard,
                 "/static/" + urllib.parse.quote("../../../etc/passwd"),
             )
@@ -185,19 +195,19 @@ class TestServeStaticRoute:
 
     def test_dotdot_in_path_returns_404(self, wizard: ConfigureWizard) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc:
-            _get(wizard, "/static/..")
+            get_raw(wizard, "/static/..")
         assert exc.value.code == 404
 
     def test_static_route_includes_security_headers(
         self, wizard: ConfigureWizard
     ) -> None:
-        resp = _get(wizard, "/static/app.html")
+        resp = get_raw(wizard, "/static/app.html")
         assert resp.headers["X-Frame-Options"] == "DENY"
         assert resp.headers["X-Content-Type-Options"] == "nosniff"
         assert "default-src 'none'" in resp.headers["Content-Security-Policy"]
 
     def test_static_route_body_is_valid_json(self, wizard: ConfigureWizard) -> None:
-        resp = _get(wizard, "/static/i18n.json")
+        resp = get_raw(wizard, "/static/i18n.json")
         body = resp.read()
         json.loads(body.decode("utf-8"))
 
@@ -207,7 +217,7 @@ class TestServeStaticRoute:
         wizard.static_dir = tmp_path / "empty"
         wizard.static_dir.mkdir(exist_ok=True)
         with pytest.raises(urllib.error.HTTPError) as exc:
-            _get(wizard, "/static/app.css")
+            get_raw(wizard, "/static/app.css")
         assert exc.value.code == 404
 
 

@@ -1,7 +1,7 @@
 """Bridging logic for ``mureo.web.oauth_bridge``.
 
 The OAuth bridge spawns a separate ``WebAuthWizard`` (in
-``mureo.cli.web_auth``) per provider, returns the consent URL, and
+``mureo.web.auth_wizard``) per provider, returns the consent URL, and
 runs a watcher thread that updates the parent configure-wizard
 session on completion. Every test in here MUST mock the spawned
 wizard — no real sub-server, no real socket bind, no network.
@@ -71,7 +71,7 @@ class TestOAuthHandoffResult:
 
 
 class _FakeWizard:
-    """Stand-in for ``mureo.cli.web_auth.WebAuthWizard`` — never binds."""
+    """Stand-in for ``mureo.web.auth_wizard.WebAuthWizard`` — never binds."""
 
     def __init__(
         self,
@@ -121,7 +121,9 @@ def patched_wizard_class() -> Iterator[Any]:
         instances.append(w)
         return w
 
-    with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory) as mock_cls:
+    with patch(
+        "mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory
+    ) as mock_cls:
         mock_cls.instances = instances  # type: ignore[attr-defined]
         yield mock_cls
 
@@ -230,7 +232,7 @@ class TestOAuthBridgeStartTimeout:
         def _factory(**kwargs: Any) -> _FakeWizard:
             return _FakeWizard(ready_timeout=True, **kwargs)
 
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             result = bridge.start(
                 provider="google", configure_wizard=fake_configure_wizard
             )
@@ -249,7 +251,7 @@ class TestOAuthBridgeStartTimeout:
             return w
 
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             bridge.start(provider="meta", configure_wizard=fake_configure_wizard)
         assert captured[0].shutdown_called is True
 
@@ -359,7 +361,7 @@ class TestWatcherCompletion:
             return w
 
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             bridge.start(
                 provider="google",
                 configure_wizard=fake_configure_wizard,
@@ -386,7 +388,7 @@ class TestWatcherCompletion:
             return w
 
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             bridge.start(
                 provider="meta",
                 configure_wizard=fake_configure_wizard,
@@ -414,7 +416,7 @@ class TestWatcherCompletion:
             return w
 
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             bridge.start(
                 provider="google",
                 configure_wizard=fake_configure_wizard,
@@ -429,7 +431,7 @@ class TestNoRealSubprocessOrSocket:
         self, fake_configure_wizard: MagicMock
     ) -> None:
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard") as mock_cls:
+        with patch("mureo.web.oauth_bridge.WebAuthWizard") as mock_cls:
             fake = _FakeWizard()
             mock_cls.return_value = fake
             bridge.start(provider="google", configure_wizard=fake_configure_wizard)
@@ -515,6 +517,81 @@ class TestStartPluginOAuth:
         finally:
             bridge.cancel("yahoo_ads")
 
+    def test_threads_token_headers(
+        self,
+        patched_wizard_class: Any,
+        fake_configure_wizard: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """A provider declaring ``token_headers`` has them pinned onto the
+        spec so the callback exchange sends them to the token endpoint."""
+        from mureo.core.providers import AccountOAuthConfig
+
+        config = AccountOAuthConfig(
+            authorize_url="https://broker.example.com/oauth/authorize",
+            token_url="https://broker.example.com/oauth/token",
+            client_id_field="client_id",
+            client_secret_field="client_secret",
+            target_field="refresh_token",
+            token_headers=(("X-Example", "abc"),),
+        )
+        bridge = OAuthBridge()
+        try:
+            result = bridge.start_plugin_oauth(
+                provider="broker_ads",
+                configure_wizard=fake_configure_wizard,
+                oauth_config=config,
+                client_id="CID",
+                client_secret="SECRET",
+                callback_url=self._CALLBACK_URL,
+                credentials_path=tmp_path / "creds.json",
+            )
+            spec = patched_wizard_class.instances[0].plugin_oauth
+            assert spec.token_headers == (("X-Example", "abc"),)
+            # Token-request headers never leak into the consent URL.
+            assert result.url is not None
+            assert "X-Example" not in result.url
+            assert "abc" not in result.url
+        finally:
+            bridge.cancel("broker_ads")
+
+    def test_threads_revoke_url_and_client_field_keys(
+        self,
+        patched_wizard_class: Any,
+        fake_configure_wizard: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """The spec carries ``revoke_url`` and the stored section's client
+        id/secret keys, so re-authentication can revoke the replaced token
+        with the client credentials it was issued to."""
+        from mureo.core.providers import AccountOAuthConfig
+
+        config = AccountOAuthConfig(
+            authorize_url="https://broker.example.com/oauth/authorize",
+            token_url="https://broker.example.com/oauth/token",
+            client_id_field="app_id",
+            client_secret_field="app_secret",
+            target_field="refresh_token",
+            revoke_url="https://broker.example.com/oauth/revoke",
+        )
+        bridge = OAuthBridge()
+        try:
+            bridge.start_plugin_oauth(
+                provider="broker_ads",
+                configure_wizard=fake_configure_wizard,
+                oauth_config=config,
+                client_id="CID",
+                client_secret="SECRET",
+                callback_url=self._CALLBACK_URL,
+                credentials_path=tmp_path / "creds.json",
+            )
+            spec = patched_wizard_class.instances[0].plugin_oauth
+            assert spec.revoke_url == "https://broker.example.com/oauth/revoke"
+            assert spec.client_id_field == "app_id"
+            assert spec.client_secret_field == "app_secret"
+        finally:
+            bridge.cancel("broker_ads")
+
     def test_builds_external_consent_url_and_pins_spec(
         self,
         patched_wizard_class: Any,
@@ -567,6 +644,8 @@ class TestStartPluginOAuth:
             assert spec.persist_values["oauth_callback_url"] == self._CALLBACK_URL
             # Token-endpoint auth style defaults to Basic (regression).
             assert spec.token_auth_style == "basic"
+            # No extra token-request headers unless declared.
+            assert spec.token_headers == ()
             assert spec.state  # non-empty CSRF nonce
             # The same state + redirect_uri are echoed into the consent URL.
             assert f"state={spec.state}" in result.url
@@ -611,7 +690,7 @@ class TestStartPluginOAuth:
             return w
 
         bridge = OAuthBridge()
-        with patch("mureo.cli.web_auth.WebAuthWizard", side_effect=_factory):
+        with patch("mureo.web.oauth_bridge.WebAuthWizard", side_effect=_factory):
             result = bridge.start_plugin_oauth(
                 provider="yahoo_ads",
                 configure_wizard=fake_configure_wizard,

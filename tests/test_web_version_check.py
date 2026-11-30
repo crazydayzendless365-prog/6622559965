@@ -20,8 +20,8 @@ from unittest.mock import patch
 import pytest
 
 from mureo.web import version_check
+from mureo.web.action_result import ActionResult
 from mureo.web.version_check import (
-    _reset_update_cache,
     check_for_updates,
     get_update_status,
     request_update_refresh,
@@ -29,14 +29,28 @@ from mureo.web.version_check import (
     stop_periodic_update_check,
 )
 
+#: The module-level cache globals and their cold (import-time) values.
+_COLD_CACHE: dict[str, Any] = {
+    "_cached_result": None,
+    "_cached_at_monotonic": 0.0,
+    "_refresh_in_progress": False,
+    "_refresh_thread": None,
+}
+
 
 @pytest.fixture(autouse=True)
-def _clean_update_cache() -> Any:
-    """Each case starts and ends with a cold module-level cache."""
+def _clean_update_cache(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Each case starts with a cold module-level cache and no poller.
 
-    _reset_update_cache()
+    The setup reset is what isolates the cases: every case begins from the
+    cold values regardless of what the previous one left behind.
+    """
+
+    stop_periodic_update_check()
+    for name, cold in _COLD_CACHE.items():
+        monkeypatch.setattr(version_check, name, cold)
     yield
-    _reset_update_cache()
+    stop_periodic_update_check()
 
 
 def _join_refresh(timeout: float = 5.0) -> None:
@@ -84,18 +98,20 @@ class TestCheckForUpdates:
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
-                return_value={"mureo-agency": "0.1.0"},
+                return_value={"mureo-acme-backend": "0.1.0"},
             ),
             patch(
                 "mureo.web.version_check._run_pip_report",
-                return_value=_report({"name": "mureo-agency", "version": "0.2.0"}),
+                return_value=_report(
+                    {"name": "mureo-acme-backend", "version": "0.2.0"}
+                ),
             ),
         ):
             result = check_for_updates()
         assert result["status"] == "ok"
         assert result["any_update"] is True
         assert result["packages"] == [
-            {"name": "mureo-agency", "installed": "0.1.0", "latest": "0.2.0"}
+            {"name": "mureo-acme-backend", "installed": "0.1.0", "latest": "0.2.0"}
         ]
 
     def test_scopes_query_to_installed_mureo_packages(self) -> None:
@@ -110,26 +126,26 @@ class TestCheckForUpdates:
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
-                return_value={"mureo-agency": "0.1.0", "mureo": "0.10.0"},
+                return_value={"mureo-acme-backend": "0.1.0", "mureo": "0.10.0"},
             ),
             patch("mureo.web.version_check._run_pip_report", side_effect=_capture),
         ):
             check_for_updates()
-        assert captured["packages"] == ["mureo", "mureo-agency"]
+        assert captured["packages"] == ["mureo", "mureo-acme-backend"]
 
     def test_filters_out_non_mureo_packages(self) -> None:
         """Report entries that are not mureo / mureo-* are dropped."""
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
-                return_value={"mureo-logly-bridge": "0.3.0"},
+                return_value={"mureo-acme-bridge": "0.3.0"},
             ),
             patch(
                 "mureo.web.version_check._run_pip_report",
                 return_value=_report(
                     {"name": "requests", "version": "2.31.0"},
                     {"name": "mureology", "version": "2.0.0"},  # prefix squatter
-                    {"name": "mureo-logly-bridge", "version": "0.4.0"},
+                    {"name": "mureo-acme-bridge", "version": "0.4.0"},
                 ),
             ),
         ):
@@ -137,7 +153,7 @@ class TestCheckForUpdates:
         assert result["status"] == "ok"
         assert result["any_update"] is True
         names = [pkg["name"] for pkg in result["packages"]]
-        assert names == ["mureo-logly-bridge"]
+        assert names == ["mureo-acme-bridge"]
 
     def test_mureo_itself_outdated_is_included(self) -> None:
         """The ``mureo`` core distribution is included when outdated."""
@@ -181,8 +197,8 @@ class TestCheckForUpdates:
         assert result == {"status": "ok", "any_update": False, "packages": []}
         mock_report.assert_not_called()
 
-    def test_pip_failure_degrades_to_error(self) -> None:
-        """When the scoped pip call fails (``None``), degrade to ``error``."""
+    def test_pip_failure_is_a_failed_result(self) -> None:
+        """When the scoped pip call fails (``None``), the check failed (#864)."""
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
@@ -191,31 +207,32 @@ class TestCheckForUpdates:
             patch("mureo.web.version_check._run_pip_report", return_value=None),
         ):
             result = check_for_updates()
-        assert result["status"] == "error"
-        assert result["any_update"] is False
-        assert result["packages"] == []
+        assert result == ActionResult.failed("update_check_failed")
 
     def test_malformed_entry_is_skipped_not_fatal(self) -> None:
         """An ``install`` entry missing metadata is dropped; valid ones surface."""
         report = {
             "version": "1",
             "install": [
-                {"metadata": {"name": "mureo-agency"}},  # no version
+                {"metadata": {"name": "mureo-acme-backend"}},  # no version
                 {"foo": "bar"},  # no metadata at all
-                {"metadata": {"name": "mureo-logly-bridge", "version": "0.4.0"}},
+                {"metadata": {"name": "mureo-acme-bridge", "version": "0.4.0"}},
             ],
         }
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
-                return_value={"mureo-agency": "0.1.0", "mureo-logly-bridge": "0.3.0"},
+                return_value={
+                    "mureo-acme-backend": "0.1.0",
+                    "mureo-acme-bridge": "0.3.0",
+                },
             ),
             patch("mureo.web.version_check._run_pip_report", return_value=report),
         ):
             result = check_for_updates()
         assert result["status"] == "ok"
         names = [pkg["name"] for pkg in result["packages"]]
-        assert names == ["mureo-logly-bridge"]
+        assert names == ["mureo-acme-bridge"]
 
     def test_constraint_pinned_downgrade_is_not_an_update(self) -> None:
         """``--upgrade`` can list a DOWNGRADE target when a pip constraint pins
@@ -240,12 +257,12 @@ class TestCheckForUpdates:
         with (
             patch(
                 "mureo.web.version_check._installed_mureo_versions",
-                return_value={"mureo-agency": "0.1.0"},
+                return_value={"mureo-acme-backend": "0.1.0"},
             ),
             patch(
                 "mureo.web.version_check._run_pip_report",
                 return_value=_report(
-                    {"name": "mureo-agency", "version": "not-a-version"}
+                    {"name": "mureo-acme-backend", "version": "not-a-version"}
                 ),
             ),
         ):
@@ -274,7 +291,7 @@ class TestRunPipReport:
             "mureo.web.version_check.subprocess.run",
             return_value=_completed(stdout='{"install": []}'),
         ) as mock_run:
-            version_check._run_pip_report(["mureo", "mureo-agency"])
+            version_check._run_pip_report(["mureo", "mureo-acme-backend"])
         args, kwargs = mock_run.call_args
         cmd = args[0]
         assert cmd[1:10] == [
@@ -289,7 +306,7 @@ class TestRunPipReport:
             "-",
         ]
         # Packages follow the ``--`` sentinel so a name can never be read as a flag.
-        assert cmd[-3:] == ["--", "mureo", "mureo-agency"]
+        assert cmd[-3:] == ["--", "mureo", "mureo-acme-backend"]
         assert kwargs["capture_output"] is True
         assert kwargs["text"] is True
         assert kwargs["check"] is False
@@ -394,16 +411,33 @@ class TestGetUpdateStatus:
         assert slow_calls == ["ran"]
 
     def test_error_result_is_cached_with_short_ttl(self) -> None:
-        """A degraded check is cached (so it is not retried every request)."""
+        """A failed check is cached (so it is not retried every request)."""
+        failed = ActionResult.failed("update_check_failed")
         with patch(
-            "mureo.web.version_check.check_for_updates",
-            return_value={"status": "error", "any_update": False, "packages": []},
+            "mureo.web.version_check.check_for_updates", return_value=failed
         ) as mock_check:
             assert get_update_status()["status"] == "checking"
             _join_refresh()
-            assert get_update_status()["status"] == "error"
+            assert get_update_status() == failed
             get_update_status()  # still within the error TTL
         mock_check.assert_called_once()
+
+    def test_error_result_expires_after_the_short_ttl(self) -> None:
+        """A failed check is retried after ``_ERROR_TTL_SECONDS``, long
+        before a success would be."""
+        failed = ActionResult.failed("update_check_failed")
+        with patch(
+            "mureo.web.version_check.check_for_updates", return_value=failed
+        ) as mock_check:
+            get_update_status()
+            _join_refresh()
+            with version_check._cache_lock:
+                version_check._cached_at_monotonic -= (
+                    version_check._ERROR_TTL_SECONDS + 1
+                )
+            assert get_update_status() == failed  # stale: returned, and re-run
+            _join_refresh()
+        assert mock_check.call_count == 2
 
     def test_stale_cache_triggers_one_background_refresh(self) -> None:
         """An expired cache serves the stale result and refreshes once."""

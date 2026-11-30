@@ -43,13 +43,13 @@ def _clear_runtime_context_cache() -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _pin_logly_bridge_installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One installed provider, ``logly_ads_context`` — the reported machine.
+def _pin_acme_bridge_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One installed provider, ``acme_ads_context``, and nothing else.
 
-    Pinned for every test here: this machine really does have that bridge
+    Pinned for every test here: a developer machine may have real bridges
     installed, so an unpinned test would pass without asserting anything.
     """
-    entries = (SimpleNamespace(name="logly_ads_context"),)
+    entries = (SimpleNamespace(name="acme_ads_context"),)
     monkeypatch.setattr(platform_guards, "_provider_entry_points", lambda: entries)
 
 
@@ -64,7 +64,7 @@ def _reported_state(path: Path) -> None:
             "version": "2",
             "last_synced_at": "2026-08-12T01:00:00+00:00",
             "platforms": {
-                "logly_ads": {
+                "acme_ads": {
                     "account_id": "1234567890",
                     "campaigns": [
                         {
@@ -86,7 +86,7 @@ def _reported_state(path: Path) -> None:
                         }
                     },
                 },
-                "logly_ads_context": {
+                "acme_ads_context": {
                     "account_id": "1234567890",
                     "totals": {
                         "spend": 4500.0,
@@ -118,8 +118,8 @@ class TestDryRunIsTheDefault:
 
         assert result.exit_code == 0, result.output
         out = result.output
-        assert "logly_ads" in out
-        assert "logly_ads_context" in out
+        assert "acme_ads" in out
+        assert "acme_ads_context" in out
         assert "1234567890" in out  # the ad account
         assert "2026-08-01T03:00:00+00:00" in out  # the bad entry's fetched_at
         assert "2026-08-12T03:00:00+00:00" in out  # the good entry's fetched_at
@@ -144,7 +144,7 @@ class TestDryRunIsTheDefault:
             state,
             {
                 "version": "2",
-                "platforms": {"logly_ads_context": {"account_id": "1234567890"}},
+                "platforms": {"acme_ads_context": {"account_id": "1234567890"}},
             },
         )
 
@@ -184,11 +184,12 @@ class TestAnUnreadableDocument:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
-                        "account_id": "1234567890",
-                        "campaigns": [{"campaign_id": "c-1"}],
-                    }
+                    "acme_ads": {"account_id": "1234567890", "campaigns": []}
                 },
+                # Still refused by the strict read: a decision record that is
+                # not an object (one missing its required fields no longer
+                # is, #882; nor is such a campaign, #881).
+                "decisions": ["d-1"],
             },
         )
 
@@ -199,7 +200,7 @@ class TestAnUnreadableDocument:
         assert "Traceback" not in result.output
         assert "Error:" in result.output
         assert str(state) in result.output
-        assert "Campaign is missing required field" in result.output
+        assert "decision record must be an object" in result.output
 
     def test_apply_on_a_schema_invalid_document_is_an_error_too(
         self, tmp_path: Path
@@ -212,11 +213,12 @@ class TestAnUnreadableDocument:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
-                        "account_id": "1234567890",
-                        "campaigns": [{"campaign_id": "c-1"}],
-                    }
+                    "acme_ads": {"account_id": "1234567890", "campaigns": []}
                 },
+                # Still refused by the strict read: a decision record that is
+                # not an object (one missing its required fields no longer
+                # is, #882; nor is such a campaign, #881).
+                "decisions": ["d-1"],
             },
         )
         before = state.read_bytes()
@@ -253,23 +255,24 @@ class TestAnUnreadableDocument:
         assert "Campaign is missing required field" in result.output
 
     def test_control_characters_in_the_parse_error_are_scrubbed(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The failing text comes out of STATE.json, so the exception carries
-        agent-writable content straight to a terminal."""
+        agent-writable content straight to a terminal.
+
+        No document the strict read refuses quotes its content any more
+        (#882 keeps a refused decision record instead of naming its bad
+        value), so the refusal is injected at the read boundary.
+        """
+        from mureo.cli import repair_cmd
+
         state = tmp_path / "STATE.json"
-        _write(
-            state,
-            {
-                "version": "2",
-                "platforms": {
-                    "logly_ads": {
-                        "account_id": "1234567890",
-                        "campaigns": [{"campaign_id": "c-1\x1b[2J\x07"}],
-                    }
-                },
-            },
-        )
+        _write(state, {"version": "2"})
+
+        def _refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise ValueError("status must be one of [...]; got 'x\x1b[2J\x07'")
+
+        monkeypatch.setattr(repair_cmd, "read_state_file", _refuse)
 
         result = _run("--state-file", str(state))
 
@@ -294,12 +297,12 @@ class TestApply:
 
         assert result.exit_code == 0, result.output
         payload = json.loads(state.read_text(encoding="utf-8"))
-        assert set(payload["platforms"]) == {"logly_ads_context"}
+        assert set(payload["platforms"]) == {"acme_ads_context"}
         backups = list(tmp_path.glob("STATE.json.bak.*"))
         assert len(backups) == 1
         assert str(backups[0]) in result.output
         restored = json.loads(backups[0].read_text(encoding="utf-8"))
-        assert set(restored["platforms"]) == {"logly_ads", "logly_ads_context"}
+        assert set(restored["platforms"]) == {"acme_ads", "acme_ads_context"}
 
     def test_apply_declines_when_the_answer_is_no(self, tmp_path: Path) -> None:
         state = tmp_path / "STATE.json"
@@ -347,7 +350,7 @@ class TestScope:
                 "version": "2",
                 "platforms": {
                     "google_ads": {"account_id": "1234567890"},
-                    "logly_ads_context": {"account_id": "1234567890"},
+                    "acme_ads_context": {"account_id": "1234567890"},
                 },
             },
         )
@@ -358,7 +361,7 @@ class TestScope:
         assert result.exit_code == 0, result.output
         assert state.read_bytes() == before
         assert "google_ads" in result.output
-        assert "logly_ads_context" in result.output
+        assert "acme_ads_context" in result.output
         # It says why mureo will not choose, rather than going silent.
         assert "mureo does not choose" in result.output
 
@@ -366,10 +369,10 @@ class TestScope:
         state = tmp_path / "STATE.json"
         _reported_state(state)
 
-        result = _run("--state-file", str(state), "--key", "logly_ads_context")
+        result = _run("--state-file", str(state), "--key", "acme_ads_context")
 
         assert result.exit_code == 1
-        assert "logly_ads_context" in result.output
+        assert "acme_ads_context" in result.output
         assert state.read_bytes()  # untouched
 
     def test_naming_an_absent_key_is_refused(self, tmp_path: Path) -> None:
@@ -388,17 +391,17 @@ class TestScope:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {"account_id": "1"},
-                    "logly_adz": {"account_id": "2"},
+                    "acme_ads": {"account_id": "1"},
+                    "acme_adz": {"account_id": "2"},
                 },
             },
         )
 
-        result = _run("--state-file", str(state), "--key", "logly_ads", "--apply", "-y")
+        result = _run("--state-file", str(state), "--key", "acme_ads", "--apply", "-y")
 
         assert result.exit_code == 0, result.output
         payload = json.loads(state.read_text(encoding="utf-8"))
-        assert set(payload["platforms"]) == {"logly_adz"}
+        assert set(payload["platforms"]) == {"acme_adz"}
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +420,7 @@ class TestThePreviewIsTrue:
     def test_a_solitary_entry_with_figures_is_reported_not_offered(
         self, tmp_path: Path
     ) -> None:
-        """#616. ``logly_ads_v2`` is not registered by the one pinned plugin,
+        """#616. ``acme_ads_v2`` is not registered by the one pinned plugin,
         but nothing in the document says it is wrong — so it is handed back."""
         state = tmp_path / "STATE.json"
         _write(
@@ -425,7 +428,7 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_v2": {
+                    "acme_ads_v2": {
                         "account_id": "1234567890",
                         "totals": {
                             "spend": 128000.0,
@@ -457,11 +460,11 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
+                    "acme_ads": {
                         "account_id": "1234567890",
                         "conversion_action_types": ["offsite_conversion.custom.90210"],
                     },
-                    "logly_ads_context": {"account_id": "1234567890"},
+                    "acme_ads_context": {"account_id": "1234567890"},
                 },
             },
         )
@@ -489,7 +492,7 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
+                    "acme_ads": {
                         "account_id": "1234567890",
                         "not_collected": {
                             "attempted_at": "2026-08-13T04:00:00+00:00",
@@ -524,7 +527,7 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
+                    "acme_ads": {
                         "account_id": "1234567890",
                         "not_collected": {
                             "attempted_at": "2026-08-13T04:00:00+00:00",
@@ -555,7 +558,7 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_v2": {
+                    "acme_ads_v2": {
                         "account_id": "1234567890",
                         "totals": {
                             "spend": 128000.0,
@@ -583,7 +586,7 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_v2": {
+                    "acme_ads_v2": {
                         "account_id": "1234567890",
                         "totals": {
                             "spend": 128000.0,
@@ -616,14 +619,14 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
+                    "acme_ads": {
                         "account_id": "1234567890",
                         "not_collected": {
                             "attempted_at": "2026-08-13T04:00:00+00:00",
                             "reason": "the access token expired",
                         },
                     },
-                    "logly_ads_context": {
+                    "acme_ads_context": {
                         "account_id": "1234567890",
                         "totals": {
                             "spend": 4500.0,
@@ -654,14 +657,14 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {
+                    "acme_ads": {
                         "account_id": "1234567890",
                         "not_collected": {
                             "attempted_at": "2026-08-13T04:00:00+00:00",
                             "reason": "the access token expired",
                         },
                     },
-                    "logly_ads_context": {
+                    "acme_ads_context": {
                         "account_id": "1234567890",
                         "totals": {
                             "spend": 4500.0,
@@ -705,9 +708,9 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {"account_id": "1111111111"},
-                    "logly_adz": {"account_id": "2222222222"},
-                    "logly_ads_context": {"account_id": "3333333333"},
+                    "acme_ads": {"account_id": "1111111111"},
+                    "acme_adz": {"account_id": "2222222222"},
+                    "acme_ads_context": {"account_id": "3333333333"},
                 },
             },
         )
@@ -719,7 +722,7 @@ class TestThePreviewIsTrue:
         assert "Found 2 platform entries" in out
         assert "other platform entry is left exactly as it is" not in out
         assert "other than the 2 this run removes" in out
-        assert "This run removes: logly_ads, logly_adz." in out
+        assert "This run removes: acme_ads, acme_adz." in out
 
     def test_one_entry_in_a_plan_keeps_the_plain_reassurance(
         self, tmp_path: Path
@@ -743,8 +746,8 @@ class TestThePreviewIsTrue:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads": {"account_id": "1234567890"},
-                    "logly_adz": {"account_id": "1234567890"},
+                    "acme_ads": {"account_id": "1234567890"},
+                    "acme_adz": {"account_id": "1234567890"},
                 },
             },
         )
@@ -786,14 +789,14 @@ def _both_keys_resolve_state(path: Path) -> None:
         {
             "version": "2",
             "platforms": {
-                "plugin:mureo-logly-bridge": {
+                "plugin:mureo-acme-bridge": {
                     "account_id": "1234567890",
                     "totals": {
                         "spend": 9000.0,
                         "fetched_at": "2026-08-01T03:00:00+00:00",
                     },
                 },
-                "logly_ads_context": {
+                "acme_ads_context": {
                     "account_id": "1234567890",
                     "totals": {
                         "spend": 4500.0,
@@ -803,6 +806,85 @@ def _both_keys_resolve_state(path: Path) -> None:
             },
         },
     )
+
+
+class TestAPlaceholderIdIsNotADuplicate:
+    """#793 — two platforms that both carry ``"unknown"`` are not one ad
+    account under two keys, so the command must not hand the operator the
+    ``--drop-duplicate`` instruction for them, and must not drop either entry
+    if the operator runs it anyway."""
+
+    def _state(self, path: Path) -> None:
+        _write(
+            path,
+            {
+                "version": "2",
+                "platforms": {
+                    "google_ads": {"account_id": "unknown"},
+                    "meta_ads": {"account_id": "unknown"},
+                },
+            },
+        )
+
+    def test_no_undecidable_group_and_no_drop_duplicate_hint(
+        self, tmp_path: Path
+    ) -> None:
+        from mureo.cli._repair_preview import undecidable_groups
+        from mureo.context.state import read_state_file
+
+        state = tmp_path / "STATE.json"
+        self._state(state)
+        assert undecidable_groups(read_state_file(state)) == ()
+
+        result = _run("--state-file", str(state))
+
+        assert result.exit_code == 0, result.output
+        assert "--drop-duplicate" not in result.output
+
+    def test_naming_one_entry_drops_nothing(self, tmp_path: Path) -> None:
+        state = tmp_path / "STATE.json"
+        self._state(state)
+        before = state.read_bytes()
+
+        result = _run(
+            "--state-file",
+            str(state),
+            "--key",
+            "meta_ads",
+            "--drop-duplicate",
+            "--apply",
+            "-y",
+        )
+
+        assert state.read_bytes() == before
+        assert "Removed the" not in result.output
+
+
+class TestAPlaceholderIdPrintsAsNoneRecorded:
+    """#793 — the preview agrees with the dashboard's ``account_known``: an
+    entry holding a placeholder names no ad account, so the CLI must not
+    print the placeholder as if it were one."""
+
+    def test_a_placeholder_prints_as_none_recorded(self, tmp_path: Path) -> None:
+        state = tmp_path / "STATE.json"
+        _write(
+            state,
+            {
+                "version": "2",
+                "platforms": {
+                    "acme_ads": {
+                        "account_id": "tbd",
+                        "totals": {"spend": 1.0},
+                    },
+                },
+            },
+        )
+
+        result = _run("--state-file", str(state))
+
+        assert result.exit_code == 0, result.output
+        assert "ad account:  (none recorded)" in result.output
+        assert "ad account:  tbd" not in result.output
 
 
 class TestChoosingWhichDuplicateToDrop:
@@ -827,7 +909,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
             "--apply",
             "-y",
         )
@@ -846,7 +928,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
             "--drop-duplicate",
         )
 
@@ -856,14 +938,14 @@ class TestChoosingWhichDuplicateToDrop:
         assert list(tmp_path.glob("STATE.json.bak*")) == []
         assert "this was a dry run" in result.output
         # It shows the evidence in the document, not just the key.
-        assert "logly_ads_context" in result.output
+        assert "acme_ads_context" in result.output
         assert "1234567890" in result.output
         # "Run the same command with --apply" has to name the SAME command:
         # the bare one would repair the whole document instead, and one
         # missing --drop-duplicate would do nothing at all.
         assert (
             f'mureo repair platform-key --state-file "{state}" '
-            f"--key plugin:mureo-logly-bridge --drop-duplicate --apply"
+            f"--key plugin:mureo-acme-bridge --drop-duplicate --apply"
         ) in result.output
 
     def test_apply_removes_the_named_entry_and_backs_up_first(
@@ -876,7 +958,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
             "--drop-duplicate",
             "--apply",
             "-y",
@@ -884,13 +966,13 @@ class TestChoosingWhichDuplicateToDrop:
 
         assert result.exit_code == 0, result.output
         payload = json.loads(state.read_text(encoding="utf-8"))
-        assert set(payload["platforms"]) == {"logly_ads_context"}
+        assert set(payload["platforms"]) == {"acme_ads_context"}
         backups = list(tmp_path.glob("STATE.json.bak.*"))
         assert len(backups) == 1
         restored = json.loads(backups[0].read_text(encoding="utf-8"))
         assert set(restored["platforms"]) == {
-            "plugin:mureo-logly-bridge",
-            "logly_ads_context",
+            "plugin:mureo-acme-bridge",
+            "acme_ads_context",
         }
 
     def test_apply_without_a_tty_still_declines(self, tmp_path: Path) -> None:
@@ -903,7 +985,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
             "--drop-duplicate",
             "--apply",
         )
@@ -927,7 +1009,7 @@ class TestChoosingWhichDuplicateToDrop:
         """A decision about which of two sets of figures is true is made by
         looking at ONE document. ``--all`` would apply it to documents the
         operator has not seen."""
-        result = _run("--all", "--key", "logly_ads_context", "--drop-duplicate")
+        result = _run("--all", "--key", "acme_ads_context", "--drop-duplicate")
 
         assert result.exit_code == 1
         assert "--all" in result.output
@@ -939,7 +1021,7 @@ class TestChoosingWhichDuplicateToDrop:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_context": {
+                    "acme_ads_context": {
                         "account_id": "1234567890",
                         "totals": {"spend": 10.0},
                     },
@@ -953,7 +1035,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "logly_ads_context",
+            "acme_ads_context",
             "--drop-duplicate",
             "--apply",
             "-y",
@@ -974,11 +1056,11 @@ class TestChoosingWhichDuplicateToDrop:
             {
                 "version": "2",
                 "platforms": {
-                    "plugin:mureo-logly-bridge": {
+                    "plugin:mureo-acme-bridge": {
                         "account_id": "1234567890",
                         "conversion_action_types": ["offsite_conversion.custom.90210"],
                     },
-                    "logly_ads_context": {"account_id": "1234567890"},
+                    "acme_ads_context": {"account_id": "1234567890"},
                 },
             },
         )
@@ -988,7 +1070,7 @@ class TestChoosingWhichDuplicateToDrop:
             "--state-file",
             str(state),
             "--key",
-            "plugin:mureo-logly-bridge",
+            "plugin:mureo-acme-bridge",
             "--drop-duplicate",
             "--apply",
             "-y",
@@ -1090,7 +1172,7 @@ class TestTheUndecidableBlockShowsTheEvidence:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_context": {"account_id": "1234567890"},
+                    "acme_ads_context": {"account_id": "1234567890"},
                     "google_ads": {
                         "account_id": "1234567890",
                         "totals": {
@@ -1105,7 +1187,7 @@ class TestTheUndecidableBlockShowsTheEvidence:
         result = _run("--state-file", str(state))
 
         assert result.exit_code == 0, result.output
-        body = _entry_lines(result.output, "logly_ads_context")
+        body = _entry_lines(result.output, "acme_ads_context")
         assert body[0].startswith("campaigns:")
         assert body[0].endswith("0")
         assert body[1] == "totals:      none stored"
@@ -1145,7 +1227,7 @@ class TestTheUndecidableBlockShowsTheEvidence:
             {
                 "version": "2",
                 "platforms": {
-                    "logly_ads_context": {
+                    "acme_ads_context": {
                         "account_id": "1234567890",
                         "not_collected": {
                             "attempted_at": "2026-08-13T04:00:00+00:00",
@@ -1166,7 +1248,7 @@ class TestTheUndecidableBlockShowsTheEvidence:
         result = _run("--state-file", str(state))
 
         assert result.exit_code == 0, result.output
-        body = _entry_lines(result.output, "logly_ads_context")
+        body = _entry_lines(result.output, "acme_ads_context")
         assert any("the access token expired" in line for line in body), body
 
     def test_the_command_that_records_the_decision_still_follows(
@@ -1200,7 +1282,7 @@ class TestUntrustedText:
             {
                 "version": "2",
                 "platforms": {
-                    "logly\x1b[2Jads": {
+                    "acme\x1b[2Jads": {
                         "account_id": "1\x07",
                         "totals": {"fetched_at": "2026\rlater"},
                     }

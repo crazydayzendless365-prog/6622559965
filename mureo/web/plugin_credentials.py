@@ -11,6 +11,11 @@ module is the small bridge between that declarative metadata and the
   JSON-serialisable description of each provider that declares
   non-empty ``account_credential_fields``. The configure-UI JS
   consumes this to render the form.
+- :func:`annotate_field_state` adds each field's stored state and the
+  provider's ``configured`` flag; :func:`plugin_platform_status` maps the
+  built-in platforms a provider declares ``serves_platform`` for to the
+  provider standing in for them, and :func:`plugin_provider_names` lists
+  the providers that have a descriptor.
 - :func:`save_plugin_credentials` persists one provider's values back
   to the secret store with three pieces of policy: unknown providers
   are rejected (no path for a stale UI to inject arbitrary top-level
@@ -27,8 +32,10 @@ sensitive, and the configure-UI layer honours it.
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from mureo.core.providers import (
@@ -36,14 +43,22 @@ from mureo.core.providers import (
     get_account_credential_fields,
     get_account_oauth_config,
     get_oauth_account_lister,
+    get_oauth_persist_hook,
+    get_serves_platform,
+    required_fields_stored,
 )
 from mureo.core.secret_store import FilesystemSecretStore, SecretStore
-from mureo.web._helpers import run_coroutine
+from mureo.web._helpers import run_best_effort_hook, run_coroutine
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterable
+    from pathlib import Path
 
-    from mureo.core.providers.credentials import AccountCredentialField
+    from mureo.core.providers.credentials import (
+        AccountCredentialField,
+        AccountOAuthConfig,
+    )
+    from mureo.core.providers.registry import ProviderEntry
 
 logger = logging.getLogger(__name__)
 
@@ -144,12 +159,21 @@ def list_plugin_credential_fields(
                     },
                     ...
                 ],
+                "oauth": None,
+                "serves_platform": "google_ads",
             }
 
         ``display_name`` and ``description`` on each field are the
         locale-resolved strings; the ``key`` is locale-independent.
+        ``oauth`` is the field-key block of an ``account_oauth``
+        declaration and ``serves_platform`` the built-in platform the
+        provider stands in for; both are ``None`` when undeclared.
         Providers without declared fields are skipped — they have
-        nothing for the operator to fill in.
+        nothing for the operator to fill in — and so is one whose
+        ``serves_platform`` / ``account_oauth`` declaration is malformed
+        (logged as a warning). Per-field ``configured`` /
+        ``value`` and the provider-level ``configured`` are added by
+        :func:`annotate_field_state`, which reads the store.
     """
     result: list[dict[str, Any]] = []
     for entry in sorted(default_registry, key=lambda e: e.name):
@@ -163,28 +187,125 @@ def list_plugin_credential_fields(
                 # Every declared field was scoped out — drop the card so
                 # the section shows no empty provider block.
                 continue
-        result.append(
-            {
-                "provider_name": entry.name,
-                # #236 — locale-resolve the section heading from an optional
-                # provider-declared ``display_name_i18n`` (read defensively;
-                # plugins that omit it keep the bare ``display_name`` in
-                # every locale). Same fallback chain as field labels (#186):
-                # ``i18n[locale] → i18n['en'] → display_name``.
-                "display_name": _resolve_localized(
-                    _heading_i18n(entry.provider_class), entry.display_name, locale
-                ),
-                "fields": [_field_to_dict(f, locale) for f in fields],
-                # OAuth descriptor (#201) — field *keys* only, never
-                # secret values; ``None`` for manual-entry providers so
-                # the UI shows no Authenticate button (regression-free).
-                "oauth": _oauth_to_dict(entry.provider_class),
-            }
-        )
+        try:
+            descriptor = _provider_descriptor(entry, fields, locale)
+        except (TypeError, ValueError) as exc:
+            # A malformed ``serves_platform`` / ``account_oauth`` drops that
+            # provider's card, not the whole list (and with it /api/status).
+            logger.warning("plugin declaration rejected: %s", exc)
+            continue
+        result.append(descriptor)
     return result
 
 
-def _oauth_to_dict(provider_class: type) -> dict[str, Any] | None:
+def _provider_descriptor(
+    entry: ProviderEntry, fields: tuple[AccountCredentialField, ...], locale: str
+) -> dict[str, Any]:
+    """One provider's entry of :func:`list_plugin_credential_fields`."""
+    return {
+        "provider_name": entry.name,
+        # #236 — locale-resolve the section heading from an optional
+        # provider-declared ``display_name_i18n`` (read defensively;
+        # plugins that omit it keep the bare ``display_name`` in
+        # every locale). Same fallback chain as field labels (#186):
+        # ``i18n[locale] → i18n['en'] → display_name``.
+        "display_name": _resolve_localized(
+            _heading_i18n(entry.provider_class), entry.display_name, locale
+        ),
+        "fields": [_field_to_dict(f, locale) for f in fields],
+        # OAuth descriptor (#201) — field *keys* only, never
+        # secret values; ``None`` for manual-entry providers so
+        # the UI shows no Authenticate button (regression-free).
+        "oauth": _oauth_to_dict(entry.provider_class, locale),
+        # The built-in platform the provider stands in for, so the
+        # configure UI can count that platform as configured and
+        # offer the provider as a connection choice.
+        "serves_platform": get_serves_platform(entry.provider_class),
+    }
+
+
+def annotate_field_state(plugins: list[dict[str, Any]], credentials_path: Path) -> None:
+    """Annotate each declared field with its stored state for pre-fill
+    after a configure restart (#224).
+
+    Per field: ``configured`` (a truthy value is stored) is always set;
+    a **non-secret** field additionally gets ``value`` (the stored value
+    verbatim, e.g. ``base_account_id`` / ``oauth_callback_url``). A
+    **secret** field NEVER ships its value — only the boolean — so a
+    secret never round-trips into the browser. The save side's
+    blank-keeps-stored contract is unchanged. Each provider then gets
+    ``configured`` from :func:`plugin_is_configured`, the one place that
+    rule is computed.
+    """
+    store = FilesystemSecretStore(path=credentials_path)
+    for plugin in plugins:
+        saved = store.load(plugin["provider_name"])
+        for field in plugin.get("fields", []):
+            stored = saved.get(field["key"])
+            field["configured"] = bool(stored)
+            if field["configured"] and not field.get("secret"):
+                field["value"] = str(stored)
+        plugin["configured"] = plugin_is_configured(plugin)
+
+
+def plugin_is_configured(plugin: Mapping[str, Any]) -> bool:
+    """True when every required field of an annotated descriptor is stored.
+
+    The same rule the card's per-field marks add up to: a provider whose
+    required fields (after field scoping) are all ``configured`` has
+    everything it declared it needs. A descriptor with no required field is
+    never "configured" — there is nothing to have been saved. The
+    combination rule is :func:`mureo.core.providers.required_fields_stored`,
+    which the MCP server's platform routing shares; the server applies it
+    to the workspace's section as ``SecretStore.load`` returns it, without
+    this card's field scoping.
+    """
+    return required_fields_stored(
+        (bool(f.get("required")), bool(f.get("configured")))
+        for f in plugin.get("fields", [])
+    )
+
+
+def plugin_platform_status(
+    plugins: Iterable[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Map each served built-in platform to the provider standing in for it.
+
+    ``{"google_ads": {"provider_name": ..., "display_name": ...,
+    "configured": bool}, ...}`` for every descriptor that declares
+    ``serves_platform``; platforms nobody serves are absent. When two
+    providers declare the same platform, a configured one wins over an
+    unconfigured one, and otherwise the first by provider name (the input
+    order) — the operator sees the provider that is actually working.
+    """
+    status: dict[str, dict[str, Any]] = {}
+    for plugin in plugins:
+        platform = plugin.get("serves_platform")
+        if not platform:
+            continue
+        candidate = {
+            "provider_name": plugin["provider_name"],
+            "display_name": plugin["display_name"],
+            "configured": plugin_is_configured(plugin),
+        }
+        current = status.get(platform)
+        if current is None or (candidate["configured"] and not current["configured"]):
+            status[platform] = candidate
+    return status
+
+
+def plugin_provider_names(plugins: Iterable[Mapping[str, Any]]) -> list[str]:
+    """The provider name of every descriptor, sorted.
+
+    A provider without a descriptor (not registered, e.g. a bundled one
+    switched off by its ``MUREO_DISABLE_*`` gate) is absent, so a surface
+    that needs that provider's own credential card can tell it would have
+    nothing to render.
+    """
+    return sorted(plugin["provider_name"] for plugin in plugins)
+
+
+def _oauth_to_dict(provider_class: type, locale: str = "en") -> dict[str, Any] | None:
     """Return the provider's OAuth field-key mapping, or ``None``.
 
     Exposes only the three ``*_field`` key names so the configure UI can
@@ -198,6 +319,10 @@ def _oauth_to_dict(provider_class: type) -> dict[str, Any] | None:
     operator registers the exact loopback redirect URI the provider's
     OAuth server requires. Omitted entirely when no port is declared (the
     #216 default), keeping the block to its original three keys.
+
+    A provider that declares a ``callback_hint`` (#828) additionally gets
+    it, locale-resolved — see :func:`_callback_hint`. Omitted when unset so
+    the dashboard keeps its generic hint.
     """
     config = get_account_oauth_config(provider_class)
     if config is None:
@@ -220,14 +345,58 @@ def _oauth_to_dict(provider_class: type) -> dict[str, Any] | None:
     if config.accounts_field is not None:
         block["accounts_field"] = config.accounts_field
         block["has_account_lister"] = bool(get_oauth_account_lister(provider_class))
+    hint = _callback_hint(config, locale)
+    if hint is not None:
+        block["callback_hint"] = hint
     return block
+
+
+def _callback_hint(config: AccountOAuthConfig, locale: str) -> str | None:
+    """Return the provider's callback-URL hint for ``locale`` (#828).
+
+    ``None`` when the provider leaves ``callback_hint`` unset — or declares
+    a non-string by mistake — so the dashboard keeps its generic hint. ``""``
+    passes through untranslated: it means "render no hint row", and a
+    translation must not bring the row back. Any other string is resolved
+    through ``callback_hint_i18n`` with the same chain as field labels;
+    a non-Mapping table or a non-string entry is ignored.
+    """
+    base = config.callback_hint
+    if not isinstance(base, str):
+        return None
+    if base == "":
+        return ""
+    raw = config.callback_hint_i18n
+    table = (
+        {k: v for k, v in raw.items() if isinstance(v, str)}
+        if isinstance(raw, Mapping)
+        else {}
+    )
+    return _resolve_localized(table, base, locale)
+
+
+def _json_safe(value: Any) -> bool:
+    """True when ``value`` survives :func:`json.dumps`.
+
+    Extra keys from a plugin hook are passed through to the picker
+    endpoint, which serialises the whole row with ``send_json``. A single
+    value that cannot serialise would turn the account list into a 500 —
+    the exact failure mode the #336 handler exists to avoid — so the value
+    is dropped here and the row itself still reaches the operator.
+    """
+
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def list_oauth_accounts(
     provider_name: str,
     *,
     secret_store: SecretStore | None = None,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Enumerate the accounts a provider's OAuth token can reach (#336).
 
     Powers the post-auth account picker for a provider whose
@@ -235,7 +404,7 @@ def list_oauth_accounts(
     a ``list_oauth_accounts`` hook. The hook receives the provider's stored
     credentials section (so it can read the obtained token under
     ``target_field``) and returns one mapping per reachable account; this
-    function normalises each to ``{"id": ..., "name": ...}`` for the UI.
+    function pins ``id`` and ``name`` on each and passes the rest through.
 
     Args:
         provider_name: Snake_case registry key of the provider.
@@ -243,9 +412,14 @@ def list_oauth_accounts(
             :class:`FilesystemSecretStore` at ``~/.mureo/credentials.json``.
 
     Returns:
-        A list of ``{"id", "name"}`` dicts (``name`` falls back to ``id``).
-        Entries without a usable id are dropped — a malformed hook row
-        cannot inject a blank radio option.
+        A list of dicts carrying ``id``, ``name`` (``None`` when the plugin
+        gives none — the id is NOT copied in) plus any JSON-serialisable
+        extra keys the plugin returned, so a picker can show the currency,
+        the owning business or whatever else tells two identically named
+        accounts apart (#746). A value that cannot be serialised is dropped
+        from its row rather than failing the whole listing. Entries without
+        a usable id are dropped — a malformed hook row cannot inject a
+        blank radio option.
 
     Raises:
         UnknownProviderError: ``provider_name`` is not registered.
@@ -289,7 +463,7 @@ def list_oauth_accounts(
     # runs in-process with no timeout, so cancellation/timeout is the hook's
     # own responsibility (a ThreadingMixIn server confines a hang to this
     # request thread).
-    accounts: list[dict[str, str]] = []
+    accounts: list[dict[str, Any]] = []
     try:
         result: Any = lister(credentials)
         if inspect.isawaitable(result):
@@ -300,8 +474,19 @@ def list_oauth_accounts(
             acct_id = str(row.get("id", "")).strip()
             if not acct_id:
                 continue
-            name = str(row.get("name", "")).strip() or acct_id
-            accounts.append({"id": acct_id, "name": name})
+            raw_name = row.get("name")
+            # Every extra the plugin returned rides along, minus anything
+            # that cannot be JSON-encoded; ``id`` and ``name`` are then
+            # pinned to the normalised values the picker relies on.
+            account = {
+                key: value
+                for key, value in row.items()
+                if isinstance(key, str) and _json_safe(value)
+            }
+            account["id"] = acct_id
+            name = str(raw_name).strip() if raw_name is not None else ""
+            account["name"] = name or None
+            accounts.append(account)
     except Exception as exc:  # noqa: BLE001 — opaque hook; never 500.
         # Log the type only; the credentials section (token) must not leak
         # into logs through the exception's str().
@@ -314,6 +499,43 @@ def list_oauth_accounts(
             f"list_oauth_accounts failed for {provider_name!r}"
         ) from exc
     return accounts
+
+
+def notify_oauth_persisted(
+    provider_name: str,
+    credentials: Mapping[str, str],
+    credentials_path: Path,
+) -> None:
+    """Call the provider's ``on_oauth_persisted`` hook after the token is on disk.
+
+    The configure wizard's authorization-code callback calls this once,
+    right after it has written the obtained token into the provider's
+    section (#939). The hook gets a read-only view of that merged section
+    and the ``credentials.json`` path it was written to, so a sibling
+    section it derives lands in the same store. A plain form Save never
+    calls this. An unregistered provider or one without the hook is a
+    no-op.
+
+    Args:
+        provider_name: Snake_case registry key of the provider.
+        credentials: The merged section just written (includes the token
+            under ``target_field``).
+        credentials_path: The ``credentials.json`` the section was written to.
+    """
+    if provider_name not in default_registry:
+        return
+    hook = get_oauth_persist_hook(default_registry.get(provider_name).provider_class)
+    if hook is None:
+        return
+    view = MappingProxyType(dict(credentials))
+    # The token is already saved, so a failing hook is logged and the wizard
+    # still redirects to ``/done``.
+    run_best_effort_hook(
+        lambda: hook(view, credentials_path=credentials_path),
+        log=logger,
+        label="post-persist",
+        provider_name=provider_name,
+    )
 
 
 def multi_account_picker_scope() -> dict[str, frozenset[str]]:
@@ -561,8 +783,12 @@ __all__ = [
     "PluginCredentialsError",
     "RequiredFieldMissingError",
     "UnknownProviderError",
+    "annotate_field_state",
     "list_oauth_accounts",
     "list_plugin_credential_fields",
     "multi_account_picker_scope",
+    "notify_oauth_persisted",
+    "plugin_is_configured",
+    "plugin_platform_status",
     "save_plugin_credentials",
 ]

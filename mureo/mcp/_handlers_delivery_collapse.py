@@ -17,7 +17,7 @@ caller-supplied path), and the delivery rows come in as arguments.
 
 from __future__ import annotations
 
-import dataclasses
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from mureo.analysis.collapse_diagnosis import (
@@ -37,7 +37,14 @@ from mureo.analysis.delivery_collapse import (
 )
 from mureo.analysis.delivery_collapse_config import load_collapse_thresholds
 from mureo.core import clock
-from mureo.mcp._helpers import _json_result, _opt, _require
+from mureo.mcp._helpers import (
+    _failure_result,
+    _json_result,
+    _opt,
+    _require,
+    exception_text,
+    jsonable,
+)
 
 if TYPE_CHECKING:
     from datetime import date
@@ -45,24 +52,6 @@ if TYPE_CHECKING:
     from mcp.types import TextContent
 
     from mureo.analysis.delivery_collapse import DeliverySeries
-
-
-def _jsonable(value: Any) -> Any:
-    """Frozen dataclasses -> dicts, enums -> values, tuples -> lists."""
-    import enum
-
-    if isinstance(value, enum.Enum):
-        return value.value
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
-            field.name: _jsonable(getattr(value, field.name))
-            for field in dataclasses.fields(value)
-        }
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _jsonable(item) for key, item in value.items()}
-    return value
 
 
 def _coerce_int(value: Any, field: str) -> int:
@@ -90,8 +79,6 @@ def _parse_date_arg(arguments: dict[str, Any], field: str) -> date | None:
     raw = arguments.get(field)
     if not raw:
         return None
-    from datetime import datetime
-
     try:
         return datetime.strptime(str(raw), "%Y-%m-%d").date()  # noqa: DTZ007
     except ValueError as exc:
@@ -121,7 +108,7 @@ async def handle_delivery_collapse_check(
         series = _series_from_arguments(arguments)
         as_of = _parse_as_of(arguments)
     except ValueError as exc:
-        return _json_result({"error": str(exc), "signals": []})
+        return _failure_result("invalid_arguments", exception_text(exc), signals=[])
 
     thresholds, source = load_collapse_thresholds()
     signals = detect_delivery_collapses(series, thresholds=thresholds, as_of=as_of)
@@ -132,7 +119,7 @@ async def handle_delivery_collapse_check(
             "platform": arguments.get("platform"),
             "evaluated_campaigns": len(series),
             "baseline_source": BASELINE_SOURCE,
-            "thresholds": _jsonable(thresholds),
+            "thresholds": jsonable(thresholds),
             "thresholds_source": source,
             # The one state the detector has no opinion on: when every
             # campaign stops reporting at once, a total outage and a
@@ -143,7 +130,7 @@ async def handle_delivery_collapse_check(
             "unreported_days": (
                 max(0, (evaluated_through - reported).days - 1) if reported else 0
             ),
-            "signals": _jsonable(signals),
+            "signals": jsonable(signals),
         }
     )
 
@@ -213,7 +200,7 @@ async def handle_delivery_collapse_diagnose(
         changes = _changes_from_arguments(arguments)
         checks = _checks_from_arguments(arguments)
     except ValueError as exc:
-        return _json_result({"error": str(exc)})
+        return _failure_result("invalid_arguments", exception_text(exc))
 
     target = next((s for s in series if s.campaign_id == campaign_id), None)
     if target is None:
@@ -247,11 +234,11 @@ async def handle_delivery_collapse_diagnose(
             ),
         )
     except ValueError as exc:
-        return _json_result({"error": str(exc)})
+        return _failure_result("invalid_arguments", exception_text(exc))
 
-    payload = _jsonable(diagnosis)
+    payload = jsonable(diagnosis)
     payload["status"] = "ok"
-    payload["signal"] = _jsonable(signal)
+    payload["signal"] = jsonable(signal)
     return _json_result(payload)
 
 

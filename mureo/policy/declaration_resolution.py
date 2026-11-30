@@ -12,7 +12,8 @@ cap are resolved and reconciled:
 
 1. the built-in Google/Meta key scan (the module-level spellings below);
 2. an exact declaration (:mod:`mureo.policy.declarations`) — a plugin's
-   ``_meta`` keys, or mureo's own nested PATHS for a bridged surface;
+   ``_meta`` keys or nested paths, or mureo's own nested PATHS for a bridged
+   surface (the one declaration that sets ``scan_floor``);
 3. the best-effort pattern scan (:mod:`mureo.policy.pattern_scan`).
 
 Both functions return a frozen ``*Inputs`` record whose every channel is
@@ -30,19 +31,27 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from mureo.policy.currency_units import (
+    META_MINOR_UNIT_KEYS,
+    NO_CONVERSION_DIVISOR,
+    to_currency_units,
+)
 from mureo.policy.declarations import (
+    ArgumentPaths,
     BidDeclaration,
     BudgetDeclaration,
     _declared_amount,
     _saturate,
     _Unreadable,
-    declares_paths,
     raise_to_scan_floor,
     unreadable_key_label,
 )
 from mureo.policy.pattern_scan import scan_bid_amount, scan_budget_amount
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 __all__ = [
     "_BID_AMOUNT_KEYS",
@@ -68,8 +77,9 @@ __all__ = [
 _BUDGET_KEYS = ("daily_budget", "proposed_daily_budget", "amount")
 _CURRENT_BUDGET_KEYS = ("current_daily_budget", "current")
 #: Argument keys carrying a proposed *bid cap* (distinct from a spend budget).
-#: ``bid_amount`` is Meta's ad-set bid cap in account-currency minor units
-#: (meta_ads_ad_sets_create / _update). Deliberately scalar-only: the sibling
+#: ``bid_amount`` is Meta's ad-set bid cap, carried in account-currency MINOR
+#: units (meta_ads_ad_sets_create / _update) and converted out of them by the
+#: caller's ``minor_unit_divisor`` (#783). Deliberately scalar-only: the sibling
 #: ``bid_constraints`` dict carries a ``roas_average_floor`` (a min-ROAS floor,
 #: not a spend amount) and must NOT be read as a proposed bid.
 _BID_AMOUNT_KEYS = ("bid_amount",)
@@ -118,11 +128,37 @@ class _BudgetInputs:
     unreadable_key: str | None = None
 
 
+def _declared_channels(
+    arguments: dict[str, Any],
+    keys: Sequence[str | ArgumentPaths | None],
+    *,
+    micros: bool,
+    scan_floor: bool,
+) -> tuple[list[float | None], str | None]:
+    """Resolve each declared key in order; ``(values, None)`` or, at the first
+    unreadable one, ``([], label)`` with the label ``unreadable_key_label`` gives.
+
+    The one declared-channel loop :func:`_budget_inputs` and :func:`_bid_inputs`
+    share, so both families read a declaration through :func:`_declared_amount`
+    and stop at the same point.
+    """
+    resolved: list[float | None] = []
+    for key in keys:
+        declared = _declared_amount(
+            arguments, key, micros=micros, scan_floor=scan_floor
+        )
+        if isinstance(declared, _Unreadable):
+            return [], unreadable_key_label(declared, key)
+        resolved.append(declared)
+    return resolved, None
+
+
 def _budget_inputs(
     arguments: dict[str, Any],
     declaration: BudgetDeclaration | None,
     *,
     pattern_fallback: bool = False,
+    minor_unit_divisor: int = NO_CONVERSION_DIVISOR,
 ) -> _BudgetInputs:
     """Resolve the budget channels from declared keys, else the built-in scan.
 
@@ -144,12 +180,26 @@ def _budget_inputs(
     surface that let the overflow/NaN bypass exist in the first place. Mirrors
     the already-shipped declared path (#414), which denies on any unreadable
     declared key regardless of which cap reads it.
+
+    ``minor_unit_divisor`` (#783) converts Meta's minor-unit arguments into the
+    currency units the caps are written in. BUILT-IN path only: a declaring
+    plugin owns its argument vocabulary (and states its own unit through
+    ``micros``), while Meta's tools are built-in and never declared. The
+    finiteness check runs AFTER the division, exactly as it does for micros.
     """
     if declaration is None:
         channels: list[tuple[str, float | None]] = [
-            ("daily budget", _proposed_budget(arguments)),
+            (
+                "daily budget",
+                _proposed_budget(arguments, minor_unit_divisor=minor_unit_divisor),
+            ),
             ("current budget", _current_budget(arguments)),
-            ("lifetime budget", _proposed_lifetime_budget(arguments)),
+            (
+                "lifetime budget",
+                _proposed_lifetime_budget(
+                    arguments, minor_unit_divisor=minor_unit_divisor
+                ),
+            ),
             ("projected total daily budget", _projected_total(arguments)),
         ]
         for label, value in channels:
@@ -174,25 +224,22 @@ def _budget_inputs(
         return _BudgetInputs(
             proposed=proposed, current=current, lifetime=lifetime, total=total
         )
-    resolved: list[float | None] = []
-    for key in (
-        declaration.daily_key,
-        declaration.current_key,
-        declaration.lifetime_key,
-    ):
-        declared = _declared_amount(arguments, key, micros=declaration.micros)
-        if isinstance(declared, _Unreadable):
-            return _BudgetInputs(unreadable_key=unreadable_key_label(declared, key))
-        resolved.append(declared)
+    resolved, unreadable = _declared_channels(
+        arguments,
+        (declaration.daily_key, declaration.current_key, declaration.lifetime_key),
+        micros=declaration.micros,
+        scan_floor=declaration.scan_floor,
+    )
+    if unreadable is not None:
+        return _BudgetInputs(unreadable_key=unreadable)
     proposed, current, lifetime = resolved
-    if pattern_fallback and declares_paths(
-        declaration.daily_key, declaration.lifetime_key
-    ):
-        # A PATH declaration raises the floor, it does not replace the scan
-        # (#527) — unconditionally, whatever it resolved. See
+    if pattern_fallback and declaration.scan_floor:
+        # A declaration mureo wrote itself, into a schema it does not own,
+        # raises the floor rather than replacing the scan (#527) —
+        # unconditionally, whatever it resolved. See
         # :func:`raise_to_scan_floor` for why the earlier "only when nothing
-        # resolved" boundary under-enforced. Flat KEY declarations are
-        # untouched: they keep replacing the scan exactly as they always have.
+        # resolved" boundary under-enforced. A plugin's own declaration, flat
+        # key or path, replaces the scan: it owns that vocabulary (#868).
         scanned = scan_budget_amount(arguments)
         if scanned.unreadable_key is not None:
             # An exhausted scan still fails closed even though the declaration
@@ -237,12 +284,26 @@ def _budget_inputs(
     )
 
 
-def _proposed_budget(arguments: dict[str, Any]) -> float | None:
+def _proposed_budget(
+    arguments: dict[str, Any],
+    *,
+    minor_unit_divisor: int = NO_CONVERSION_DIVISOR,
+) -> float | None:
+    """A proposed daily budget in currency units, or ``None``.
+
+    ``minor_unit_divisor`` (#783) converts the Meta spellings — and only
+    those, see :data:`~mureo.policy.currency_units.META_MINOR_UNIT_KEYS` —
+    out of the account currency's minor units. The other spellings are
+    already currency units, so the default leaves every caller unchanged.
+    """
     for key in _BUDGET_KEYS:
         if key in arguments:
             v = arguments[key]
             if isinstance(v, (int, float)) and not isinstance(v, bool):
-                return _saturate(v)
+                value = _saturate(v)
+                if key in META_MINOR_UNIT_KEYS:
+                    return to_currency_units(value, minor_unit_divisor)
+                return value
     # Google Ads budgets are sometimes expressed in micros —
     # budget_amount_micros on campaign tools, amount_micros on budget tools.
     for micros_key in ("budget_amount_micros", "amount_micros"):
@@ -252,17 +313,26 @@ def _proposed_budget(arguments: dict[str, Any]) -> float | None:
     return None
 
 
-def _proposed_lifetime_budget(arguments: dict[str, Any]) -> float | None:
+def _proposed_lifetime_budget(
+    arguments: dict[str, Any],
+    *,
+    minor_unit_divisor: int = NO_CONVERSION_DIVISOR,
+) -> float | None:
     """Extract a proposed lifetime / period-total budget in currency units.
 
     Both spellings of a Google total budget are covered — ``total_amount``
     (currency units) and ``total_amount_micros`` — so the cap cannot be
-    sidestepped by picking the other parameter form.
+    sidestepped by picking the other parameter form. Meta's
+    ``lifetime_budget`` is minor units and is divided by
+    ``minor_unit_divisor`` (#783); ``total_amount`` is not.
     """
     for key in ("lifetime_budget", "total_amount"):
         v = arguments.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return _saturate(v)
+            value = _saturate(v)
+            if key in META_MINOR_UNIT_KEYS:
+                return to_currency_units(value, minor_unit_divisor)
+            return value
     micros = arguments.get("total_amount_micros")
     if isinstance(micros, (int, float)) and not isinstance(micros, bool):
         return _saturate(micros) / 1_000_000
@@ -277,8 +347,12 @@ def _current_budget(arguments: dict[str, Any]) -> float | None:
     return None
 
 
-def _proposed_bid_amount(arguments: dict[str, Any]) -> float | None:
-    """Extract a proposed ad-set bid cap in account-currency minor units.
+def _proposed_bid_amount(
+    arguments: dict[str, Any],
+    *,
+    minor_unit_divisor: int = NO_CONVERSION_DIVISOR,
+) -> float | None:
+    """Extract a proposed ad-set bid cap from the built-in Meta spelling.
 
     Mirrors :func:`_proposed_budget`: scans the built-in Meta spelling
     (``bid_amount``) and saturates an oversized int to ``inf`` so it exceeds any
@@ -286,11 +360,18 @@ def _proposed_bid_amount(arguments: dict[str, Any]) -> float | None:
     a spend cap; the sibling ``bid_constraints`` dict carries a
     ``roas_average_floor`` (a min-ROAS floor, not a spend amount) and is
     deliberately not read here — see :data:`_BID_AMOUNT_KEYS`.
+
+    The unit follows ``minor_unit_divisor`` (#783): account-currency UNITS
+    when the operator declared a currency, minor units (the raw Meta value)
+    when they did not.
     """
     for key in _BID_AMOUNT_KEYS:
         v = arguments.get(key)
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            return _saturate(v)
+            value = _saturate(v)
+            if key in META_MINOR_UNIT_KEYS:
+                return to_currency_units(value, minor_unit_divisor)
+            return value
     return None
 
 
@@ -320,8 +401,9 @@ class _BidInputs:
     ``nan`` surviving the micros→currency division — collapses into
     :attr:`unreadable_key` so the caller fails closed once, before any
     ``bid > cap`` comparison (where ``nan > cap`` is always False and would
-    silently defeat the cap). ``bid_amount`` is in account-currency minor units;
-    ``cpc_bid`` is in currency units (post-division).
+    silently defeat the cap). ``cpc_bid`` is in currency units
+    (post-division), and so is ``bid_amount`` whenever the operator declared a
+    ``currency``; without one it stays the raw Meta minor-unit figure (#783).
     """
 
     bid_amount: float | None = None
@@ -335,6 +417,7 @@ def _bid_inputs(
     declaration: BidDeclaration | None = None,
     *,
     pattern_fallback: bool = False,
+    minor_unit_divisor: int = NO_CONVERSION_DIVISOR,
 ) -> _BidInputs:
     """Resolve the bid channels from declared keys, else the built-in scan.
 
@@ -347,18 +430,24 @@ def _bid_inputs(
     so the fail-open default is preserved.
 
     ``declaration`` (the bid twin of #414) names a plugin tool's bid argument
-    keys. When given it REPLACES the built-in Meta/Google key scan for that
+    keys or paths and REPLACES the built-in Meta/Google key scan for that
     tool — the plugin owns its argument vocabulary, so a stray ``bid_amount``
-    field cannot false-trip a cap. Unlike budgets there are no caller-supplied
-    convention keys, so a declaration replaces the whole bid scan. Declared keys
-    feed the SAME fail-closed logic as the built-in scan via
-    :func:`_declared_amount`: a present-but-unreadable declared key returns
-    :data:`_UNREADABLE`, collapsing into :attr:`_BidInputs.unreadable_key` so
-    the caller denies once — no second comparison path.
+    cannot false-trip a cap, and with no caller-supplied convention keys it
+    replaces the whole bid scan. Declared keys go through
+    :func:`_declared_channels`, so a present-but-unreadable one collapses into
+    :attr:`_BidInputs.unreadable_key` and the caller denies once.
+
+    ``minor_unit_divisor`` (#783) is the budget twin's: it converts Meta's
+    minor-unit ``bid_amount`` into currency units on the BUILT-IN path, so
+    ``max_bid_amount_per_ad_set`` is read in the same unit as every other cap
+    once the operator declared a currency.
     """
     if declaration is None:
         channels: list[tuple[str, float | None]] = [
-            ("bid_amount", _proposed_bid_amount(arguments)),
+            (
+                "bid_amount",
+                _proposed_bid_amount(arguments, minor_unit_divisor=minor_unit_divisor),
+            ),
             ("cpc_bid_micros", _proposed_cpc_bid(arguments)),
         ]
         for label, value in channels:
@@ -377,19 +466,17 @@ def _bid_inputs(
                 (bid_amount, cpc_bid), scanned.value
             )
         return _BidInputs(bid_amount=bid_amount, cpc_bid=cpc_bid)
-    resolved: list[float | None] = []
-    for key in (declaration.bid_amount_key, declaration.cpc_bid_key):
-        declared = _declared_amount(arguments, key, micros=declaration.micros)
-        if isinstance(declared, _Unreadable):
-            return _BidInputs(unreadable_key=unreadable_key_label(declared, key))
-        resolved.append(declared)
+    resolved, unreadable = _declared_channels(
+        arguments,
+        (declaration.bid_amount_key, declaration.cpc_bid_key),
+        micros=declaration.micros,
+        scan_floor=declaration.scan_floor,
+    )
+    if unreadable is not None:
+        return _BidInputs(unreadable_key=unreadable)
     bid_amount, cpc_bid = resolved
-    if pattern_fallback and declares_paths(
-        declaration.bid_amount_key, declaration.cpc_bid_key
-    ):
-        # The bid twin of the floor merge in :func:`_budget_inputs` (#527): a
-        # mureo-declared PATH into a bridged schema never checks less than the
-        # best-effort scan alone would have.
+    if pattern_fallback and declaration.scan_floor:
+        # Bid twin of the scan-floor merge in :func:`_budget_inputs` (#527).
         scanned = scan_bid_amount(arguments)
         if scanned.unreadable_key is not None:
             return _BidInputs(unreadable_key=scanned.unreadable_key)

@@ -280,7 +280,7 @@ class TestHttpAccessLogScrubbing:
         "module_path",
         [
             "mureo.web.handlers.ConfigureHandler",
-            "mureo.cli.web_auth._WizardHandler",
+            "mureo.web.auth_wizard._WizardHandler",
             "mureo.auth_setup._CallbackHandler",
         ],
     )
@@ -345,3 +345,82 @@ class TestConfigureEntryPointWiring:
             result = CliRunner().invoke(app, ["configure", "--no-browser"])
         assert result.exit_code == 0, result.output
         assert str(logging_setup.configure_log_path()) in result.output
+
+
+@pytest.mark.unit
+class TestLogTextHelpers:
+    """Bounded, single-line renderings of platform-authored text (#605, #863)."""
+
+    def test_truncate_text_keeps_shorter_text(self) -> None:
+        assert logging_setup.truncate_text("abc", 5) == "abc"
+
+    def test_truncate_text_keeps_text_of_exactly_the_limit(self) -> None:
+        assert logging_setup.truncate_text("abcde", 5) == "abcde"
+
+    def test_truncate_text_cuts_and_marks_longer_text(self) -> None:
+        assert logging_setup.truncate_text("abcdef", 5) == "abcde..."
+
+    def test_one_log_line_keeps_clean_text(self) -> None:
+        assert logging_setup.one_log_line("Invalid OAuth token") == (
+            "Invalid OAuth token"
+        )
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("bad\nINFO forged record", "bad INFO forged record"),
+            ("bad\r\nINFO forged", "bad INFO forged"),
+            ("a\rb", "a b"),
+            ("  lead\t\x0b\x0ctrail  ", "lead trail"),
+            ("a\x1cb\x1dc\x1ed\x1fe", "a b c d e"),
+            ("a\x85b c d", "a b c d"),
+            ("\n\r\t", ""),
+        ],
+    )
+    def test_one_log_line_collapses_line_breaks_and_whitespace_controls(
+        self, value: str, expected: str
+    ) -> None:
+        assert logging_setup.one_log_line(value) == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            # A terminal escape sequence loses its introducer, so it cannot
+            # recolour or rewrite the line it is printed on.
+            ("a\x1b[31mred\x1b[0m", "a[31mred[0m"),
+            ("nul\x00byte", "nulbyte"),
+            ("bell\x07 and backspace\x08", "bell and backspace"),
+            ("c1\x9bcsi", "c1csi"),
+            # Bidirectional overrides and isolates reorder what is displayed.
+            ("user \u202egnp.exe\u202c", "user gnp.exe"),
+            ("a\u2066b\u2069c", "abc"),
+            # Line and paragraph separators end a line in a log viewer.
+            ("a\u2028b\u2029c", "a b c"),
+            # A dropped character between two spaces leaves one space.
+            ("a \x1b b", "a b"),
+            ("\x1b\x00", ""),
+            ("del\x7f", "del"),
+            # Format characters are invisible, so they go with the controls.
+            ("a\N{ZERO WIDTH JOINER}b\N{ZERO WIDTH SPACE}c", "abc"),
+            # A no-break space is whitespace: it separates words.
+            ("a\N{NO-BREAK SPACE}b", "a b"),
+            # A lone surrogate cannot be encoded by a log handler.
+            (chr(0xD800) + "x", "x"),
+        ],
+    )
+    def test_one_log_line_drops_non_printable_characters(
+        self, value: str, expected: str
+    ) -> None:
+        assert logging_setup.one_log_line(value) == expected
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Invalid OAuth token",
+            "\u30a8\u30e9\u30fc: \u7121\u52b9",  # CJK
+            "na\u00efve caf\u00e9 \u2014 ok",
+            "\U0001f642 ok",
+        ],
+    )
+    def test_one_log_line_keeps_printable_text_of_any_script(self, value: str) -> None:
+        assert logging_setup.one_log_line(value) == value

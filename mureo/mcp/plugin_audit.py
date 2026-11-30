@@ -17,8 +17,18 @@ Design:
   tool call: any I/O / serialization failure is swallowed (logged at
   WARNING) so the plugin result still flows.
 - **Secret-masked.** Argument values under sensitivity-suggesting keys
-  are replaced with ``"***"``; over-long strings are truncated so a
-  plugin cannot bloat the log with a payload dump.
+  are replaced with ``"***"``; every surviving string value is then run
+  through :func:`~mureo.core.scrub.scrub_text`, so a secret pasted into
+  an ordinary free-text argument does not survive either (#779); and
+  over-long strings are truncated so a plugin cannot bloat the log with
+  a payload dump.
+- **Every FIELD is bounded; the LINE is not.** Each string is capped, a
+  list keeps 50 items and recursion stops at depth 4, but the number of
+  argument KEYS is not capped: 20,000 ordinary arguments still write a
+  ~10 MB line (measured). Say "field", not "line", when describing this —
+  an audit trail that overstates its own limits is the kind of claim an
+  operator plans capacity around. Capping the key count would change
+  recorded behaviour and belongs in its own issue.
 """
 
 from __future__ import annotations
@@ -31,111 +41,100 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# ``scrub_text`` is re-exported, not re-implemented: the passes moved down
+# to :mod:`mureo.core.scrub` in #758 phase 2 so ``mureo.context.state`` can
+# scrub a rationale without importing the MCP layer. It stays importable
+# from here — this is where every existing caller looks for it. The
+# redundant alias is what marks it an EXPLICIT re-export for strict mypy.
+from mureo.core.scrub import ARGUMENT, PROSE, STRADDLE_MARGIN, ScrubMode, scrub_capped
+from mureo.core.scrub import scrub_text as scrub_text
 from mureo.fsutil import secure_chmod
 
 logger = logging.getLogger(__name__)
 
+#: Hard cap on any one recorded string — an argument value, an ``error``,
+#: a wizard ``detail``. A diagnostic, not a payload dump.
+#:
+#: The SAME budget as :data:`mureo.mcp.journal.MAX_FIELD_CHARS` and
+#: :data:`mureo.mcp.journal.MAX_REASON_CHARS`, deliberately: the journal
+#: and this log record the same calls, and a reader comparing the two must
+#: not find one of them cut shorter than the other. They are three names
+#: rather than one because they cap three different KINDS of field —
+#: a value here, an identifier and a sentence there — and one of them may
+#: yet need to move alone. ``tests/test_mcp_journal.py`` pins the equality
+#: so moving one silently is not an option; move all three or say why.
 _MAX_STR = 512
 _TRUNC = "…<truncated>"
+
+#: How much of a string value the scrubber is allowed to look at.
+#:
+#: Masking runs on the asyncio event loop for EVERY tool call — twice for a
+#: plugin call, since ``record_plugin_call`` runs inside ``journal_call`` —
+#: and nothing upstream bounds the size of an MCP argument. Scrubbing the
+#: whole value made that an unbounded O(n): ~250 ms per megabyte, 12 s for
+#: fifty 1 MB arguments, all of it blocking the loop.
+#:
+#: Nothing is lost by the window: the result is truncated to ``_MAX_STR``
+#: anyway, so text past it never reaches the file. The slack is for a
+#: credential that STRADDLES the cut and is sized in
+#: :data:`~mureo.core.scrub.STRADDLE_MARGIN`, which every other capped-and-
+#: scrubbed field on these trails uses too. This one cannot simply call
+#: :func:`~mureo.core.scrub.scrub_capped`: an over-long argument keeps a
+#: ``…<truncated>`` marker, so the cut has to happen here.
+SCRUB_WINDOW = _MAX_STR + STRADDLE_MARGIN
+
+#: Argument KEY names whose value is replaced with ``"***"`` unread. Matched
+#: as a SUBSTRING, so ``client_secret``, ``app_secret`` and ``appsecret_proof``
+#: all land on ``secret`` and no prefix needs listing.
+#:
+#: ``private[_-]?key``, ``pwd`` and ``signature`` joined for #779. Substring
+#: matching hid the gap: ``secret_key`` looked covered by a root list that
+#: does not contain ``key``, and it is — via ``secret`` — but
+#: ``private_key`` has no such luck, because ``api[_-]?key`` needs the
+#: literal ``api``. That is the field name in a Google service-account JSON
+#: and its value is a PEM private key, so it was landing in the journal in
+#: cleartext. ``pwd`` is not a substring of ``passwd``. The ``[_-]?`` on
+#: ``private[_-]?key`` is the #528 rule: ``privateKey`` is how the same
+#: field is spelled one surface over.
+#:
+#: ``sig`` is deliberately NOT a root. A substring match would take
+#: ``design``, ``assign`` and ``signal`` with it and collapse three ordinary
+#: arguments to ``"***"`` — the whole value, unread. ``signature`` in full
+#: costs nothing and catches the field that matters.
+#:
+#: ``signature`` is the one root here that a future tool could legitimately
+#: take as an ORDINARY argument — a filter on a creative's signature, say.
+#: It would be recorded as ``"***"`` with no warning and no way for the
+#: operator to tell a masked value from a missing one. If that tool is ever
+#: written, this list needs an exception for it; the key path deliberately
+#: has no value-shape check to fall back on.
 _SENSITIVE_KEY = re.compile(
-    r"(token|secret|password|passwd|credential|api[_-]?key|authorization"
+    r"(token|secret|password|passwd|pwd|credential|api[_-]?key"
+    r"|private[_-]?key|signature|authorization"
     r"|access[_-]?token|refresh[_-]?token|client[_-]?secret|bearer|cookie)",
     re.IGNORECASE,
 )
-# Secret-shaped *values* that can appear in a free-text error string
-# (``error`` is not key/value-masked like ``args``). Covers HTTP bearer
-# headers and Amazon LwA access/refresh tokens (Atza|… / Atzr|…). The
-# Amazon bridge is the first credentialed plugin path, so this is
-# defense-in-depth for every plugin's recorded exception text.
-#
-# Every alternative stops at whitespace OR a quote. ``Bearer\s+\S+`` used to
-# run past the closing quote of a JSON string and swallow the rest of the
-# document, leaving structurally broken text for whoever reads the record.
-# A bearer token cannot contain a quote, so stopping there cannot leak.
-_SECRET_VALUE = re.compile(
-    r"(Bearer\s+[^\s'\"]+|Atza\|[^\s'\"]+|Atzr\|[^\s'\"]+)",
-    re.IGNORECASE,
-)
-
-# Second shape: ``key=value`` / ``key: value`` credential leaks. An HTTP
-# client that echoes the form body it POSTed spills the client secret in
-# plain text, which the token-prefix patterns above do not match (an LwA
-# client secret has no distinguishing prefix). The KEY and separator are
-# kept so the diagnostic still reads "client_secret=***" rather than
-# losing the context of what failed.
-#
-# The value stops at the first separator that cannot be part of a token
-# (whitespace, quote, comma, ``&``, or a closing bracket), so only the
-# credential — not the rest of the sentence — is redacted.
-# The optional quotes around the separator catch the dict/JSON rendering
-# an exception's ``repr`` produces (``{'client_secret': 'shh'}``) as well
-# as the bare form-encoded one.
-#
-# EVERY key word separator is optional (``[_-]?``), so ``client_secret``,
-# ``client-secret`` and ``clientSecret`` are all masked. Three of the five
-# alternatives once required a literal underscore, which meant the camelCase
-# spelling leaked in cleartext (#528) — and camelCase is not exotic here:
-# Amazon's own surface is camelCase throughout (``advertiserAccountId``,
-# ``adProductFilter``, ``authorizationCode``), and this scrubber's whole job
-# is redacting error bodies from surfaces like it. Matches ``_SENSITIVE_KEY``
-# above, which was already spelled this way.
-_SECRET_KEY_VALUE = re.compile(
-    r"((?:client[_-]?secret|refresh[_-]?token|access[_-]?token"
-    r"|api[_-]?key|password)"
-    r"['\"]?\s*[:=]\s*['\"]?)[^\s,;&'\"}\])]+",
-    re.IGNORECASE,
-)
-
-# ``code`` on its own is far too common in ordinary error prose ("status
-# code = 400", "error code: 17"), so it gets a deliberately narrow rule.
-# Only two shapes count:
-#   - ``code=…`` with NO space before the ``=`` (the query-string /
-#     form-body shape an authorization code actually leaks in), and
-#   - the QUOTED dict-key shape ``'code': '…'`` that an exception repr
-#     produces.
-# Bare ``code: 12345678`` prose is deliberately NOT matched. The value
-# must also be at least _MIN_CODE_VALUE_LEN token characters — Amazon's
-# authorization codes are long alphanumerics; status codes and errnos
-# are not.
-#
-# The key may END in ``code`` rather than BE it (``authorizationCode``,
-# ``authCode``, ``oauth_code``): the same credential lands in whatever field
-# name a platform picked, and the original word-boundary lookbehind let those
-# through in full (#528). Dropping the lookbehind is all that takes — the
-# pattern simply matches the ``code`` at the END of the key and leaves the
-# prefix untouched, so ``authorizationCode": "…"`` becomes
-# ``authorizationCode": "***"``. Broadening the KEY is the safe direction: the
-# length rule still keeps ``status_code=400`` and friends readable, and
-# over-masking costs legibility while under-masking costs a credential.
-#
-# Deliberately NOT written as a ``[\w-]*code`` prefix: that form backtracks
-# quadratically on a long non-matching string (a 2 MB error body hung the
-# test suite), and this scrubber runs on attacker-influenceable text.
-#
-# Not covered, deliberately: a bare NUMERIC code is never masked (an LwA
-# authorization code is a long alphanumeric string, never an integer), so the
-# asymmetry with string codes is a legibility quirk, not a leak.
-_MIN_CODE_VALUE_LEN = 8
-_CODE_KEY_VALUE = re.compile(
-    r"((?:code=['\"]?|code['\"]\s*:\s*['\"]))[^\s,;&'\"}\])]{"
-    + str(_MIN_CODE_VALUE_LEN)
-    + r",}",
-    re.IGNORECASE,
-)
 
 
-def _scrub(text: str) -> str:
-    """Redact secret-shaped substrings from a free-text error string.
-
-    Three passes, all value-only: token prefixes (``Bearer …``,
-    ``Atza|…``, ``Atzr|…``), ``key=value`` credential pairs, and the
-    narrowly-anchored ``code=<authorization code>``. Everything else —
-    HTTP status, exception type, the failing operation — survives, so a
-    scrubbed message is still a usable diagnostic.
-    """
-    scrubbed = _SECRET_VALUE.sub("***", text)
-    scrubbed = _SECRET_KEY_VALUE.sub(r"\1***", scrubbed)
-    return _CODE_KEY_VALUE.sub(r"\1***", scrubbed)
+#: Argument keys whose value is a SENTENCE, not a parameter — scrubbed in
+#: PROSE mode even though everything around them is an argument.
+#:
+#: :func:`~mureo.core.scrub.scrub_text` keys its rules on what the text IS,
+#: so something has to say so, and the key name is the only signal
+#: available at this depth. Matched exactly (case-insensitively): a key
+#: merely CONTAINING ``reason`` is some other parameter.
+#:
+#: Without this the fix for #779 reopened the divergence #779 exists to
+#: close. ``mureo.mcp._reason_param.split_call_reason`` returns the
+#: arguments UNTOUCHED for a tool that declares a ``reason`` of its own —
+#: ``mureo_state_action_log_append``,
+#: ``mureo_state_platform_not_collected_set`` and
+#: ``mureo_state_workspace_not_collected_set`` — so that sentence never
+#: becomes a rationale and stays inside ``args``. It would then be scrubbed
+#: by ARGUMENT rules here and by PROSE rules in
+#: :func:`mureo.core.actor.normalize_reason` on its way to STATE.json: one
+#: sentence, two stores, two answers.
+_PROSE_VALUE_KEYS = frozenset({"reason", "rationale"})
 
 
 def _audit_path() -> Path:
@@ -143,25 +142,109 @@ def _audit_path() -> Path:
     return Path.home() / ".mureo" / "plugin_audit.jsonl"
 
 
-def _mask(value: Any, *, _depth: int = 0) -> Any:
-    """Recursively mask secrets and truncate over-long strings."""
+def mask_arguments(value: Any, *, _depth: int = 0, _mode: ScrubMode = ARGUMENT) -> Any:
+    """Recursively mask secrets and truncate over-long strings.
+
+    Public since #758 for the same reason as :func:`scrub_text`: the
+    dispatcher journal masks its ``args`` with this exact function, so the
+    two trails cannot drift apart on what counts as a secret.
+
+    Three steps, in this order:
+
+    1. KEY masking — a sensitivity-suggesting key yields ``"***"`` and its
+       value is never inspected at all.
+    2. :func:`scrub_text` over the first :data:`SCRUB_WINDOW` characters of
+       every surviving string VALUE (#779). Masking by key name alone let a
+       secret pasted into an ordinary free-text argument through verbatim,
+       while the same sentence WAS scrubbed on its way into ``STATE.json``
+       — two stores, two rules.
+    3. Truncation to :data:`_MAX_STR`.
+
+    Scrubbing before truncating is deliberate, and ``Basic <base64>`` is
+    the shape that makes it so: its value class is base64 only, so a
+    credential cut by the truncation marker is unrecognisable and would be
+    written in cleartext. (``api_key=…`` would survive either order — its
+    value class matches ``…<truncated>`` too.) The hard cap is unchanged —
+    the result is never longer than ``_MAX_STR``.
+
+    Strings are scrubbed in ``ARGUMENT`` mode: the ``code=`` pass does not
+    run, and an ambiguous root needs an ``=`` or a quoted dict key rather
+    than a space-padded colon. Both differences exist because an argument
+    is a parameter, not a sentence — ``final_url`` carries
+    ``…?promo_code=…`` and ``headline`` carries ``"The secret: better
+    ROAS"``, and rewriting either one destroys the record this file exists
+    to be. See :func:`~mureo.core.scrub.scrub_text`.
+
+    The exception is :data:`_PROSE_VALUE_KEYS` — text under ``reason`` or
+    ``rationale`` IS a sentence and is scrubbed in ``PROSE`` mode, so that
+    the three built-ins holding their own ``reason`` record it here exactly
+    as ``normalize_reason`` records it in ``STATE.json``. ``_mode`` carries
+    that answer down the recursion: everything below a prose key is prose,
+    however a plugin wraps it. A plugin is free to declare ``reason`` as a
+    list or an object — the three built-ins declare it ``"type": "string"``,
+    but nothing constrains a plugin's schema — and reading the mode off the
+    immediate value's type alone would have left
+    ``{"reason": ["password: hunter2hunter2"]}`` as submitted while masking
+    the same sentence one nesting level up.
+    """
     if _depth > 4:
         return "<...>"
     if isinstance(value, str):
-        if len(value) <= _MAX_STR:
-            return value
-        return value[: _MAX_STR - len(_TRUNC)] + _TRUNC  # hard cap == _MAX_STR
+        return _mask_string(value, mode=_mode)
     if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            key = str(k)
-            out[key] = (
-                "***" if _SENSITIVE_KEY.search(key) else _mask(v, _depth=_depth + 1)
-            )
-        return out
+        return _mask_mapping(value, _depth=_depth, _mode=_mode)
     if isinstance(value, (list, tuple)):
-        return [_mask(v, _depth=_depth + 1) for v in list(value)[:50]]
+        return [
+            mask_arguments(v, _depth=_depth + 1, _mode=_mode) for v in list(value)[:50]
+        ]
     return value
+
+
+def _mask_string(value: str, *, mode: ScrubMode) -> str:
+    """Scrub one string value inside the window, then truncate it.
+
+    The window keeps the cost per value constant; the result is never
+    longer than :data:`_MAX_STR`. ``mode`` is the caller's answer to "is
+    this a parameter or a sentence" — see :func:`_mask_mapping`.
+    """
+    scrubbed = scrub_text(value[:SCRUB_WINDOW], mode=mode)
+    if len(value) <= SCRUB_WINDOW and len(scrubbed) <= _MAX_STR:
+        return scrubbed
+    return scrubbed[: _MAX_STR - len(_TRUNC)] + _TRUNC  # hard cap == _MAX_STR
+
+
+def _mask_mapping(
+    value: dict[Any, Any], *, _depth: int, _mode: ScrubMode
+) -> dict[str, Any]:
+    """Mask one mapping level: secret keys first, then the rest by mode.
+
+    A prose key switches the mode for its value and for everything nested
+    under it; masking itself is never skipped. Prose is the wider reading
+    (its separator set is a superset of ``ARGUMENT``'s), so widening below
+    a ``reason`` can only ever redact more, never less.
+    """
+    out: dict[str, Any] = {}
+    for k, v in value.items():
+        key = str(k)
+        if _SENSITIVE_KEY.search(key):
+            out[key] = "***"
+            continue
+        mode = PROSE if key.lower() in _PROSE_VALUE_KEYS else _mode
+        if isinstance(v, str):
+            out[key] = _mask_string(v, mode=mode)
+        else:
+            out[key] = mask_arguments(v, _depth=_depth + 1, _mode=mode)
+    return out
+
+
+#: Pre-#758 private spellings. Kept as aliases, not as re-implementations:
+#: a second definition is a second answer to "what is a secret".
+#: ``_scrub`` is imported by ``mureo.amazon_ads.session_auth`` and
+#: ``mureo.cli.amazon_cmd``; ``_mask`` only by the tests. (``_MAX_STR``,
+#: which ``mureo.web.handlers`` imports, is the real constant, not an
+#: alias.)
+_mask = mask_arguments
+_scrub = scrub_text
 
 
 def record_plugin_call(
@@ -189,15 +272,16 @@ def record_plugin_call(
     try:
         rec = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "tool": tool,
-            "source": source or "<unknown>",
+            # Every FIELD is capped; the LINE is not (see module docstring).
+            "tool": tool[:_MAX_STR],
+            "source": (source or "<unknown>")[:_MAX_STR],
             "ok": ok,
-            "args": _mask(arguments if isinstance(arguments, dict) else {}),
+            "args": mask_arguments(arguments if isinstance(arguments, dict) else {}),
         }
         if platform_ok is False:
             rec["platform_ok"] = False
         if error is not None:
-            rec["error"] = _scrub(error)[:_MAX_STR]
+            rec["error"] = scrub_capped(error, _MAX_STR)
         path = _audit_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"

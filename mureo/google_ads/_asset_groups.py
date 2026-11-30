@@ -60,8 +60,8 @@ from mureo.google_ads._enum_names import (
     map_enum_name,
 )
 from mureo.google_ads._gaql_validator import validate_static_query
+from mureo.google_ads._mutate_errors import _wrap_mutate_error
 from mureo.google_ads._rsa_validator import display_width
-from mureo.google_ads.client import _wrap_mutate_error
 
 if TYPE_CHECKING:
     from google.ads.googleads.client import GoogleAdsClient
@@ -275,7 +275,7 @@ def _validate_image_dimensions(
     behind in the account.
 
     Unknown dimensions are **not** an error. ``width``/``height`` are
-    ``None`` for a GIF or any header mureo cannot parse, and guessing is
+    ``None`` for any header mureo cannot parse, and guessing is
     the one thing this must not do — those go to Google and come back as a
     translated ``ImageError``. mureo never resizes.
     """

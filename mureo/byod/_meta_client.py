@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 from mureo.byod._client_common import (
     _DAILY_DELIVERY_DEFAULT_DAYS,
-    _MUTATION_PREFIXES,
     _async_byod_blocked,
     _async_empty_list,
     _byod_delivery_rows,
@@ -24,6 +23,7 @@ from mureo.byod._client_common import (
     _to_float,
     _to_int,
 )
+from mureo.core.tool_names import MUTATION_PREFIXES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -178,124 +178,11 @@ class ByodMetaAdsClient:
         return out
 
     # ------------------------------------------------------------------
-    # Phase 3 readers — daily time-series + finer grain + breakdowns
+    # Phase 3 readers — breakdowns
     # ------------------------------------------------------------------
-
-    def _ad_set_metrics(self) -> list[dict[str, Any]]:
-        return _read_csv(self._dir / "ad_set_metrics_daily.csv")
-
-    def _ad_metrics(self) -> list[dict[str, Any]]:
-        return _read_csv(self._dir / "ad_metrics_daily.csv")
 
     def _demographics(self) -> list[dict[str, Any]]:
         return _read_csv(self._dir / "demographics_daily.csv")
-
-    def _creatives(self) -> list[dict[str, Any]]:
-        return _read_csv(self._dir / "creatives.csv")
-
-    async def get_metrics_daily(
-        self,
-        campaign_id: str | None = None,
-        period: str = "LAST_30_DAYS",
-        **_: Any,
-    ) -> list[dict[str, Any]]:
-        """Per-day campaign metrics — the time-series view that
-        ``get_performance_report`` aggregates away. Each row covers
-        impressions / clicks / spend / conversions / reach / frequency
-        / result_indicator for a single (date, campaign).
-        """
-        rows = self._metrics()
-        start, end = _period_to_range(period, anchor=_max_date(rows))
-        if campaign_id:
-            rows = [r for r in rows if r.get("campaign_id") == str(campaign_id)]
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = _parse_date(r.get("date", ""))
-            if d is None or d < start or d > end:
-                continue
-            out.append(
-                {
-                    "date": r.get("date", ""),
-                    "campaign_id": r.get("campaign_id", ""),
-                    "impressions": _to_int(r.get("impressions")),
-                    "clicks": _to_int(r.get("clicks")),
-                    "spend": _to_float(r.get("cost_jpy")),
-                    "conversions": _to_float(r.get("conversions")),
-                    "reach": _to_int(r.get("reach")),
-                    "frequency": _to_float(r.get("frequency")),
-                    "result_indicator": r.get("result_indicator", ""),
-                }
-            )
-        return out
-
-    async def get_ad_set_insights_daily(
-        self,
-        campaign_id: str | None = None,
-        ad_set_id: str | None = None,
-        period: str = "LAST_30_DAYS",
-        **_: Any,
-    ) -> list[dict[str, Any]]:
-        """Per-day ad-set metrics — populated when the source export
-        has Ad set name + Day breakdown. Empty list when absent."""
-        rows = self._ad_set_metrics()
-        start, end = _period_to_range(period, anchor=_max_date(rows))
-        if campaign_id:
-            rows = [r for r in rows if r.get("campaign_id") == str(campaign_id)]
-        if ad_set_id:
-            rows = [r for r in rows if r.get("ad_set_id") == str(ad_set_id)]
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = _parse_date(r.get("date", ""))
-            if d is None or d < start or d > end:
-                continue
-            out.append(
-                {
-                    "date": r.get("date", ""),
-                    "campaign_id": r.get("campaign_id", ""),
-                    "ad_set_id": r.get("ad_set_id", ""),
-                    "impressions": _to_int(r.get("impressions")),
-                    "clicks": _to_int(r.get("clicks")),
-                    "spend": _to_float(r.get("cost_jpy")),
-                    "conversions": _to_float(r.get("conversions")),
-                    "reach": _to_int(r.get("reach")),
-                }
-            )
-        return out
-
-    async def get_ad_insights_daily(
-        self,
-        ad_set_id: str | None = None,
-        ad_id: str | None = None,
-        period: str = "LAST_30_DAYS",
-        **_: Any,
-    ) -> list[dict[str, Any]]:
-        """Per-day per-ad metrics — populated when the source export
-        has Ad name + Day breakdown. Empty list when absent."""
-        rows = self._ad_metrics()
-        start, end = _period_to_range(period, anchor=_max_date(rows))
-        if ad_set_id:
-            rows = [r for r in rows if r.get("ad_set_id") == str(ad_set_id)]
-        if ad_id:
-            rows = [r for r in rows if r.get("ad_id") == str(ad_id)]
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = _parse_date(r.get("date", ""))
-            if d is None or d < start or d > end:
-                continue
-            out.append(
-                {
-                    "date": r.get("date", ""),
-                    "campaign_id": r.get("campaign_id", ""),
-                    "ad_set_id": r.get("ad_set_id", ""),
-                    "ad_id": r.get("ad_id", ""),
-                    "impressions": _to_int(r.get("impressions")),
-                    "clicks": _to_int(r.get("clicks")),
-                    "spend": _to_float(r.get("cost_jpy")),
-                    "conversions": _to_float(r.get("conversions")),
-                    "reach": _to_int(r.get("reach")),
-                }
-            )
-        return out
 
     async def get_breakdown_report(
         self,
@@ -336,30 +223,6 @@ class ByodMetaAdsClient:
             )
         return out
 
-    async def get_creatives(
-        self,
-        ad_id: str | None = None,
-        **_: Any,
-    ) -> list[dict[str, Any]]:
-        """Creative info per ad. Best-effort — populated only when the
-        source export carried image / video / headline / body / cta
-        columns. Empty list otherwise."""
-        rows = self._creatives()
-        if ad_id:
-            rows = [r for r in rows if r.get("ad_id") == str(ad_id)]
-        return [
-            {
-                "ad_id": r.get("ad_id", ""),
-                "name": r.get("name", ""),
-                "image_url": r.get("image_url", ""),
-                "video_url": r.get("video_url", ""),
-                "headline": r.get("headline", ""),
-                "body": r.get("body", ""),
-                "cta": r.get("cta", ""),
-            }
-            for r in rows
-        ]
-
     async def get_leads(self, **_: Any) -> list[dict[str, Any]]:
         return []
 
@@ -391,6 +254,6 @@ class ByodMetaAdsClient:
     def __getattr__(self, name: str) -> Callable[..., Any]:
         if name.startswith("_"):
             raise AttributeError(name)
-        if any(name.startswith(verb) for verb in _MUTATION_PREFIXES):
+        if any(name.startswith(verb) for verb in MUTATION_PREFIXES):
             return _async_byod_blocked(name)
         return _async_empty_list()

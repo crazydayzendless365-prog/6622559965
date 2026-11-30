@@ -92,8 +92,10 @@ class ProviderSpec:
             logged or printed with values.
         notes: short human note rendered alongside ``list``; may mention
             authentication caveats.
-        coexists_with_mureo_platform: when non-None, mureo also serves this
-            platform natively; the CLI emits a coexistence warning.
+        coexists_with_mureo_platform: when non-None, the platform has a
+            ``MUREO_DISABLE_<PLATFORM>`` flag that the CLI manages and a
+            coexistence note; whether mureo registers native tools for it is
+            answered by ``mureo.providers.coexistence.has_native_tools``.
         optional_env: tuple of environment variable names that are injected
             into the upstream server's env block WHEN present, but are NOT
             required to consider the provider credentialed (e.g. an MCC
@@ -136,22 +138,22 @@ CATALOG: tuple[ProviderSpec, ...] = (
                 ],
             }
         ),
-        required_env=(
+        required_env=("GOOGLE_APPLICATION_CREDENTIALS",),
+        optional_env=(
+            "GOOGLE_ADS_LOGIN_CUSTOMER_ID",
             "GOOGLE_ADS_DEVELOPER_TOKEN",
-            "GOOGLE_APPLICATION_CREDENTIALS",
         ),
-        optional_env=("GOOGLE_ADS_LOGIN_CUSTOMER_ID",),
         notes=(
             "Installs the official Google Ads MCP from "
             "github.com/googleads/google-ads-mcp via pipx. The upstream "
             "authenticates via Application Default Credentials (ADC): set "
             "`GOOGLE_APPLICATION_CREDENTIALS` to a Google Ads service-account "
-            "JSON (or run `gcloud auth application-default login`) and a "
-            "`GOOGLE_ADS_DEVELOPER_TOKEN` (Google Cloud Console > Google Ads "
-            "API). It does NOT read the Client-Library "
-            "client_id/secret/refresh_token. Optional "
-            "`GOOGLE_ADS_LOGIN_CUSTOMER_ID` for MCC access; a FastMCP OAuth "
-            "proxy is also supported upstream but not wired by mureo."
+            "JSON (or run `gcloud auth application-default login`). It does "
+            "NOT read the Client-Library client_id/secret/refresh_token. "
+            "Optional `GOOGLE_ADS_LOGIN_CUSTOMER_ID` for MCC access and "
+            "optional `GOOGLE_ADS_DEVELOPER_TOKEN` (legacy — Google stopped "
+            "issuing them 2026-09); a FastMCP OAuth proxy is also supported "
+            "upstream but not wired by mureo."
         ),
         coexists_with_mureo_platform="google_ads",
     ),
@@ -207,14 +209,24 @@ CATALOG: tuple[ProviderSpec, ...] = (
             "GOOGLE_APPLICATION_CREDENTIALS",
             "GOOGLE_PROJECT_ID",
         ),
+        # Bound to ``ga4.project_id`` by the alias entry in
+        # ``mureo.providers.credential_env._SECTION_FIELD_OVERRIDES`` (#937);
+        # the two must stay together or the name is silently not emitted.
+        optional_env=("GOOGLE_CLOUD_PROJECT",),
         notes=(
             "Installs Google's official Analytics MCP (`analytics-mcp` on "
             "PyPI, repo github.com/googleanalytics/google-analytics-mcp) "
             "via pipx. Read-only access to GA4 Reporting and Admin APIs. "
-            "Requires a service-account JSON file referenced by "
-            "`GOOGLE_APPLICATION_CREDENTIALS` with the "
-            "`https://www.googleapis.com/auth/analytics.readonly` scope. "
-            "The GA4 property id is passed per-request, not via env var."
+            "The upstream authenticates via Application Default Credentials "
+            "(ADC): set `GOOGLE_APPLICATION_CREDENTIALS` to any ADC "
+            "credential file that can authenticate with the "
+            "`https://www.googleapis.com/auth/analytics.readonly` scope — a "
+            "service-account key, the `authorized_user` file written by "
+            "`gcloud auth application-default login`, or an "
+            "`external_account` configuration. `GOOGLE_CLOUD_PROJECT` (the "
+            "name the upstream documents) is emitted from the same stored "
+            "project id as `GOOGLE_PROJECT_ID`. The GA4 property id is "
+            "passed per-request, not via env var."
         ),
         coexists_with_mureo_platform="ga4",
     ),

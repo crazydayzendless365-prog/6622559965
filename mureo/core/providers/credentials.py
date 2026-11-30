@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
 
 @dataclass(frozen=True)
@@ -154,12 +154,32 @@ class AccountOAuthConfig:
             is a *default* the operator can still override, not an
             authority: the bind + verbatim redirect_uri path (#216) is
             unchanged.
+        callback_hint: Provider-supplied text for the hint the configure UI
+            shows under the callback URL input (#828). ``None`` (the
+            default) keeps mureo's generic hint, which tells the operator to
+            register that exact URL as the redirect/callback URI in the
+            provider's developer console. A provider whose flow is
+            *brokered* — the authorization server redirects to an
+            intermediate server's own registered callback, and the loopback
+            URL is only the second hop — has nothing for the operator to
+            register, so it supplies its own wording here. An empty string
+            drops the hint row entirely. Rendered as plain text, never as
+            markup.
+        callback_hint_i18n: Optional locale → hint mapping, resolved with
+            the same ``i18n[locale] → i18n["en"] → callback_hint`` chain as
+            :attr:`AccountCredentialField.display_name_i18n`. Only consulted
+            when :attr:`callback_hint` is a non-empty string: ``None`` keeps
+            the generic hint and ``""`` suppresses it in every locale.
+            Default: empty ``dict``.
         token_auth_style: How the client id/secret are presented at the
             token endpoint. ``"basic"`` (default) sends them in the HTTP
             ``Authorization`` header (RFC 6749 §2.3.1, what Google and most
             providers expect); ``"body"`` sends them in the form body for
             providers that reject Basic — Yahoo! JAPAN biz-oauth requires
             this. Declarative only; the OSS exchange (#201) honours it.
+            Any other value is rejected by
+            :func:`mureo.core.providers.get_account_oauth_config`
+            (``ValueError``; ``TypeError`` for a non-str).
         accounts_field: ``key`` of the declared field that names a
             *per-account selection* the operator makes **after** consent —
             e.g. a broker-managed Meta provider whose ``access_token`` is
@@ -173,6 +193,43 @@ class AccountOAuthConfig:
             selected per-client at runtime, not pinned once at configure
             time (#337). Declarative only — the OSS layer carries the
             mechanism; the plugin supplies the lister behaviour and values.
+        token_headers: Extra HTTP headers, as ``(name, value)`` pairs,
+            sent on the authorization-code exchange the configure wizard
+            performs against ``token_url`` — for example an installation
+            identifier a brokering token endpoint requires. That exchange
+            and the revocation at :attr:`revoke_url` are the only requests
+            that send them; a provider that refreshes tokens itself must
+            send them in its own requests. Read from the
+            provider class, so fixed when the plugin is imported. Do not put
+            secrets here: the value lives in plugin code and is sent to the
+            token endpoint on every exchange (it is not written to logs or
+            failure messages). Checked by
+            :func:`mureo.oauth_authcode.validate_token_headers`. Default:
+            empty tuple (no extra headers).
+        revoke_url: The provider's RFC 7009 token revocation endpoint, or
+            ``None`` (the default: nothing is revoked). When set, mureo
+            revokes the replaced token once re-authentication has saved the
+            new one, and the stored token before Disconnect removes the
+            provider's credential section, POSTing ``token=<value>`` with
+            the client authentication of :attr:`token_auth_style` and the
+            :attr:`token_headers`. HTTP 200, and HTTP 400 with
+            ``error=invalid_token`` (already revoked or expired), count as
+            done; any other outcome is logged once and never blocks the
+            save or the removal. Do not declare it for a server that
+            revokes every token of a grant at once unless re-authentication
+            always issues a new grant: revoking the replaced token would
+            revoke the new one too. Must be an ``https://`` URL.
+
+    A provider may also expose two optional hooks on its class. The
+    ``on_oauth_persisted`` hook, read by
+    :func:`mureo.core.providers.get_oauth_persist_hook` (#939), runs once
+    right after the authorization-code callback has written the obtained
+    token into the provider's section, so the plugin can derive credential
+    material from it. The ``on_oauth_disconnected`` hook, read by
+    :func:`mureo.core.providers.get_oauth_disconnect_hook` (#985), runs once
+    after Disconnect has removed that section, so the plugin can remove
+    what it derived. Neither is a field of this class, which stays metadata
+    only.
     """
 
     authorize_url: str
@@ -185,6 +242,71 @@ class AccountOAuthConfig:
     callback_port: int | None = None
     token_auth_style: str = "basic"
     accounts_field: str | None = None
+    callback_hint: str | None = None
+    callback_hint_i18n: Mapping[str, str] = field(default_factory=dict)
+    token_headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    revoke_url: str | None = None
 
 
-__all__ = ["AccountCredentialField", "AccountOAuthConfig"]
+# The built-in platforms the configure UI can hand to a provider: each has a
+# connection choice in the Setup wizard. Amazon Ads has none (mureo brokers
+# Amazon's official MCP itself), so it is not on the list.
+SERVED_PLATFORMS: frozenset[str] = frozenset(
+    {"google_ads", "meta_ads", "search_console"}
+)
+
+
+def get_serves_platform(provider: object) -> str | None:
+    """Return ``provider.serves_platform`` defensively.
+
+    A plugin credential provider that serves one of mureo's built-in
+    platforms through its own credentials section declares which one, so
+    the configure UI can show that platform as configured and offer the
+    provider as a connection choice. Optional: providers that omit it are
+    unaffected. ``TypeError`` when present but not a ``str``;
+    ``ValueError`` when not one of :data:`SERVED_PLATFORMS`.
+    """
+    # Same identity rule as ``registry.get_account_oauth_config``: a
+    # non-``str`` / empty ``name`` falls back to ``repr`` so the offending
+    # provider is locatable in the error.
+    raw_name = getattr(provider, "name", None)
+    identity = raw_name if isinstance(raw_name, str) and raw_name else repr(provider)
+    served = getattr(provider, "serves_platform", None)
+    if served is None:
+        return None
+    if not isinstance(served, str):
+        raise TypeError(
+            f"{identity}.serves_platform must be a str, got {type(served).__name__}"
+        )
+    if served not in SERVED_PLATFORMS:
+        raise ValueError(
+            f"{identity}.serves_platform={served!r} is not one of "
+            f"{sorted(SERVED_PLATFORMS)}"
+        )
+    return served
+
+
+def required_fields_stored(fields: Iterable[tuple[bool, bool]]) -> bool:
+    """Whether a provider counts as configured, from ``(required, stored)``
+    per declared field.
+
+    True when at least one field is required and every required field is
+    stored. A provider that declares no required field is never configured:
+    there is nothing to have been saved. The configure UI's provider card and
+    the MCP server's routing between a built-in platform and a provider that
+    serves it share this combination rule, while each reads its own store:
+    the card its fields after the configure UI's field scoping, the MCP
+    server the workspace's section as ``SecretStore.load`` returns it. So
+    the two agree on how answers combine, not necessarily on the answers.
+    """
+    required = [stored for is_required, stored in fields if is_required]
+    return bool(required) and all(required)
+
+
+__all__ = [
+    "SERVED_PLATFORMS",
+    "AccountCredentialField",
+    "AccountOAuthConfig",
+    "get_serves_platform",
+    "required_fields_stored",
+]
